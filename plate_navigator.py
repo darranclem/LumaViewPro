@@ -182,6 +182,9 @@ class ZoomPanCameraWidget(Image):
     """
 
     show_crosshair = BooleanProperty(False)
+    # The region-of-interest tool the mouse draws with now (one of
+    # roi.TOOLS), '' = none: the mouse is for centering as usual.
+    roi_tool = StringProperty('')
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -189,11 +192,20 @@ class ZoomPanCameraWidget(Image):
         self.autoscale = False
         self.on_image_double_click = None  # callable(dx_px, dy_px)
         self.on_focus_scroll = None        # callable(direction: +1 up / -1 down)
+        self.on_roi_drawn = None           # callable(region or None)
+        # The region to outline (roi.py: fractions of the full frame) and
+        # the part of the full frame the picture shows now (x0, y0, x1,
+        # y1 as fractions; the whole of it unless it is cut to a region).
+        self.roi_region = None
+        self.roi_view = (0.0, 0.0, 1.0, 1.0)
+        self._roi_pts = []                 # being drawn: widget coordinates
+        self._roi_drag = False
         self._frame_px_w = 0
         self._frame_px_h = 0
         self.set_standby_texture()
         self.bind(pos=self._redraw_overlay, size=self._redraw_overlay,
-                  show_crosshair=self._redraw_overlay)
+                  show_crosshair=self._redraw_overlay,
+                  roi_tool=self._roi_tool_changed)
 
     def set_standby_texture(self):
         h, w = 480, 640
@@ -289,16 +301,160 @@ class ZoomPanCameraWidget(Image):
 
     def _redraw_overlay(self, *args):
         self.canvas.after.clear()
-        if not self.show_crosshair:
-            return
         x, y, w, h = self._display_rect()
-        cx, cy = x + w / 2.0, y + h / 2.0
-        with self.canvas.after:
-            Color(0.1, 1.0, 0.3, 0.9)
-            Line(points=[x, cy, x + w, cy], width=1.0)
-            Line(points=[cx, y, cx, y + h], width=1.0)
-            Line(circle=(cx, cy, min(w, h) * 0.05), width=1.0)
-            Line(circle=(cx, cy, min(w, h) * 0.15), width=1.0)
+        if self.show_crosshair:
+            cx, cy = x + w / 2.0, y + h / 2.0
+            with self.canvas.after:
+                Color(0.1, 1.0, 0.3, 0.9)
+                Line(points=[x, cy, x + w, cy], width=1.0)
+                Line(points=[cx, y, cx, y + h], width=1.0)
+                Line(circle=(cx, cy, min(w, h) * 0.05), width=1.0)
+                Line(circle=(cx, cy, min(w, h) * 0.15), width=1.0)
+        # The region of interest: its outline, and its rectangle (what is
+        # kept) when the outline is not that rectangle itself.
+        region = self.roi_region
+        if region is not None and not self._roi_pts and w > 1 and h > 1:
+            import roi
+            pts = []
+            for fx, fy in roi.outline(region):
+                pts.extend(self._frac_to_widget(fx, fy))
+            with self.canvas.after:
+                if region['kind'] not in ('rectangle', 'square'):
+                    b = roi.bounds(region)
+                    x0, y0 = self._frac_to_widget(b[0], b[3])
+                    x1, y1 = self._frac_to_widget(b[2], b[1])
+                    Color(1.0, 0.85, 0.1, 0.45)
+                    Line(rectangle=(x0, y0, x1 - x0, y1 - y0), width=1.0)
+                Color(1.0, 0.85, 0.1, 0.95)
+                Line(points=pts, width=1.2)
+        if self._roi_pts:
+            with self.canvas.after:
+                Color(1.0, 0.85, 0.1, 0.95)
+                if len(self._roi_pts) >= 2:
+                    Line(points=self._roi_shape_points(), width=1.2)
+                if self.roi_tool == 'polygon':
+                    # The corners so far; the first one closes it.
+                    for i, (px, py) in enumerate(self._roi_pts):
+                        Line(circle=(px, py, 6 if i == 0 else 3), width=1.0)
+
+    # ------------------------------------------------- region of interest
+
+    def _frac_to_widget(self, fx: float, fy: float) -> tuple[float, float]:
+        """Widget coordinates of a point given as fractions of the FULL
+        frame (y down), with the part of it the picture shows now."""
+        x, y, w, h = self._display_rect()
+        vx0, vy0, vx1, vy1 = self.roi_view
+        u = (fx - vx0) / max(vx1 - vx0, 1e-9)
+        v = (fy - vy0) / max(vy1 - vy0, 1e-9)
+        return x + u * w, y + (1.0 - v) * h
+
+    def _widget_to_frac(self, px: float, py: float) -> tuple[float, float]:
+        x, y, w, h = self._display_rect()
+        vx0, vy0, vx1, vy1 = self.roi_view
+        u = min(max((px - x) / max(w, 1e-9), 0.0), 1.0)
+        v = min(max(1.0 - (py - y) / max(h, 1e-9), 0.0), 1.0)
+        return vx0 + u * (vx1 - vx0), vy0 + v * (vy1 - vy0)
+
+    def _in_image(self, px: float, py: float) -> bool:
+        x, y, w, h = self._display_rect()
+        return w > 1 and h > 1 and x <= px <= x + w and y <= py <= y + h
+
+    def _roi_corner(self) -> tuple[float, float]:
+        """The second corner of a box being dragged; for a square or a
+        circle the shorter side decides (equal sides on the screen, which
+        are equal sides in the image)."""
+        (ax, ay), (bx, by) = self._roi_pts[0], self._roi_pts[-1]
+        if self.roi_tool in ('square', 'circle'):
+            side = min(abs(bx - ax), abs(by - ay))
+            bx = ax + math.copysign(side, bx - ax)
+            by = ay + math.copysign(side, by - ay)
+        return bx, by
+
+    def _roi_shape_points(self) -> list[float]:
+        """What is being drawn, as a line in widget coordinates."""
+        tool = self.roi_tool
+        if tool in ('polygon', 'freehand'):
+            return [c for p in self._roi_pts for c in p]
+        (ax, ay), (bx, by) = self._roi_pts[0], self._roi_corner()
+        if tool in ('ellipse', 'circle'):
+            cx, cy, rx, ry = (ax + bx) / 2, (ay + by) / 2, (bx - ax) / 2, (by - ay) / 2
+            out = []
+            for i in range(73):
+                a = 2 * math.pi * i / 72
+                out.extend((cx + rx * math.cos(a), cy + ry * math.sin(a)))
+            return out
+        return [ax, ay, bx, ay, bx, by, ax, by, ax, ay]
+
+    def _roi_tool_changed(self, *args):
+        self._roi_pts = []
+        self._roi_drag = False
+        self._redraw_overlay()
+
+    def _roi_finish(self):
+        import roi
+        tool = self.roi_tool
+        if tool in ('polygon', 'freehand'):
+            pts = list(self._roi_pts)
+        else:
+            pts = [self._roi_pts[0], self._roi_corner()]
+        region = roi.make(tool, [self._widget_to_frac(*p) for p in pts])
+        self._roi_pts = []
+        self._roi_drag = False
+        self._redraw_overlay()
+        if self.on_roi_drawn:
+            self.on_roi_drawn(region)
+
+    def _roi_touch_down(self, touch) -> bool:
+        tool = self.roi_tool
+        if getattr(touch, 'button', 'left') == 'right':
+            # Right button: give up what is being drawn (and the tool).
+            self._roi_pts = []
+            self._redraw_overlay()
+            if self.on_roi_drawn:
+                self.on_roi_drawn(None)
+            return True
+        if not self._in_image(*touch.pos):
+            return True
+        if tool == 'polygon':
+            # A click is a corner; a double-click, or a click on the
+            # first corner, closes it.
+            first = self._roi_pts[0] if self._roi_pts else None
+            near = first is not None and len(self._roi_pts) >= 3 and \
+                math.hypot(touch.x - first[0], touch.y - first[1]) < 10
+            if touch.is_double_tap or near:
+                if len(self._roi_pts) >= 3:
+                    self._roi_finish()
+                return True
+            self._roi_pts.append((touch.x, touch.y))
+            self._redraw_overlay()
+            return True
+        self._roi_pts = [(touch.x, touch.y)]
+        self._roi_drag = True
+        touch.grab(self)
+        return True
+
+    def on_touch_move(self, touch):
+        if touch.grab_current is self and self._roi_drag:
+            x, y, w, h = self._display_rect()
+            p = (min(max(touch.x, x), x + w), min(max(touch.y, y), y + h))
+            if self.roi_tool == 'freehand':
+                self._roi_pts.append(p)
+            else:
+                self._roi_pts = [self._roi_pts[0], p]
+            self._redraw_overlay()
+            return True
+        return super().on_touch_move(touch)
+
+    def on_touch_up(self, touch):
+        if touch.grab_current is self and self._roi_drag:
+            touch.ungrab(self)
+            if len(self._roi_pts) >= 2:
+                self._roi_finish()
+            else:
+                self._roi_pts = []
+                self._roi_drag = False
+            return True
+        return super().on_touch_up(touch)
 
     # --------------------------------------------------------------- input
 
@@ -309,6 +465,8 @@ class ZoomPanCameraWidget(Image):
                 if self.on_focus_scroll:
                     self.on_focus_scroll(1 if touch.button == 'scrolldown' else -1)
                 return True
+            if self.roi_tool:
+                return self._roi_touch_down(touch)
             if touch.is_double_tap:
                 x, y, w, h = self._display_rect()
                 if w > 1 and h > 1 and self._frame_px_w > 0:

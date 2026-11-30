@@ -974,7 +974,7 @@ LumaViewProMainLayout:
                     Collapsible:
                         title: 'FAST TIME-LAPSE (one colour, here)'
                         WrapLabel:
-                            text: app.fast_plan(app.selected_channel, fast_frames_input.text, fast_duration_input.text, fast_cycle_input.text, fast_lines_input.text)
+                            text: app.fast_plan(app.selected_channel, fast_frames_input.text, fast_duration_input.text, fast_cycle_input.text, fast_lines_input.text, app.roi_on, app.roi_info)
                         FieldRow:
                             PanelLabel:
                                 text: 'Frames'
@@ -1116,6 +1116,7 @@ LumaViewProMainLayout:
                 ZoomPanCameraWidget:
                     id: main_camera_viewport
                     show_crosshair: app.crosshair_on
+                    roi_tool: app.roi_tool
                 # The plate map moves in here when it is shown large
                 # (app.set_map_big); the camera view then has no width.
                 BoxLayout:
@@ -1221,6 +1222,91 @@ LumaViewProMainLayout:
                     height: '24dp'
                     background_color: RED if app.worker_busy else ACCENT
                     on_press: app.toggle_overview_spiral()
+            # Region of interest: drawn on the camera view with one of the
+            # tools; the image is then cut to the rectangle around it.
+            BoxLayout:
+                size_hint_y: None
+                height: 0 if app.map_big else '20dp'
+                opacity: 0 if app.map_big else 1
+                disabled: app.map_big
+                spacing: '4dp'
+                Label:
+                    text: 'Region:'
+                    size_hint_x: None
+                    width: '46dp'
+                    color: TXT_DIM
+                    font_size: '10sp'
+                FlatButton:
+                    text: 'Rectangle'
+                    size_hint_x: None
+                    width: '62dp'
+                    height: '20dp'
+                    font_size: '10sp'
+                    background_color: ACCENT if app.roi_tool == 'rectangle' else PANEL2
+                    on_press: app.roi_pick_tool('rectangle')
+                FlatButton:
+                    text: 'Square'
+                    size_hint_x: None
+                    width: '50dp'
+                    height: '20dp'
+                    font_size: '10sp'
+                    background_color: ACCENT if app.roi_tool == 'square' else PANEL2
+                    on_press: app.roi_pick_tool('square')
+                FlatButton:
+                    text: 'Ellipse'
+                    size_hint_x: None
+                    width: '50dp'
+                    height: '20dp'
+                    font_size: '10sp'
+                    background_color: ACCENT if app.roi_tool == 'ellipse' else PANEL2
+                    on_press: app.roi_pick_tool('ellipse')
+                FlatButton:
+                    text: 'Circle'
+                    size_hint_x: None
+                    width: '46dp'
+                    height: '20dp'
+                    font_size: '10sp'
+                    background_color: ACCENT if app.roi_tool == 'circle' else PANEL2
+                    on_press: app.roi_pick_tool('circle')
+                FlatButton:
+                    text: 'Polygon'
+                    size_hint_x: None
+                    width: '54dp'
+                    height: '20dp'
+                    font_size: '10sp'
+                    background_color: ACCENT if app.roi_tool == 'polygon' else PANEL2
+                    on_press: app.roi_pick_tool('polygon')
+                FlatButton:
+                    text: 'Freehand'
+                    size_hint_x: None
+                    width: '60dp'
+                    height: '20dp'
+                    font_size: '10sp'
+                    background_color: ACCENT if app.roi_tool == 'freehand' else PANEL2
+                    on_press: app.roi_pick_tool('freehand')
+                FlatButton:
+                    text: 'Cut to region: ON' if app.roi_on else 'Cut to region: off'
+                    size_hint_x: None
+                    width: '104dp'
+                    height: '20dp'
+                    font_size: '10sp'
+                    background_color: ACCENT if app.roi_on else PANEL2
+                    on_press: app.roi_toggle()
+                FlatButton:
+                    text: 'Remove'
+                    size_hint_x: None
+                    width: '54dp'
+                    height: '20dp'
+                    font_size: '10sp'
+                    on_press: app.roi_clear()
+                Label:
+                    text: app.roi_info
+                    color: TXT_DIM
+                    font_size: '10sp'
+                    halign: 'left'
+                    valign: 'middle'
+                    text_size: self.size
+                    shorten: True
             BoxLayout:
                 size_hint_y: None
                 height: '18dp'

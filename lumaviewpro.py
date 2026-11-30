@@ -182,6 +182,7 @@ import run_guard
 run_guard.install(LOGS_DIR)
 import run_mirror
 import fast_timelapse
+import roi
 
 
 class _LogAndContinue(ExceptionHandler):
@@ -313,6 +314,15 @@ class LumaViewProApp(ExperimentWizardMixin, App):
     run_fraction = NumericProperty(0.0)
     run_line = StringProperty('')
     fast_info = StringProperty('')        # fast time-lapse: the last one
+    # Region of interest drawn on the live image (roi.py): the tool the
+    # mouse draws with now, whether the image is cut to the region, and
+    # the region in words.
+    roi_tool = StringProperty('')
+    roi_on = BooleanProperty(False)
+    roi_info = StringProperty('')
+    roi_region = None
+    _roi_box = None               # the cut of the frame shown last, px
+    _cam_rows = (0.0, 1.0)        # part of the frame's height the camera reads
     map_big = BooleanProperty(False)      # plate map fills the image area
     pos_edit_mode = StringProperty('')    # map clicks: '', 'move' or 'add'
     zman_info = StringProperty('')        # manual z-stack: what will be run
@@ -462,7 +472,8 @@ class LumaViewProApp(ExperimentWizardMixin, App):
         self.root_widget = self.root
         viewport = self.root.ids.get('main_camera_viewport')
         if viewport:
-            viewport.on_image_double_click = self.on_image_double_click
+            viewport.on_image_double_click = self._viewport_double_click
+            viewport.on_roi_drawn = self.roi_drawn
             viewport.on_focus_scroll = self.on_focus_scroll
         plate = self.root.ids.get('plate_map')
         if plate:
@@ -902,6 +913,9 @@ class LumaViewProApp(ExperimentWizardMixin, App):
                 return
             tint = CHANNEL_LUTS.get(ch, (1.0, 1.0, 1.0))
             viewport.autoscale = self.autoscale_on
+            frame_full = frame
+            frame, self._roi_box, viewport.roi_view = self._roi_shown(frame)
+            viewport.roi_region = self.roi_region
             viewport.update_frame_texture(
                 frame, tint=tint, significant_bits=self.significant_bits,
                 clip_level=(acq.saturation_level(self.significant_bits)
@@ -910,7 +924,7 @@ class LumaViewProApp(ExperimentWizardMixin, App):
             plate = self.root.ids.get('plate_map')
             if plate is not None and plate.live_texture is not None:
                 plate.canvas.ask_update()
-            self._preview_when_resting(frame, ch)
+            self._preview_when_resting(frame_full, ch)
 
     def _position_poller(self):
         while True:
@@ -960,14 +974,16 @@ class LumaViewProApp(ExperimentWizardMixin, App):
             return None
         h, w = f.shape[:2]
         return self._image_corners_rel(self.stage_x_um, self.stage_y_um,
-                                       w, h, live=True)
+                                       w, h, live=True, box=self._roi_box)
 
     def _image_corners_rel(self, x_um: float, y_um: float, w: int, h: int,
-                           live: bool = False):
+                           live: bool = False, box=None):
         """Plate position (mm from the A1 center) of the corners of a
-        ``w`` x ``h`` pixel image taken with the stage at (x_um, y_um)."""
-        px = ((-w / 2.0, -h / 2.0), (w / 2.0, -h / 2.0),
-              (w / 2.0, h / 2.0), (-w / 2.0, h / 2.0))
+        ``w`` x ``h`` pixel image taken with the stage at (x_um, y_um);
+        with ``box`` (x0, y0, x1, y1 in its pixels) of that part of it."""
+        x0, y0, x1, y1 = box if box else (0, 0, w, h)
+        px = ((x0 - w / 2.0, y0 - h / 2.0), (x1 - w / 2.0, y0 - h / 2.0),
+              (x1 - w / 2.0, y1 - h / 2.0), (x0 - w / 2.0, y1 - h / 2.0))
         inv = None
         A = self._img_cal_matrix(live)
         if A is not None:
@@ -1780,10 +1796,99 @@ class LumaViewProApp(ExperimentWizardMixin, App):
         self.worker.request_cancel()
         self._set_status('Cancel requested...')
 
+    # ------------------------------------------------ region of interest
+
+    def _roi_shown(self, frame):
+        """(what to show of ``frame``, its cut in the frame's pixels or
+        None, the part of the full frame that is: x0, y0, x1, y1 as
+        fractions). The whole frame unless the image is cut to a region;
+        while a region is drawn, the whole frame as well."""
+        r0, r1 = self._cam_rows
+        region = self.roi_region
+        if not self.roi_on or region is None or self.roi_tool:
+            return frame, None, (0.0, r0, 1.0, r1)
+        h, w = frame.shape[:2]
+        x0, y0, x1, y1 = roi.pixels(region, w, h, (r0, r1))
+        view = (x0 / w, r0 + y0 / h * (r1 - r0),
+                x1 / w, r0 + y1 / h * (r1 - r0))
+        return frame[y0:y1, x0:x1], (x0, y0, x1, y1), view
+
+    def _viewport_double_click(self, dx_px: float, dy_px: float):
+        """Double-click on the camera view: (dx, dy) from the centre of
+        what is shown. With the image cut to a region that centre is not
+        the centre of the frame."""
+        f, box = self.latest_frame, self._roi_box
+        if box and f is not None:
+            h, w = f.shape[:2]
+            dx_px += (box[0] + box[2]) / 2.0 - w / 2.0
+            dy_px += (box[1] + box[3]) / 2.0 - h / 2.0
+        self.on_image_double_click(dx_px, dy_px)
+
+    def roi_pick_tool(self, tool: str):
+        """A drawing tool was pressed: the mouse draws a region with it
+        on the camera view (the whole frame is shown to draw on). The same
+        button again puts the tool away."""
+        if self.worker_busy:
+            self._set_status('Region of interest: not while an acquisition '
+                             'is running')
+            return
+        if self.map_big:
+            self.set_map_big(False)
+        self.roi_tool = '' if self.roi_tool == tool else tool
+        how = {'polygon': 'click the corners; double-click (or click the '
+                          'first corner) to close it',
+               'freehand': 'hold the left button and draw around it'}.get(
+            tool, 'hold the left button and drag from corner to corner')
+        self._set_status(f'Region of interest, {tool}: {how}. Right-click '
+                         f'gives up.' if self.roi_tool else
+                         'Region of interest: tool put away')
+
+    def roi_drawn(self, region):
+        """From the camera view: a region was drawn (None: given up)."""
+        self.roi_tool = ''
+        if region is None:
+            self._set_status('Region of interest: nothing drawn')
+            return
+        self.roi_region = region
+        self.roi_on = True
+        self._roi_refresh()
+        self._set_status(f'Region of interest: {self.roi_info}. The image is '
+                         f'cut to its rectangle; a fast time-lapse records '
+                         f'that.')
+
+    def roi_toggle(self):
+        if self.roi_region is None:
+            self._set_status('Region of interest: draw one first (the tools '
+                             'under the image)')
+            return
+        self.roi_on = not self.roi_on
+        self._roi_refresh()
+
+    def roi_clear(self):
+        self.roi_tool = ''
+        self.roi_region = None
+        self.roi_on = False
+        self._roi_refresh()
+        self._set_status('Region of interest removed: the whole frame')
+
+    def _roi_refresh(self):
+        w = h = 0
+        f = self.latest_frame
+        if f is not None and self._cam_rows == (0.0, 1.0):
+            b = max(int(getattr(self, '_live_bin', 1)), 1)
+            h, w = f.shape[0] * b, f.shape[1] * b
+        self.roi_info = roi.describe(self.roi_region, w, h) \
+            if self.roi_region is not None else ''
+
+    def _roi_for_recording(self):
+        """The region a recording is cut to: the one drawn while the
+        image is cut to it, else None."""
+        return self.roi_region if self.roi_on else None
+
     # ------------------------------------------------- fast time-lapse
 
     def fast_plan(self, channel: str, frames_text: str, duration_text: str,
-                  cycle_text: str, lines_text: str = '') -> str:
+                  cycle_text: str, lines_text: str = '', *shown) -> str:
         """What "Record" will do with the fields as they are, in words."""
         lines = int(self._f(lines_text, 0) or 0)
         frames = int(self._f(frames_text, 0) or 0)
@@ -1800,6 +1905,9 @@ class LumaViewProApp(ExperimentWizardMixin, App):
                if ends else 'until Stop')
         strip = (f' The camera reads {lines} lines only (a strip across the '
                  f'middle of the field).' if lines > 0 else '')
+        if self.roi_on and self.roi_region is not None:
+            strip = (f' Only the region of interest ({self.roi_info}); the '
+                     f'camera reads its lines only.')
         return (f'{channel}, where the stage is now: '
                 f'{fast_timelapse.describe_cycle(cycle)}; {end}.{strip}')
 
@@ -1842,6 +1950,12 @@ class LumaViewProApp(ExperimentWizardMixin, App):
         cancel = self.worker.cancel
         pulsed = cycle >= fast_timelapse.LIGHT_OFF_FROM_S
         x_um, y_um, z_um = self.stage_x_um, self.stage_y_um, self.stage_z_um
+        # Cut to the region of interest, when the image is: the camera
+        # reads its lines only (the speed), the columns are cut here.
+        region = self._roi_for_recording()
+        self._roi_refresh()
+        roi_words = self.roi_info
+        cut = {'rows': (0.0, 1.0), 'region': region}
         self.live_channel = ch
         shown = {'t': 0.0}
 
@@ -1851,9 +1965,13 @@ class LumaViewProApp(ExperimentWizardMixin, App):
                 self.hw.set_channel(ch, cs)
                 frame = self.hw.grab_settled(settle_s=0.1)
                 self.hw.leds_off()
-                return frame
-            # The light stays on: every frame the camera gives is used.
-            return self.hw.grab_next()
+            else:
+                # The light stays on: every frame the camera gives is used.
+                frame = self.hw.grab_next()
+            if cut['region'] is not None and frame is not None:
+                frame = np.ascontiguousarray(
+                    roi.crop(frame, cut['region'], cut['rows']))
+            return frame
 
         def _progress(taken, t_s, last_cycle):
             self.watchdog.beat('run', 600.0, f'fast time-lapse frame {taken}')
@@ -1888,23 +2006,43 @@ class LumaViewProApp(ExperimentWizardMixin, App):
                 setattr(self, 'run_line', f'Fast time-lapse {ch}: starting'),
                 setattr(self, 'run_active', True)), 0)
             run_guard.keep_awake(True)
-            full_lines = got_lines = None
+            got_lines = None
+            roi_restore = None
             camera_note = ''
             try:
                 # Light and camera as the colour is set.
                 self.hw.set_channel(ch, cs)
-                if lines > 0:
-                    # Fewer lines read by the camera: a higher frame rate.
-                    # Put back to what it was when the recording is over.
-                    full_lines = self.hw.frame_lines()
-                    if full_lines:
-                        got_lines = self.hw.set_frame_lines(lines)
-                    if not got_lines:
-                        full_lines = None
-                        camera_note = ('; this camera did not take a number '
-                                       'of lines: the whole frame was recorded')
-                    else:
-                        camera_note = (f'; {got_lines} of {full_lines} lines')
+                # Fewer lines read by the camera: a higher frame rate. Put
+                # back to what it was when the recording is over.
+                rows0 = self.hw.frame_rows() \
+                    if region is not None or lines > 0 else None
+                if region is not None:
+                    camera_note = f'; region of interest ({roi_words})'
+                elif lines > 0 and rows0 and lines < rows0[1]:
+                    # The lines of the panel: a strip across the middle.
+                    half = lines / rows0[1] / 2.0
+                    cut['region'] = roi.make(
+                        'rectangle', [(0.0, 0.5 - half), (1.0, 0.5 + half)])
+                    camera_note = f'; {lines} of {rows0[1]} lines'
+                if cut['region'] is not None and rows0:
+                    top0, full = rows0
+                    y0, n = roi.camera_rows(cut['region'], full)
+                    roi_restore = rows0
+                    got = self.hw.set_frame_rows_fastest(top0 + y0, n, rows0)
+                    if got:
+                        got_lines = got[1]
+                        cut['rows'] = ((got[0] - top0) / full,
+                                       (got[0] - top0 + got[1]) / full)
+                        self._cam_rows = cut['rows']
+                        camera_note += (
+                            f'; the camera read {got[1]} lines'
+                            + (' (it is slower with fewer; the rest was cut '
+                               'away here)' if got[1] >= n + 8 else ''))
+                if (region is not None or lines > 0) and not got_lines:
+                    camera_note += ('; this camera did not take a number of '
+                                    'lines: whole frames were read'
+                                    + (' and cut' if cut['region'] is not None
+                                       else ''))
                 fps = self.hw.camera_frame_rate()
                 if fps:
                     camera_note += (f'; the camera gives up to {fps:.1f} '
@@ -1922,13 +2060,29 @@ class LumaViewProApp(ExperimentWizardMixin, App):
                         'asked_for': {'frames': frames or None,
                                       'duration_s': duration or None,
                                       'cycle_s': cycle,
-                                      'lines': lines or None},
+                                      'lines': (lines or None)
+                                      if region is None else None},
+                        'region_of_interest': None if region is None else {
+                            'shape': region['kind'],
+                            'points': [list(p) for p in region['points']],
+                            'rectangle': list(roi.bounds(region)),
+                            'in_words': roi_words,
+                            'note': 'the frames are the rectangle around the '
+                                    'shape. Points and rectangle (x0, y0, x1, '
+                                    'y1) are fractions of the full camera '
+                                    'frame, x to the right, y down; the stage '
+                                    'position is the centre of the FULL '
+                                    'frame'},
                         'camera_lines': got_lines,
-                        'camera_lines_full_frame': full_lines,
+                        'camera_lines_tried': [
+                            {'lines': n, 'frames_per_s': f} for _, n, f in
+                            getattr(self.hw, 'rows_tried', [])]
+                        if got_lines else None,
+                        'camera_lines_full_frame': rows0[1] if rows0 else None,
                         'camera_lines_note': (
                             'the lines are a strip centred in the full frame; '
                             'the stage position is the centre of both'
-                            if got_lines else None),
+                            if got_lines and region is None else None),
                         'camera_frame_rate': fps,
                         'light': ('on for each frame only' if pulsed
                                   else 'on throughout'),
@@ -1958,13 +2112,15 @@ class LumaViewProApp(ExperimentWizardMixin, App):
                     self.hw.leds_off()
                 except Exception:
                     pass
-                if full_lines:
-                    back = self.hw.set_frame_lines(full_lines)
-                    if back != full_lines:
+                if roi_restore:
+                    back = self.hw.set_frame_rows(*roi_restore)
+                    if back != roi_restore:
                         failed = failed or (
-                            f'the camera is at {back} lines, not back at '
-                            f'{full_lines}: restart the application')
+                            f'the camera reads lines {back}, not {roi_restore} '
+                            f'(first, number) as before: restart the '
+                            f'application')
                         run_guard.log_error(f'fast time-lapse: {failed}')
+                self._cam_rows = (0.0, 1.0)
                 Clock.schedule_once(
                     lambda dt: setattr(self, 'live_channel', 'OFF'), 0)
                 if rec is not None:
@@ -2582,7 +2738,7 @@ class LumaViewProApp(ExperimentWizardMixin, App):
             else 'IMG'
         path =os.path.join(self._out_base(),
                             f'snap_{ch}_{time.strftime("%Y%m%d_%H%M%S")}.tiff')
-        acq.save_image(path, frame)
+        acq.save_image(path, self._roi_shown(frame)[0])
         if ch in CHANNELS:
             self.leave_preview(ch, frame, self.stage_x_um, self.stage_y_um)
         self._set_status(f'Saved {os.path.basename(path)}')
@@ -3637,7 +3793,10 @@ class LumaViewProApp(ExperimentWizardMixin, App):
         if f is None:
             return
         h, w = f.shape[:2]
-        self.on_image_double_click(fx * w, fy * h)
+        if self._roi_box:
+            x0, y0, x1, y1 = self._roi_box
+            w, h = x1 - x0, y1 - y0
+        self._viewport_double_click(fx * w, fy * h)
 
     def _lens_hint(self) -> str:
         """A sentence for the status line when the measured image scale is

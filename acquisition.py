@@ -598,7 +598,105 @@ class ScopeHW:
                     pass
                 return int(node.GetValue())
             except Exception:
+                self._keep_grabbing(cam)
                 return None
+
+    def frame_rows(self) -> tuple[int, int] | None:
+        """(first line on the sensor, number of lines) the camera reads
+        now, or None when the camera cannot say."""
+        with self.lock:
+            cam = self.camera
+            try:
+                return (int(cam.active.OffsetY.GetValue()),
+                        int(cam.active.Height.GetValue()))
+            except Exception:
+                return None
+
+    def set_frame_rows(self, top: int, lines: int) -> tuple[int, int] | None:
+        """Have the camera read ``lines`` rows from sensor line ``top`` on
+        (a region of interest that is not in the middle). The camera takes
+        both in its own steps: what is returned, (first line, lines), is
+        what it reads now and holds all of what was asked for wherever the
+        sensor allows. None when the camera cannot do it. Back to the full
+        frame with ``set_frame_lines``."""
+        with self.lock:
+            cam = self.camera
+            try:
+                h_node, o_node = cam.active.Height, cam.active.OffsetY
+                with cam.update_camera_config():
+                    o_node.SetValue(o_node.GetMin())
+                    lo, hi = int(h_node.GetMin()), int(h_node.GetMax())
+                    h_inc = max(int(h_node.GetInc()), 1)
+                    o_inc = max(int(o_node.GetInc()), 1)
+                    o_lo = int(o_node.GetMin())
+                    # The first line down to a step, the number of lines
+                    # up to one, so that nothing asked for is left out.
+                    first = o_lo + max(int(top) - o_lo, 0) // o_inc * o_inc
+                    end = max(int(top), first) + max(int(lines), 1)
+                    want = min(max(end - first, lo), hi)
+                    want = min(lo + -(-(want - lo) // h_inc) * h_inc,
+                               lo + (hi - lo) // h_inc * h_inc)
+                    h_node.SetValue(int(want))
+                    first = min(first, int(o_node.GetMax()) // o_inc * o_inc)
+                    o_node.SetValue(int(first))
+                try:
+                    cam.cam_image_handler.reset()
+                except Exception:
+                    pass
+                return int(o_node.GetValue()), int(h_node.GetValue())
+            except Exception:
+                self._keep_grabbing(cam)
+                return None
+
+    @staticmethod
+    def _keep_grabbing(cam) -> None:
+        """After a change of the camera's frame that failed part-way: the
+        stock driver stops the camera for the change and only starts it
+        again when nothing went wrong."""
+        try:
+            if not cam.active.IsGrabbing():
+                cam.start_grabbing()
+        except Exception:
+            pass
+
+    # Heights tried when the lines asked for are few: below some number of
+    # lines this camera is no faster but SLOWER (20 lines gave the 38
+    # frames a second of the full frame, 100 and 178 lines gave 184).
+    TALLER_LINES = (32, 48, 64, 96, 128, 192, 256)
+
+    def set_frame_rows_fastest(self, top: int, lines: int,
+                               within: tuple[int, int]
+                               ) -> tuple[int, int, float | None] | None:
+        """As ``set_frame_rows``, but with the number of lines the camera
+        is fastest at: the lines asked for or, when the camera says it
+        gives more frames a second with more lines, the fewest lines that
+        give that, around the ones asked for and inside ``within`` (first
+        line, lines: the full frame). Returns (first line, lines, frames a
+        second or None), or None when the camera cannot do it."""
+        w_top, w_lines = int(within[0]), int(within[1])
+        tried = []
+        self.rows_tried = []
+        for n in (int(lines),) + tuple(h for h in self.TALLER_LINES
+                                       if int(lines) < h <= w_lines):
+            t = int(top) - (n - int(lines)) // 2
+            t = min(max(t, w_top), w_top + w_lines - n)
+            got = self.set_frame_rows(t, n)
+            if got is None:
+                break
+            fps = self.camera_frame_rate()
+            if fps is None:
+                return got + (None,)        # no way to compare: as asked
+            tried.append((t, n, fps))
+        # For the record of the recording: (first line, lines, frames/s).
+        self.rows_tried = [(t, n, round(f, 2)) for t, n, f in tried]
+        if not tried:
+            return None
+        best = max(f for _, _, f in tried)
+        t, n, _ = next(c for c in tried if c[2] >= 0.98 * best)
+        got = self.set_frame_rows(t, n)
+        if got is None:
+            return None
+        return got + (self.camera_frame_rate(),)
 
     def camera_frame_rate(self) -> float | None:
         """Frames a second the camera says it gives with its settings as
