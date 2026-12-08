@@ -337,9 +337,15 @@ class LumaViewProApp(ExperimentWizardMixin, App):
     # ('ome-tiff' or 'zarr'), one file for the whole run ('run-ome-tiff',
     # 'run-zarr'), or single-page TIFFs ('single').
     save_format = StringProperty('position')
-    # Where runs kept on a network drive are written first ('' = the
-    # local disk run_mirror chooses): see run_mirror.
+    # Where runs kept on a network drive or a USB disk are written first
+    # ('' = the internal disk run_mirror chooses): see run_mirror.
     spool_dir = StringProperty('')
+    # The local buffer: how much may wait there to be copied before
+    # timepoints are skipped, and whether local images are deleted once
+    # they are on the drive and checked (owner's decision, 2026-12-08).
+    buffer_gb = NumericProperty(300.0)
+    buffer_delete_on = BooleanProperty(True)
+    buffer_info = StringProperty('')
     lens_pos_info = StringProperty('')    # work position of the lens in use
     work_at_start_on = BooleanProperty(True)   # raise to it after homing
     # The plate map is drawn as a plate is always drawn: A1 top left. (It
@@ -511,6 +517,9 @@ class LumaViewProApp(ExperimentWizardMixin, App):
         self.watchdog = run_guard.Watchdog()
         Clock.schedule_interval(
             lambda dt: self.watchdog.beat('window', 60.0, 'drawing'), 2.0)
+        # What the local buffer does (shown under its settings).
+        Clock.schedule_once(self.refresh_buffer_info, 3.0)
+        Clock.schedule_interval(self.refresh_buffer_info, 10.0)
         # A protocol run that never ended (the program died during it).
         threading.Thread(target=self._check_last_run, daemon=True).start()
 
@@ -1942,7 +1951,8 @@ class LumaViewProApp(ExperimentWizardMixin, App):
             folder = acq.timestamp_dir(spool, 'fast')
             mirror = run_mirror.Mirror(
                 folder, os.path.join(keep_root, os.path.basename(folder)),
-                status_cb=self._set_status)
+                status_cb=self._set_status,
+                delete_after=self.buffer_delete_on)
             self._mirrors.append(mirror)
         else:
             folder = acq.timestamp_dir(self._out_base(), 'fast')
@@ -2961,9 +2971,9 @@ class LumaViewProApp(ExperimentWizardMixin, App):
         """What a run does with the two folders as they are set now."""
         keep = (output_dir or '').strip() or CAPTURES_DIR
         chosen = (spool_dir or '').strip()
-        if chosen and run_mirror.is_network_path(chosen):
-            return (f'{chosen} is a network drive and is not used as the '
-                    f'local folder.')
+        if chosen and run_mirror.needs_buffer(chosen):
+            return (f'{chosen} is on a network drive or a USB disk and is not '
+                    f'used as the local buffer; {self.spool_default()} is.')
         try:
             a = os.path.normcase(os.path.abspath(chosen)) if chosen else ''
             b = os.path.normcase(os.path.abspath(keep))
@@ -2971,27 +2981,29 @@ class LumaViewProApp(ExperimentWizardMixin, App):
             a = b = ''
         if chosen and (a == b or a.startswith(b.rstrip('\\/') + os.sep)):
             return f'A run is written straight to {keep}.'
-        if chosen or run_mirror.is_network_path(keep):
-            return (f'A run is written to {chosen or self.spool_default()} '
-                    f'while it is taken, and copied (checked) to {keep} in '
-                    f'the background. The local copy is kept.')
-        return (f'A run is written straight to {keep} (a local disk). Set a '
-                f'local folder to have it written there first.')
+        if run_mirror.needs_buffer(keep):
+            kind = ('a network drive' if run_mirror.is_network_path(keep)
+                    else 'a USB / removable disk')
+            return (f'{keep} is on {kind}: a run is written to '
+                    f'{chosen or self.spool_default()} while it is taken and '
+                    f'copied (checked) to {keep} in the background.')
+        return (f'A run is written straight to {keep} (an internal disk).')
 
     def set_spool_dir(self, text: str):
         """The local folder a run is written to while it is taken ('' =
-        chosen by the program when the data folder is a network drive)."""
+        chosen by the program) when it is kept on a network or USB drive."""
         text = text.strip()
-        if text and run_mirror.is_network_path(text):
-            self._set_status(f'{text} is a network drive: choose a folder on '
-                             f'a disk of this PC for the local saving')
+        if text and run_mirror.needs_buffer(text):
+            self._set_status(f'{text} is on a network drive or a USB disk: '
+                             f'choose a folder on an internal disk of this PC '
+                             f'for the local buffer')
             return
         self.spool_dir = text
         self._persist()
+        self.refresh_buffer_info()
         if not text:
-            self._set_status('Local folder for runs: chosen automatically ('
-                             + self.spool_default() + ' when the data folder '
-                             'is a network drive)')
+            self._set_status('Local buffer: chosen automatically ('
+                             + self.spool_default() + ')')
             return
         free = run_guard.free_disk_gb(text if os.path.isdir(text)
                                       else os.path.splitdrive(text)[0] + os.sep)
@@ -3009,6 +3021,112 @@ class LumaViewProApp(ExperimentWizardMixin, App):
             os.startfile(path)
         except Exception as e:
             self._set_status(f'Open folder failed: {e}')
+
+    def set_buffer_gb(self, text: str):
+        """How much may wait in the local buffer to be copied before a run
+        skips timepoints (GB)."""
+        try:
+            gb = float(str(text).strip())
+        except ValueError:
+            self._set_status(f'Buffer size: "{text}" is not a number of GB')
+            return
+        if gb < 1.0:
+            self._set_status('Buffer size: at least 1 GB')
+            return
+        self.buffer_gb = gb
+        self._persist()
+        self.refresh_buffer_info()
+        self._set_status(f'Local buffer: up to {gb:g} GB waiting to be copied')
+
+    def set_buffer_delete(self, on: bool):
+        self.buffer_delete_on = bool(on)
+        self._persist()
+        self.refresh_buffer_info()
+        self._set_status(
+            'Local images are deleted once they are on the drive and checked'
+            if on else 'Local images are kept after copying (the buffer then '
+                       'only empties when you delete them)')
+
+    def _timepoint_estimate(self) -> tuple[int, float] | None:
+        """(images, GB) of one timepoint of the protocol as it is set up
+        now, or None before the camera has given a frame."""
+        plane_mb = self._plane_mb_estimate()
+        channels = [ch for ch in CHANNELS if self.channel_settings[ch].enabled]
+        if plane_mb is None or not channels:
+            return None
+        images = 0
+        for p in (self.protocol_positions or [{}]):
+            opt = self.zstack_optout.get(p.get('well') or '', ())
+            for ch in channels:
+                images += 1 if ('*' in opt or ch in opt) else len(
+                    acq.zstack_planes(0.0, self.channel_settings[ch],
+                                      self.use_z_offsets_on))
+        return images, images * plane_mb / 1024.0
+
+    def refresh_buffer_info(self, *_):
+        """What the local buffer does for the folders and protocol as they
+        are set now (shown under the buffer settings)."""
+        try:
+            keep = (self.output_dir or '').strip() or CAPTURES_DIR
+            chosen = self.spool_dir.strip()
+            if chosen and run_mirror.needs_buffer(chosen):
+                chosen = ''
+            root = chosen or self.spool_default()
+            a = os.path.normcase(os.path.abspath(chosen)) if chosen else ''
+            b = os.path.normcase(os.path.abspath(keep))
+            if not run_mirror.needs_buffer(keep) or (chosen and (
+                    a == b or a.startswith(b.rstrip('\\/') + os.sep))):
+                self.buffer_info = (f'The buffer is not used now: {keep} is on '
+                                    f'an internal disk and is written directly.')
+                return
+            free = run_guard.free_disk_gb(
+                root if os.path.isdir(root)
+                else os.path.splitdrive(root)[0] + os.sep)
+            waiting = run_mirror.waiting_gb(self._mirrors)
+            parts = [f'Buffer in {root}: up to {self.buffer_gb:g} GB; '
+                     f'{waiting:.1f} GB waiting to be copied now'
+                     + (f'; {free:.0f} GB free on that disk' if free is not None
+                        else '') + '.']
+            est = self._timepoint_estimate()
+            if est and est[1] > 0:
+                n = int(self.buffer_gb // est[1])
+                interval_s = 0.0
+                try:
+                    interval_s = max(float(
+                        self.root.ids.protocol_interval_input.text), 0.0) * 60.0
+                except Exception:
+                    pass
+                parts.append(
+                    f'One timepoint of this protocol is about {est[1]:.1f} GB '
+                    f'({est[0]} images): the buffer holds about {n} timepoints'
+                    + (f', {experiment.duration_text(n * interval_s)} of the '
+                       f'run,' if interval_s > 0 and n > 0 else '')
+                    + ' while the drive is away.')
+            if self.buffer_delete_on:
+                parts.append('Local images are deleted once they are on the '
+                             'drive and checked; when the buffer is full, '
+                             'timepoints are skipped until there is room.')
+            else:
+                parts.append('Local images are KEPT after copying: the buffer '
+                             'does not empty, and a run stops when the disk is '
+                             'nearly full.')
+            if free is not None and free < self.buffer_gb:
+                parts.append(f'WARNING: that disk has only {free:.0f} GB free, '
+                             f'less than the buffer size.')
+            self.buffer_info = ' '.join(parts)
+        except Exception as e:
+            self.buffer_info = f'(buffer: {e})'
+
+    def _no_well_folder(self) -> str:
+        """The folder of a run's positions that are in no well: named after
+        the dish or slide, 'outside_wells' on a plate, 'positions' without
+        a plate definition."""
+        lw = self.current_labware
+        if self.no_plate_on or lw is None:
+            return 'positions'
+        if lw.rows * lw.cols <= 1:
+            return well_file.folder_name(lw.name)
+        return 'outside_wells'
 
     def browse_dir(self, which: str):
         """Pick the data ('output'), local ('spool') or autosave
@@ -5365,11 +5483,17 @@ class LumaViewProApp(ExperimentWizardMixin, App):
         spool = run_mirror.spool_for(keep_root, self.spool_dir,
                                      self._spool_fallback())
         mirror = None
+        # The online processing reads single-page files back from the run
+        # folder: they stay there until it is through.
+        proc_done = threading.Event()
         if spool:
             base_dir = acq.timestamp_dir(spool, 'protocol')
             keep_dir = os.path.join(keep_root, os.path.basename(base_dir))
-            mirror = run_mirror.Mirror(base_dir, keep_dir,
-                                       status_cb=self._set_status)
+            mirror = run_mirror.Mirror(
+                base_dir, keep_dir, status_cb=self._set_status,
+                delete_after=self.buffer_delete_on,
+                hold=(lambda: proc is not None and not proc_done.is_set())
+                if self.save_format == 'single' else None)
             self._mirrors.append(mirror)
             self._set_status(f'This run is written to {base_dir} and copied '
                              f'to {keep_dir} in the background')
@@ -5445,11 +5569,13 @@ class LumaViewProApp(ExperimentWizardMixin, App):
                               'objective': self.objective_name or '',
                               'shading': 'measured from the run (Quark)'},
                         single_writer=acq.save_image,
-                        name_of=experiment.file_name)
+                        name_of=experiment.file_name,
+                        no_well_folder=self._no_well_folder())
                 proc = online_processing.OnlineProcessor(
                     base_dir, positions, channels,
                     compose=self.compose_on, stitch=self.stitch_on,
                     shading=run_shading, corrected_saver=corrected,
+                    no_well_folder=self._no_well_folder(),
                     # A is the image shift per um of stage travel; a tile
                     # sits on the canvas the opposite way.
                     px_per_um=(-A if A is not None else np.eye(2) / scale),
@@ -5459,6 +5585,7 @@ class LumaViewProApp(ExperimentWizardMixin, App):
                     done_cb=lambda summary, videos: (
                         # The planes kept for the processing are no longer
                         # needed: the well files are the data.
+                        proc_done.set(),
                         saver.remove_planes(),
                         mirror.finish() if mirror is not None else None,
                         Clock.schedule_once(
@@ -5482,6 +5609,7 @@ class LumaViewProApp(ExperimentWizardMixin, App):
                   'objective': self.objective_name or ''},
             single_writer=acq.save_image,
             name_of=experiment.file_name,
+            no_well_folder=self._no_well_folder(),
             # A drive that stops answering: the run waits and carries on
             # (well_file.retry_io); Stop ends the waiting.
             on_wait=self._set_status, should_stop=cancel.is_set,
@@ -5561,7 +5689,7 @@ class LumaViewProApp(ExperimentWizardMixin, App):
                 f'WARNING: this run needs about {need_gb:.0f} GB and the disk '
                 f'has {free_gb:.0f} GB free: it will stop (files closed) when '
                 f'the disk is nearly full')
-        state = {'how': None, 'failed': 0, 'missing': 0}
+        state = {'how': None, 'failed': 0, 'missing': 0, 'skipped': []}
 
         def _job():
             Clock.schedule_once(lambda dt: (
@@ -5571,6 +5699,12 @@ class LumaViewProApp(ExperimentWizardMixin, App):
             run_log = run_guard.RunLog(base_dir, LOGS_DIR, about)
             state['log'] = run_log
             self._active_run = (saver, run_log)
+            if mirror is not None:
+                run_log.write(
+                    f'local buffer: written here, copied to {keep_dir}; up to '
+                    f'{self.buffer_gb:g} GB may wait to be copied; local images '
+                    + ('deleted once checked on the drive'
+                       if self.buffer_delete_on else 'kept'))
             # Windows must not go to sleep part way through.
             run_guard.keep_awake(True)
             stopped = ''
@@ -5609,6 +5743,16 @@ class LumaViewProApp(ExperimentWizardMixin, App):
                 if state['missing']:
                     run_log.write(f'{state["missing"]} images could not be '
                                   f'taken (no frame from the camera)')
+                if state['skipped']:
+                    run_log.write(
+                        f'{len(state["skipped"])} timepoints skipped because '
+                        f'the local buffer was full: '
+                        + ', '.join(str(t) for t in state['skipped']))
+                    Clock.schedule_once(lambda dt: self._set_status(
+                        f'{len(state["skipped"])} TIMEPOINTS WERE SKIPPED (the '
+                        f'drive did not take the images; local buffer full): '
+                        + ', '.join(str(t) for t in state['skipped'])
+                        + f'. See run.log in {base_dir}'), 6.0)
                 run_log.end(state['how'] or (
                     'stopped by the user' if cancel.is_set() else 'finished'))
                 self._active_run = None
@@ -5654,6 +5798,30 @@ class LumaViewProApp(ExperimentWizardMixin, App):
         # run does not walk out of it.
         af_state = {'missed': 0}
 
+        def _wait_next(cyc, t0) -> bool:
+            """Wait until the next timepoint is due; False if stopped."""
+            while time.time() - t0 < interval_s:
+                if cancel.is_set():
+                    break
+                remaining = interval_s - (time.time() - t0)
+                self._set_status(
+                    f'Protocol: cycle {cyc + 1}/{cycles} done, '
+                    f'next in {remaining / 60:.1f} min')
+                _progress(cyc, note=(
+                    f'timepoint {cyc + 1} of {cycles} done, next '
+                    f'in {experiment.duration_text(remaining)}'))
+                time.sleep(min(2.0, max(remaining, 0.1)))
+            return not cancel.is_set()
+
+        def _buffer_full() -> float | None:
+            """GB waiting in the local buffer to be copied, when that is
+            over its size (the drive has not taken the images for a
+            while); None when there is room, or no buffer that empties."""
+            if mirror is None or not self.buffer_delete_on:
+                return None
+            waiting = run_mirror.waiting_gb(self._mirrors)
+            return waiting if waiting >= self.buffer_gb else None
+
         def _run():
             for cyc in range(cycles):
                 t0 = time.time()
@@ -5662,6 +5830,25 @@ class LumaViewProApp(ExperimentWizardMixin, App):
                 self._set_status(f'Protocol timepoint {cyc + 1}/{cycles}...')
                 prog['cyc_done'] = 0
                 prog['t0'] = t0
+
+                # The local buffer is full: this timepoint is skipped and
+                # the schedule kept; the next is taken when there is room.
+                full = _buffer_full()
+                if full is not None:
+                    state['skipped'].append(cyc + 1)
+                    state['log'].error(
+                        f'timepoint {cyc + 1} SKIPPED: {full:.0f} GB are waiting '
+                        f'in the local buffer to be copied (size '
+                        f'{self.buffer_gb:g} GB); '
+                        + (mirror.progress() if mirror is not None else ''))
+                    self._set_status(
+                        f'TIMEPOINT {cyc + 1} SKIPPED: the local buffer is full '
+                        f'({full:.0f} GB waiting; {mirror.progress()}). The run '
+                        f'goes on when the drive takes the images.')
+                    prog['done'] += cycle_total
+                    if cyc < cycles - 1 and not _wait_next(cyc, t0):
+                        break
+                    continue
 
                 # Autofocus at the one AF point (every af_every-th
                 # timepoint). Its result moves the whole focus surface up
@@ -5742,20 +5929,8 @@ class LumaViewProApp(ExperimentWizardMixin, App):
                 self._persist()
                 self.watchdog.rest('run')
 
-                if cyc < cycles - 1:
-                    while time.time() - t0 < interval_s:
-                        if cancel.is_set():
-                            break
-                        remaining = interval_s - (time.time() - t0)
-                        self._set_status(
-                            f'Protocol: cycle {cyc + 1}/{cycles} done, '
-                            f'next in {remaining / 60:.1f} min')
-                        _progress(cyc, note=(
-                            f'timepoint {cyc + 1} of {cycles} done, next '
-                            f'in {experiment.duration_text(remaining)}'))
-                        time.sleep(min(2.0, max(remaining, 0.1)))
-                    if cancel.is_set():
-                        break
+                if cyc < cycles - 1 and not _wait_next(cyc, t0):
+                    break
             Clock.schedule_once(lambda dt: setattr(self, 'live_channel', 'OFF'), 0)
             if not state['how']:        # else the status says why it stopped
                 self._set_status(
@@ -5900,6 +6075,8 @@ class LumaViewProApp(ExperimentWizardMixin, App):
             'save_format': self.save_format,
             'save_format_v2': True,
             'spool_dir': self.spool_dir,
+            'buffer_gb': float(self.buffer_gb),
+            'buffer_delete_on': bool(self.buffer_delete_on),
             'zman_mode': self.zman_mode,
             'zman_order': self.zman_order,
             'panel_widths': self.panel_widths,
@@ -5950,6 +6127,11 @@ class LumaViewProApp(ExperimentWizardMixin, App):
             self.save_format = d['save_format']
         if isinstance(d.get('spool_dir'), str):
             self.spool_dir = d['spool_dir'].strip()
+        try:
+            self.buffer_gb = max(float(d.get('buffer_gb', 300.0)), 1.0)
+        except (TypeError, ValueError):
+            pass
+        self.buffer_delete_on = bool(d.get('buffer_delete_on', True))
         self.zman_mode = ('centre' if d.get('zman_mode') == 'centre'
                           else 'ends')
         self.zman_order = ('channel' if d.get('zman_order') == 'channel'

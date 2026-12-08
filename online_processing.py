@@ -402,10 +402,13 @@ class OnlineProcessor:
                  cycles: int = 1, status_cb=None, done_cb=None,
                  max_stitch_pixels: float = MAX_STITCH_PIXELS,
                  shading: str = 'off', flat_field=None, apply_gain=None,
-                 corrected_saver=None):
+                 corrected_saver=None, no_well_folder: str = 'positions'):
         if shading not in SHADING_MODES:
             raise ValueError(f'shading must be one of {SHADING_MODES}')
         self.base_dir = base_dir
+        # Positions in no well (a dish, a slide): their folder's name, as
+        # the run's images (well_file.RunSaver).
+        self.no_well = no_well_folder or 'positions'
         self.positions = [dict(p) for p in positions]
         self.channels = list(channels)
         self.compose = bool(compose)
@@ -745,7 +748,7 @@ class OnlineProcessor:
                 + (f' {", ".join(single)} had no z-stack: its one plane is '
                    f'repeated on every z.' if single else ''))
         out = os.path.join(self._dir('composites', p.get('well') or
-                                     'positions'),
+                                     self.no_well),
                            f'{name}_composite_t{timepoint:04d}.tiff')
         write_hyperstack(out, planes(), n_z, chans, first.shape[0],
                          first.shape[1], first.dtype, ranges=ranges,

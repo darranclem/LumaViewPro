@@ -752,14 +752,21 @@ def _clean(value) -> str:
     return re.sub(r'[^A-Za-z0-9_-]+', '', str(value or ''))
 
 
-def position_path(base_dir: str, well: str | None, site: str, timepoint: int) -> str:
+def position_path(base_dir: str, well: str | None, site: str, timepoint: int,
+                  no_well: str = 'positions') -> str:
     """The file of one position at one timepoint ('position' format):
     ``<run folder>/<well>/<well>_<site>_t0001.ome.tiff``; without a well
-    (a dish, a slide) ``<run folder>/positions/<site>_t0001.ome.tiff``.
+    (a dish, a slide) ``<run folder>/<no_well>/<site>_t0001.ome.tiff``.
     ``timepoint`` counts from 1."""
     w, s_ = _clean(well), _clean(site) or 'P'
     name = '_'.join(([w] if w else []) + [s_, f't{int(timepoint):04d}'])
-    return os.path.join(base_dir, w or 'positions', name + '.ome.tiff')
+    return os.path.join(base_dir, w or no_well or 'positions', name + '.ome.tiff')
+
+
+def folder_name(text: str) -> str:
+    """``text`` (a labware name) as a folder name: ``Slide 75x25 mm`` ->
+    ``Slide_75x25_mm``."""
+    return re.sub(r'[^A-Za-z0-9-]+', '_', str(text or '')).strip('_') or 'positions'
 
 
 def sidecar_path(path: str) -> str:
@@ -819,7 +826,8 @@ class RunSaver:
                  z_step_um: float = 0.0, keep_planes: bool = False,
                  info: dict | None = None, single_writer=None, name_of=None,
                  patience_s: float | None = None, on_wait=None,
-                 should_stop=None, describe: dict | None = None):
+                 should_stop=None, describe: dict | None = None,
+                 no_well_folder: str = 'positions'):
         if fmt not in SAVE_FORMATS:
             raise ValueError(f'format must be one of {SAVE_FORMATS}, not {fmt!r}')
         # 'position': the file being written (key, writer), those that
@@ -836,6 +844,9 @@ class RunSaver:
         self._retry = {'patience_s': patience_s, 'on_wait': on_wait,
                        'should_stop': should_stop}
         self.base_dir = base_dir
+        # The folder of positions without a well (a dish, a slide, points
+        # outside the wells).
+        self.no_well = no_well_folder or 'positions'
         self.fmt = fmt
         self.um_per_px = um_per_px
         self.z_step_um = z_step_um
@@ -888,7 +899,7 @@ class RunSaver:
 
     def _save(self, frame, *, well, site, z_index, channel, timepoint,
               x_um, y_um, z_um, t_s, exposure_ms) -> str | None:
-        folder = os.path.join(self.base_dir, well or 'positions')
+        folder = os.path.join(self.base_dir, well or self.no_well)
         if self.fmt == 'single':
             return self._write_single_file(folder, well, site, z_index,
                                            channel, timepoint, frame)
@@ -908,7 +919,7 @@ class RunSaver:
             if not self.keep_planes:
                 return None
             return self._write_single_file(
-                os.path.join(self.base_dir, self.PLANES_DIR, well or 'positions'),
+                os.path.join(self.base_dir, self.PLANES_DIR, well or self.no_well),
                 well, site, z_index, channel, timepoint, frame)
         run = whole_run(self.fmt)
         key = '' if run else (well or '')
@@ -931,7 +942,7 @@ class RunSaver:
         if not self.keep_planes:
             return None
         return self._write_single_file(
-            os.path.join(self.base_dir, self.PLANES_DIR, well or 'positions'),
+            os.path.join(self.base_dir, self.PLANES_DIR, well or self.no_well),
             well, site, z_index, channel, timepoint, frame)
 
     # ------------------------------------- one file per position ('position')
@@ -941,7 +952,7 @@ class RunSaver:
         if self._pos is not None and self._pos[0] != key:
             self._end_position()
         if self._pos is None:
-            path = position_path(self.base_dir, well, site, timepoint)
+            path = position_path(self.base_dir, well, site, timepoint, self.no_well)
             again = self._started.get(key, 0)
             if again:
                 # Never over a file that is already there.

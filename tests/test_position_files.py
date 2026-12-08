@@ -240,15 +240,95 @@ def test_copying_cut_short_is_carried_on(tmp_path):
     assert run_mirror.resume_pending(str(src.parent)) == []
 
 
-def test_only_a_network_destination_is_written_locally_first(tmp_path, monkeypatch):
-    assert run_mirror.spool_for(str(tmp_path)) is None
-    # A local folder the user chose is always used, except the destination itself.
-    chosen = tmp_path / 'chosen'
-    assert run_mirror.spool_for(str(tmp_path / 'data'), str(chosen)) == str(chosen)
-    assert run_mirror.spool_for(str(chosen), str(chosen)) is None
-    assert run_mirror.spool_for(str(tmp_path), str(chosen)) is None
+def test_only_a_drive_that_can_go_away_is_written_locally_first(tmp_path, monkeypatch):
     monkeypatch.setattr(run_mirror, 'is_network_path',
                         lambda p: str(p).startswith('Y:'))
+    monkeypatch.setattr(run_mirror, 'is_external_path',
+                        lambda p: str(p).startswith('E:'))
+    chosen = tmp_path / 'chosen'
+    # An internal disk is written directly, whatever local folder is set.
+    assert run_mirror.spool_for(str(tmp_path)) is None
+    assert run_mirror.spool_for(str(tmp_path / 'data'), str(chosen)) is None
+    # A network drive or a USB disk goes through the local folder...
+    assert run_mirror.spool_for('Y:\\data', str(chosen)) == str(chosen)
+    assert run_mirror.spool_for('E:\\data', str(chosen)) == str(chosen)
+    # ... unless the local folder is the destination itself.
+    assert run_mirror.spool_for(str(chosen), str(chosen)) is None
+    # A local folder on a drive that can go away is not used as the buffer.
     spool = tmp_path / 'spool'
-    assert run_mirror.spool_for('Y:\\data', str(spool)) == str(spool)
     assert run_mirror.spool_for('Y:\\data', 'Y:\\also', str(spool)) == str(spool)
+    assert run_mirror.spool_for('Y:\\data', 'E:\\buf', str(spool)) == str(spool)
+
+
+def test_buffer_deletes_image_files_once_checked(tmp_path):
+    src, dst = tmp_path / 'local', tmp_path / 'kept'
+    (src / 'B2').mkdir(parents=True)
+    (src / 'previews' / 'B2').mkdir(parents=True)
+    (src / 'B2' / 'B2_P1_t0001.ome.tiff').write_bytes(b'x' * 5000)
+    (src / 'B2' / 'B2_P1_t0001.json').write_text('{}')
+    (src / 'previews' / 'B2' / 't0001.png').write_bytes(b'p' * 10)
+    (src / 'run.log').write_text('log')
+    m = run_mirror.Mirror(str(src), str(dst), settle_s=0.0, delete_after=True)
+    assert m.sync_once()
+    # Across and checked: the image is gone locally, the rest stays.
+    assert (dst / 'B2' / 'B2_P1_t0001.ome.tiff').read_bytes() == b'x' * 5000
+    assert not (src / 'B2' / 'B2_P1_t0001.ome.tiff').exists()
+    for rel in ('B2/B2_P1_t0001.json', 'previews/B2/t0001.png', 'run.log'):
+        assert (src / rel).exists() and (dst / rel).exists()
+    assert m.deleted == 1 and m.pending_bytes == 0
+    m._save_state('complete')
+    state = json.loads((src / 'transfer.json').read_text())
+    assert state['delete_after'] is True
+
+
+def test_buffer_keeps_files_while_held_and_without_delete(tmp_path):
+    src = tmp_path / 'local'
+    (src / 'B2').mkdir(parents=True)
+    f = src / 'B2' / 'B2_P1_Z001_BF_t0001.tiff'
+    f.write_bytes(b'y' * 100)
+    held = {'on': True}
+    m = run_mirror.Mirror(str(src), str(tmp_path / 'kept'), settle_s=0.0,
+                          delete_after=True, hold=lambda: held['on'])
+    assert m.sync_once() and f.exists()      # still read by the processing
+    held['on'] = False
+    assert m.sync_once() and not f.exists()  # deleted at the next pass
+    src2 = tmp_path / 'local2'
+    src2.mkdir()
+    (src2 / 'a.tiff').write_bytes(b'z')
+    m2 = run_mirror.Mirror(str(src2), str(tmp_path / 'kept2'), settle_s=0.0)
+    assert m2.sync_once() and (src2 / 'a.tiff').exists()
+
+
+def test_waiting_gb_counts_what_is_not_across(tmp_path):
+    src = tmp_path / 'local'
+    src.mkdir()
+    (src / 'a.tiff').write_bytes(b'a' * 2 ** 20)
+    m = run_mirror.Mirror(str(src), str(tmp_path / 'kept'), settle_s=3600.0)
+    m._candidates()                          # too new to copy: waiting
+    assert abs(run_mirror.waiting_gb([m]) - 1 / 1024) < 1e-9
+    m.complete = True
+    assert run_mirror.waiting_gb([m]) == 0
+
+
+def test_resume_keeps_an_old_runs_local_copies(tmp_path):
+    src = tmp_path / 'runs' / 'protocol_old'
+    src.mkdir(parents=True)
+    (src / 'a.tiff').write_bytes(b'a')
+    # Written before the buffer deleted anything: no delete_after recorded.
+    (src / 'transfer.json').write_text(json.dumps(
+        {'destination': str(tmp_path / 'kept'), 'state': 'running', 'files': {}}))
+    m = run_mirror.Mirror(str(src), str(tmp_path / 'kept'), settle_s=0.0,
+                          delete_after=None)
+    assert m.delete_after is False
+    assert m.sync_once() and (src / 'a.tiff').exists()
+
+
+def test_files_without_a_well_go_to_the_labware_folder(tmp_path):
+    assert well_file.folder_name('Slide 75x25 mm') == 'Slide_75x25_mm'
+    saver = well_file.RunSaver(str(tmp_path), 'position',
+                               no_well_folder='Slide_75x25_mm')
+    saver.save(frame(1), well=None, site='P1', z_index=1, channel='BF',
+               timepoint=1)
+    saver.end_position()
+    saver.close()
+    assert (tmp_path / 'Slide_75x25_mm' / 'P1_t0001.ome.tiff').exists()

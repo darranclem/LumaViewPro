@@ -16,7 +16,17 @@ it while the microscope is working. So:
   under its name at all;
 - when the destination does not answer, the copying waits and tries again,
   for as long as it takes (hours, days). The run carries on meanwhile;
-- nothing local is ever deleted by this;
+- the local disk is a buffer of a set size (owner's decision, 2026-12-08;
+  until then local copies were never deleted): with ``delete_after``, an
+  image file is deleted locally once it is at the destination and checked
+  there (:func:`deletable`: image data only; logs, descriptions, previews
+  and anything the online processing reads back stay). The buffer's size
+  is measured by what is still waiting to be copied (:func:`waiting_gb`);
+  a run skips a timepoint while that is over the size set. Runs written
+  before keep their local copies;
+- not only network drives: a destination on a USB disk or a removable
+  drive is buffered as well (:func:`needs_buffer`), since those drop out
+  too;
 - ``transfer.json`` in the local run folder says where the run goes and
   what is across. A run whose copying was cut short (the program was
   closed, the PC restarted) is carried on at the next start
@@ -62,6 +72,83 @@ def is_network_path(path: str) -> bool:
         return False
 
 
+# Windows storage bus types of disks that can go away while the PC runs.
+_EXTERNAL_BUSES = {4: '1394', 7: 'USB', 0xC: 'SD', 0xD: 'MMC'}
+
+
+def drive_bus(path: str) -> int | None:
+    """The storage bus type of the disk ``path`` is on (Windows
+    STORAGE_BUS_TYPE: 7 USB, 11 SATA, 17 NVMe, ...), or None when it cannot
+    be asked (network drive, not Windows)."""
+    if os.name != 'nt':
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        k32.CreateFileW.restype = wintypes.HANDLE
+        k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD,
+                                    wintypes.DWORD, ctypes.c_void_p,
+                                    wintypes.DWORD, wintypes.DWORD,
+                                    wintypes.HANDLE]
+        k32.DeviceIoControl.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+            ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+            ctypes.c_void_p]
+        drive = os.path.splitdrive(os.path.abspath(path))[0]
+        if not drive or drive.startswith('\\\\'):
+            return None
+        # No access rights needed for this question (no administrator).
+        h = k32.CreateFileW('\\\\.\\' + drive, 0, 3, None, 3, 0, None)
+        if not h or h == wintypes.HANDLE(-1).value:
+            return None
+        try:
+            query = (ctypes.c_ubyte * 12)()      # StorageDeviceProperty, standard
+            out = (ctypes.c_ubyte * 1024)()
+            n = wintypes.DWORD(0)
+            if not k32.DeviceIoControl(h, 0x2D1400, query, 12, out, 1024,
+                                       ctypes.byref(n), None) or n.value < 32:
+                return None
+            return int.from_bytes(bytes(out[28:32]), 'little')
+        finally:
+            k32.CloseHandle(h)
+    except Exception:
+        return None
+
+
+def _drive_type(path: str) -> int:
+    if os.name != 'nt':
+        return 3
+    try:
+        import ctypes
+        root = os.path.splitdrive(os.path.abspath(path))[0] + '\\'
+        return int(ctypes.windll.kernel32.GetDriveTypeW(root))
+    except Exception:
+        return 0
+
+
+def is_external_path(path: str) -> bool:
+    """True for a removable drive or a disk on USB / FireWire / SD: one that
+    can be unplugged, or go to sleep, while a run goes on."""
+    if is_network_path(path):
+        return False
+    if _drive_type(path) == 2:                   # DRIVE_REMOVABLE
+        return True
+    return drive_bus(path) in _EXTERNAL_BUSES
+
+
+def needs_buffer(path: str) -> bool:
+    """A destination that is written through the local buffer: a network
+    drive, or a disk that can go away (:func:`is_external_path`)."""
+    return is_network_path(path) or is_external_path(path)
+
+
+def same_volume(a: str, b: str) -> bool:
+    da = os.path.splitdrive(os.path.abspath(a))[0].lower()
+    db = os.path.splitdrive(os.path.abspath(b))[0].lower()
+    return bool(da) and da == db
+
+
 def _writable(path: str) -> bool:
     try:
         os.makedirs(path, exist_ok=True)
@@ -75,16 +162,27 @@ def _writable(path: str) -> bool:
 
 
 def default_spool_root() -> str:
-    """``D:\\LumaViewPro_runs`` when there is a local D: disk (apart from
-    Windows and the program), else ``C:\\LumaViewPro_runs``."""
+    """``<disk>:\\LumaViewPro_runs`` on the internal disk (not USB, not
+    removable, not the network) with the most free space, Windows' own disk
+    only when there is no other; ``C:\\LumaViewPro_runs`` when that cannot
+    be found out."""
     if os.name == 'nt':
-        try:
-            import ctypes
-            if ctypes.windll.kernel32.GetDriveTypeW('D:\\') == 3:   # fixed
-                return 'D:\\LumaViewPro_runs'
-        except Exception:
-            pass
-        return 'C:\\LumaViewPro_runs'
+        import shutil
+        import string
+        best = None
+        for letter in string.ascii_uppercase:
+            root = f'{letter}:\\'
+            if letter == 'C' or _drive_type(root) != 3:  # fixed disks only
+                continue
+            if drive_bus(root) is None or drive_bus(root) in _EXTERNAL_BUSES:
+                continue
+            try:
+                free = shutil.disk_usage(root).free
+            except OSError:
+                continue
+            if best is None or free > best[0]:
+                best = (free, letter)
+        return f'{best[1] if best else "C"}:\\LumaViewPro_runs'
     return os.path.join(os.path.expanduser('~'), 'LumaViewPro_runs')
 
 
@@ -92,24 +190,60 @@ def spool_for(destination: str, spool_root: str = '', fallback: str = '') -> str
     """The local folder runs are written to when they are to be kept in
     ``destination``, or None when they are written there directly.
 
-    ``spool_root`` chosen by the user: runs always go there first, unless
-    it is the destination itself (or inside it). ``spool_root`` '': only a
-    destination on a network drive is written locally first, in
-    :func:`default_spool_root`. ``fallback`` is tried when the folder
-    cannot be written (another account's); a network drive is never taken
-    as the local folder."""
+    A destination on a network drive, a USB disk or a removable drive
+    (:func:`needs_buffer`) is written through the local folder: the one
+    the user chose (``spool_root``), else :func:`default_spool_root`. One
+    on an internal disk is written directly, and so is one that is the
+    local folder itself (or inside it). ``fallback`` is tried when the
+    folder cannot be written (another account's); a network drive or a
+    disk that can go away is never taken as the local folder."""
     chosen = spool_root.strip()
     if chosen:
         a = os.path.normcase(os.path.abspath(chosen))
         b = os.path.normcase(os.path.abspath(destination))
         if a == b or a.startswith(b.rstrip('\\/') + os.sep):
             return None
-    elif not is_network_path(destination):
+    if not needs_buffer(destination):
         return None
     for root in (chosen or default_spool_root(), fallback):
-        if root and not is_network_path(root) and _writable(root):
+        if root and not needs_buffer(root) and _writable(root):
             return root
     return None
+
+
+# ------------------------------------------------- the buffer's size
+
+# What may be deleted locally once it is across and checked: image data.
+IMAGE_ENDS = ('.tif', '.tiff')
+# Read back later by the online processing (videos from the previews,
+# the measured shading) or appended to: never deleted.
+KEEP_DIRS = {'previews', 'shading', '_processing_planes'}
+
+
+def deletable(rel: str) -> bool:
+    """May the local copy of ``rel`` (a path inside a run folder) be
+    deleted once it is at the destination and checked? Image files and the
+    chunks of a Zarr store, not in a folder the online processing reads
+    back from."""
+    parts = rel.replace('\\', '/').split('/')
+    if any(p in KEEP_DIRS for p in parts[:-1]):
+        return False
+    name = parts[-1].lower()
+    if name.endswith(IMAGE_ENDS):
+        return True
+    # A chunk of a Zarr store (metadata files start with a dot, and are
+    # rewritten while the run goes on).
+    return any(p.lower().endswith('.zarr') for p in parts[:-1]) \
+        and not name.startswith('.')
+
+
+def waiting_gb(mirrors) -> float:
+    """How much of the runs in the local folder is still waiting to be
+    copied (GB): what the buffer's size is measured against. Local copies
+    of earlier runs that are across (kept, from before the buffer deleted
+    them) do not count; the disk's free space is checked on its own."""
+    return sum(getattr(m, 'pending_bytes', 0) for m in mirrors
+               if not getattr(m, 'complete', False)) / 2 ** 30
 
 
 def _hash_file(path: str) -> str:
@@ -133,13 +267,25 @@ class Mirror:
     thread ends once everything is across); ``wait()``.
 
     ``status_cb(text)`` is told when the destination stops answering, when
-    it is back, and when everything is across."""
+    it is back, and when everything is across.
+
+    ``delete_after``: image files (:func:`deletable`) are deleted locally
+    once they are across and checked, except while ``hold()`` says they
+    may still be read (the online processing of a run saved as single
+    files reads them back). None: as the run's ``transfer.json`` says
+    (False for a run that does not say: written when nothing was
+    deleted)."""
 
     def __init__(self, src: str, dst: str, *, status_cb=None,
-                 settle_s: float = 10.0, pause_s: float = 5.0):
+                 settle_s: float = 10.0, pause_s: float = 5.0,
+                 delete_after: bool | None = False, hold=None):
         self.src = os.path.abspath(src)
         self.dst = dst
         self.status_cb = status_cb
+        self.delete_after = delete_after
+        self.hold = hold
+        self.deleted = 0            # local copies deleted
+        self.freed = 0              # bytes
         self.settle_s = float(settle_s)
         self.pause_s = float(pause_s)
         # relative path -> [size, time of last change (ns)] when it was copied
@@ -147,6 +293,7 @@ class Mirror:
         self.copied = 0             # copies made by this object
         self.bytes = 0
         self.pending = 0            # seen in the last pass, not yet across
+        self.pending_bytes = 0      # their size (and that of the open ones)
         self.held = 0               # still open (never closed by the run)
         self.waiting = False        # the destination is not answering
         self.last_error = ''
@@ -165,15 +312,20 @@ class Mirror:
                 d = json.load(f)
             if d.get('destination') == self.dst:
                 self.done = {k: list(v) for k, v in (d.get('files') or {}).items()}
+            if self.delete_after is None:
+                self.delete_after = bool(d.get('delete_after', False))
         except Exception:
             pass
+        if self.delete_after is None:
+            self.delete_after = False
 
     def _save_state(self, state: str) -> None:
         doc = {'destination': self.dst, 'state': state,
                'updated': time.strftime('%Y-%m-%d %H:%M:%S'),
                'files_across': len(self.done), 'waiting_to_go': self.pending,
                'still_open': self.held, 'last_error': self.last_error,
-               'files': self.done}
+               'delete_after': bool(self.delete_after),
+               'deleted_locally': self.deleted, 'files': self.done}
         path = os.path.join(self.src, STATE_NAME)
         try:
             with open(path + '.tmp', 'w', encoding='utf-8') as f:
@@ -210,7 +362,7 @@ class Mirror:
     def _candidates(self):
         """(relative path, full path, [size, mtime_ns]) of what is not
         across yet and may be copied now; counts the rest."""
-        pending = held = 0
+        pending = held = waiting = 0
         out = []
         now = time.time()
         for root, dirs, names in os.walk(self.src):
@@ -228,15 +380,34 @@ class Mirror:
                     continue
                 sig = [int(st.st_size), int(st.st_mtime_ns)]
                 if self.done.get(rel) == sig:
+                    if self.delete_after and deletable(rel) and not self._held():
+                        self._delete_local(rel, full, sig)
                     continue
+                waiting += sig[0]
                 if name + '.index.json' in here:
                     held += 1                   # still open
                     continue
                 pending += 1
                 if now - st.st_mtime >= self.settle_s:
                     out.append((rel, full, sig))
-        self.pending, self.held = pending, held
+        self.pending, self.held, self.pending_bytes = pending, held, waiting
         return out
+
+    def _held(self) -> bool:
+        try:
+            return bool(self.hold()) if self.hold is not None else False
+        except Exception:
+            return True
+
+    def _delete_local(self, rel: str, full: str, sig: list[int]) -> None:
+        """The local copy of a file that is at the destination and was
+        checked there: deleted, to make room in the buffer."""
+        try:
+            os.remove(full)
+        except OSError:
+            return
+        self.deleted += 1
+        self.freed += sig[0]
 
     def _copy(self, rel: str, full: str, sig: list[int]) -> None:
         target = os.path.join(self.dst, rel)
@@ -299,6 +470,9 @@ class Mirror:
                 return False
             self.done[rel] = sig
             self.pending = max(self.pending - 1, 0)
+            self.pending_bytes = max(self.pending_bytes - sig[0], 0)
+            if self.delete_after and deletable(rel) and not self._held():
+                self._delete_local(rel, full, sig)
             if self.waiting:
                 self.waiting = False
                 self._log('the destination answers again')
@@ -330,7 +504,8 @@ class Mirror:
             except Exception as e:              # never let the thread die
                 self._failed(e)
             if ok and self._finishing.is_set() and self.pending == 0 \
-                    and self.copied == before:
+                    and self.copied == before and not (
+                        self.delete_after and self._held()):
                 break
             self._save_state('running')
             # Longer pauses while the destination is away (up to a minute).
@@ -343,8 +518,13 @@ class Mirror:
         self._save_state('complete' if self.complete else 'incomplete')
         if self.complete:
             self._log(f'complete: {len(self.done)} files on {self.dst}')
+            kept = (f'{self.deleted} image files deleted from {self.src} '
+                    f'(the rest, logs and descriptions, stay there)'
+                    if self.delete_after else
+                    f'The local copy stays in {self.src}')
+            self._log(f'{self.deleted} local image files deleted after checking')
             self._status(f'The run is on {self.dst}: {len(self.done)} files '
-                         f'copied and checked. The local copy stays in {self.src}')
+                         f'copied and checked. {kept}')
         else:
             self._log(f'{self.held} files were never closed and are not copied')
             self._status(f'{self.held} files in {self.src} were never closed and '
@@ -376,6 +556,14 @@ class Mirror:
         return True
 
 
+def _has_deletable(src: str) -> bool:
+    for top, dirs, names in os.walk(src):
+        for name in names:
+            if deletable(os.path.relpath(os.path.join(top, name), src)):
+                return True
+    return False
+
+
 def pending_runs(spool_root: str) -> list[tuple[str, str]]:
     """(local run folder, destination) of the runs below ``spool_root``
     whose copying did not get to the end."""
@@ -391,7 +579,8 @@ def pending_runs(spool_root: str) -> list[tuple[str, str]]:
                 d = json.load(f)
         except Exception:
             continue
-        if d.get('state') != 'complete' and d.get('destination'):
+        if d.get('destination') and (d.get('state') != 'complete' or (
+                d.get('delete_after') and _has_deletable(src))):
             out.append((src, d['destination']))
     return out
 
@@ -404,7 +593,9 @@ def resume_pending(spool_root: str, status_cb=None, skip=()) -> list[Mirror]:
     for src, dst in pending_runs(spool_root):
         if os.path.abspath(src) in skip:
             continue
-        m = Mirror(src, dst, status_cb=status_cb)
+        # As the run was set up: its local copies are deleted only when it
+        # was written with the buffer deleting them.
+        m = Mirror(src, dst, status_cb=status_cb, delete_after=None)
         m.finish()
         mirrors.append(m.start())
     return mirrors
@@ -426,7 +617,8 @@ if __name__ == '__main__':                          # pragma: no cover
                 dest = json.load(fh)['destination']
         except Exception:
             raise SystemExit('no destination given and none in transfer.json')
-    mirror = Mirror(a.folder, dest, status_cb=print, settle_s=0.0)
+    mirror = Mirror(a.folder, dest, status_cb=print, settle_s=0.0,
+                    delete_after=None)
     mirror.finish()
     mirror.start()
     while not mirror.wait(10.0):

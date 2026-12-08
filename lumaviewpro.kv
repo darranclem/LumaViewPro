@@ -931,6 +931,22 @@ LumaViewProMainLayout:
                             text: app.spool_note(app.spool_dir, app.output_dir)
                         FieldRow:
                             PanelLabel:
+                                text: 'Buffer size (GB)'
+                            SmallInput:
+                                id: buffer_gb_input
+                                text: '%g' % app.buffer_gb
+                                on_text_validate: app.set_buffer_gb(self.text)
+                            FlatButton:
+                                text: 'Set'
+                                on_press: app.set_buffer_gb(buffer_gb_input.text)
+                        FlatButton:
+                            text: 'Delete local images once checked on the drive: ' + ('ON' if app.buffer_delete_on else 'off (kept)')
+                            background_color: ACCENT if app.buffer_delete_on else PANEL2
+                            on_press: app.set_buffer_delete(not app.buffer_delete_on)
+                        WrapLabel:
+                            text: app.buffer_info
+                        FieldRow:
+                            PanelLabel:
                                 text: 'Timepoints'
                                 size_hint_x: 0.5
                             SmallInput:
@@ -1994,7 +2010,7 @@ LumaViewProMainLayout:
                                         text: 'Where the images go'
                                         bold: True
                                     WrapLabel:
-                                        text: 'Final destination of the image data. Every run makes its own dated folder in it, with the images and a copy of the protocol (experiment.json). ' + app.spool_note(app.spool_dir, app.output_dir) + ' (The local folder is set under PROTOCOL / TIMELAPSE in the side panel.)'
+                                        text: 'Final destination of the image data. Every run makes its own dated folder in it, with the images (a folder for each well, or for the dish or slide) and a copy of the protocol (experiment.json). ' + app.spool_note(app.spool_dir, app.output_dir)
                                     SmallInput:
                                         id: wiz_output_dir
                                         text: app.output_dir
@@ -2010,6 +2026,46 @@ LumaViewProMainLayout:
                                         FlatButton:
                                             text: 'Open folder'
                                             on_press: app.open_output_dir()
+                                    PanelLabel:
+                                        text: 'Local buffer (for a network or USB drive)'
+                                        bold: True
+                                    WrapLabel:
+                                        text: 'A run kept on a network drive or a USB disk is written to this folder on an internal disk first and copied to the destination in the background (checked after copying). If the drive stops answering, the run carries on into the buffer; when the buffer is full, timepoints are skipped until the drive takes the images again. Leave the folder empty to have it chosen automatically.'
+                                    SmallInput:
+                                        id: wiz_spool_dir
+                                        text: app.spool_dir
+                                        hint_text: 'automatic: ' + app.spool_default()
+                                        on_text_validate: app.set_spool_dir(self.text)
+                                    FieldRow:
+                                        height: '28dp'
+                                        FlatButton:
+                                            text: 'Browse...'
+                                            on_press: app.browse_dir('spool')
+                                        FlatButton:
+                                            text: 'Use typed folder'
+                                            on_press: app.set_spool_dir(wiz_spool_dir.text)
+                                        FlatButton:
+                                            text: 'Open folder'
+                                            on_press: app.open_spool_dir()
+                                    FieldRow:
+                                        height: '28dp'
+                                        PanelLabel:
+                                            text: 'Buffer size (GB)'
+                                        SmallInput:
+                                            id: wiz_buffer_gb
+                                            text: '%g' % app.buffer_gb
+                                            on_text_validate: app.set_buffer_gb(self.text)
+                                        FlatButton:
+                                            text: 'Set'
+                                            on_press: app.set_buffer_gb(wiz_buffer_gb.text)
+                                    FlatButton:
+                                        size_hint_y: None
+                                        height: '28dp'
+                                        text: 'Delete local images once checked on the drive: ' + ('ON' if app.buffer_delete_on else 'off (kept)')
+                                        background_color: ACCENT if app.buffer_delete_on else PANEL2
+                                        on_press: app.set_buffer_delete(not app.buffer_delete_on)
+                                    WrapLabel:
+                                        text: app.buffer_info
                                     PanelLabel:
                                         text: 'Where the protocol is saved'
                                         bold: True
