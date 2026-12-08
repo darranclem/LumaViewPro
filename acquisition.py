@@ -2264,6 +2264,66 @@ def measure_image_shift(img_a: np.ndarray, img_b: np.ndarray,
     return sx * f, sy * f, float(resp)
 
 
+# What a measured pixel-to-stage calibration must look like to be used:
+# the stage's X and Y move the image at right angles (within this many
+# degrees), equally far (within this ratio), at the scale the objective
+# gives (within this factor), and not mirrored compared with the
+# calibrations before it.
+CAL_MAX_SKEW_DEG = 15.0
+CAL_MAX_AXIS_RATIO = 1.25
+CAL_MAX_SCALE_FACTOR = 1.6
+
+
+def calibration_problem(A, um_per_px: float | None = None,
+                        handed: int | None = None) -> str | None:
+    """Why the pixel-shift-per-stage-um matrix ``A`` (columns: the image
+    shift of 1 um of stage X, of stage Y) cannot be right, in words, or
+    None when it can. ``um_per_px``: the scale the objective gives in the
+    same pixels; ``handed``: the sign of the determinant of the
+    calibrations accepted before (a mirror in the image cannot appear by
+    itself)."""
+    try:
+        A = np.asarray(A, dtype=np.float64)
+    except Exception:
+        return 'not a calibration'
+    if A.shape != (2, 2) or not np.all(np.isfinite(A)):
+        return 'not a calibration'
+    n = np.linalg.norm(A, axis=0)
+    if n.min() <= 1e-9:
+        return 'a stage axis did not move the image'
+    ratio = float(n.max() / n.min())
+    if ratio > CAL_MAX_AXIS_RATIO:
+        return (f'the stage X and Y moved the image {ratio:.2f} times as '
+                f'far as each other (they move it equally)')
+    cos = float(A[:, 0] @ A[:, 1] / (n[0] * n[1]))
+    angle = math.degrees(math.acos(min(max(cos, -1.0), 1.0)))
+    if abs(angle - 90.0) > CAL_MAX_SKEW_DEG:
+        return (f'the stage X and Y moved the image {angle:.0f} degrees '
+                f'apart (they move it at right angles)')
+    if um_per_px:
+        measured = 1.0 / float(n.mean())
+        k = measured / float(um_per_px)
+        if not 1.0 / CAL_MAX_SCALE_FACTOR <= k <= CAL_MAX_SCALE_FACTOR:
+            return (f'it measures {measured:.3f} um per pixel, the '
+                    f'objective selected gives {float(um_per_px):.3f} (is '
+                    f'that the objective on the microscope?)')
+    if handed and int(np.sign(np.linalg.det(A))) != int(np.sign(handed)):
+        return ('the image would be mirrored compared with the '
+                'calibrations before')
+    return None
+
+
+def shift_direction_agrees(planned_px, measured_px,
+                           max_deg: float = 25.0) -> bool:
+    """Whether the image moved in (about) the planned direction."""
+    p = np.asarray(planned_px, dtype=np.float64)[:2]
+    m = np.asarray(measured_px, dtype=np.float64)[:2]
+    if np.linalg.norm(p) < 1e-9 or np.linalg.norm(m) < 1e-9:
+        return False
+    cos = float(p @ m / (np.linalg.norm(p) * np.linalg.norm(m)))
+    return cos >= math.cos(math.radians(max_deg))
+
+
 def centering_scale(planned_px, measured_px) -> float | None:
     """How far the image moved along the planned shift, as a fraction of
     it: 1 = as planned, 2 = twice as far (the pixel-to-stage calibration

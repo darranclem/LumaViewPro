@@ -415,6 +415,11 @@ class LumaViewProApp(ExperimentWizardMixin, App):
         # Measured pixel->stage mapping: {'A': 2x2 (px shift per stage um),
         # 'binning': int}. Set by auto-calibration; None = use um/px+signs.
         self.img_cal: dict | None = None
+        # Sign of the determinant of the calibrations accepted so far:
+        # whether the image is mirrored against the stage, which the
+        # optics fix (acq.calibration_problem). 0 = not known yet.
+        self.img_handed = 0
+        self._cal_reason = ''
         # In-focus reference template for high-stability AF.
         self.af_template = None
         try:
@@ -3841,16 +3846,37 @@ class LumaViewProApp(ExperimentWizardMixin, App):
             return None
         A = np.asarray(self.img_cal['A'], dtype=np.float64)
         cal_bin = max(int(self.img_cal.get('binning', 1)), 1)
+        problem = acq.calibration_problem(
+            A, self.base_um_per_px * cal_bin if self.base_um_per_px else None,
+            self.img_handed or None)
+        if problem:
+            # A calibration that cannot be right (measured on a field the
+            # shift could not be told from, or kept from another lens) is
+            # not used: it would send double-clicks the wrong way and draw
+            # the image on the plate map askew.
+            self._discard_img_cal(problem)
+            return None
         cur_bin = self._bin_now() if live else \
             acq.imaging_binning(self.channel_settings)
         return A * (cal_bin / cur_bin)
+
+    def _discard_img_cal(self, why: str):
+        self.img_cal = None
+        self._img_cal_ok = False
+        self._center_log(f'calibration DISCARDED: {why}')
+        self._set_status(f'Centering calibration discarded: {why}. The next '
+                         f'double-click measures it again.')
+        try:
+            self._persist()
+        except Exception:
+            pass
 
     def _bin_now(self) -> int:
         """Pixels a side summed into one in the frames handed out now (the
         binning of the channel that is lit)."""
         return max(int(getattr(self.hw, 'soft_bin', 1) or 1), 1)
 
-    def _image_cal_sync(self, ch: str) -> bool:
+    def _image_cal_sync(self, ch: str, explicit: bool = False) -> bool:
         """Blocking pixel->stage calibration from two probe moves.
 
         The probes are about an eighth of the field of view (large enough
@@ -3875,11 +3901,34 @@ class LumaViewProApp(ExperimentWizardMixin, App):
         self.hw.move_xy_rel(B, B)             # arriving in + again
         sx = acq.measure_image_shift(f0, f1)
         sy = acq.measure_image_shift(f1, f2)
-        if (sx is None or sy is None or sx[2] < 0.1 or sy[2] < 0.1 or
+        said = (f'probes of {D:.0f} um: X moved the image '
+                + (f'({sx[0]:+.0f}, {sx[1]:+.0f}) px, response {sx[2]:.2f}'
+                   if sx else 'unmeasured')
+                + ', Y moved it '
+                + (f'({sy[0]:+.0f}, {sy[1]:+.0f}) px, response {sy[2]:.2f}'
+                   if sy else 'unmeasured'))
+        if (sx is None or sy is None or sx[2] < 0.15 or sy[2] < 0.15 or
                 (abs(sx[0]) + abs(sx[1])) < 2 or (abs(sy[0]) + abs(sy[1])) < 2):
+            self._cal_reason = ('the image shift could not be measured: '
+                                'light and focus a field with features, and '
+                                'check that the objective selected is the one '
+                                'on the microscope (the probe moves are made '
+                                'for it)')
+            self._center_log(f'calibration FAILED ({said}): {self._cal_reason}')
             return False
         A = [[sx[0] / D, sy[0] / D], [sx[1] / D, sy[1] / D]]
         cur_bin = self._bin_now()
+        # A mirror is only refused at a double-click; "Auto-calibrate" and
+        # "Measure the lens" are asked for and may find a new one.
+        problem = acq.calibration_problem(
+            A, self.base_um_per_px * cur_bin if self.base_um_per_px else None,
+            None if explicit else (self.img_handed or None))
+        if problem:
+            self._cal_reason = problem
+            self._center_log(f'calibration REJECTED ({said}): {problem}')
+            return False
+        self._center_log(f'calibration accepted ({said})')
+        self.img_handed = int(np.sign(np.linalg.det(np.asarray(A))))
         self.img_cal = {'A': A, 'binning': cur_bin}
         self._img_cal_ok = True
         self._lens_measured_at = time.time()
@@ -3895,12 +3944,13 @@ class LumaViewProApp(ExperimentWizardMixin, App):
             return
         ch = self.live_channel if self.live_channel in LIVE_CHANNELS else self.selected_channel
         def _job():
-            if self._image_cal_sync(ch):
+            if self._image_cal_sync(ch, explicit=True):
                 A = np.asarray(self.img_cal['A'])
                 scale = 1.0 / float(np.linalg.norm(A[:, 0]))
                 self._set_status(f'Image motion calibrated: {scale:.3f} um/px')
             else:
-                self._set_status('Image calibration FAILED - need a lit field '
+                self._set_status(f'Image calibration FAILED: {self._cal_reason}. '
+                                 'Need a lit field '
                                  'with visible features (try focusing first)')
         self._bg(_job, busy_job=True)
 
@@ -4003,9 +4053,16 @@ class LumaViewProApp(ExperimentWizardMixin, App):
         ch = self.live_channel if self.live_channel in LIVE_CHANNELS else self.selected_channel
         target_px = np.array([-dx_px, -dy_px], dtype=np.float64)
 
+        class _Refused(Exception):
+            pass
+
         def _job():
             try:
                 _center()
+            except _Refused as e:
+                self._center_log(f'click ({dx_px:+.0f}, {dy_px:+.0f}) px '
+                                 f'REFUSED: {e}')
+                self._discard_img_cal(str(e))
             except Exception as e:
                 self._center_log(f'click ({dx_px:+.0f}, {dy_px:+.0f}) px '
                                  f'ERROR {type(e).__name__}: {e}')
@@ -4018,6 +4075,15 @@ class LumaViewProApp(ExperimentWizardMixin, App):
             """Move the stage so the image shifts by ``shift_px``; returns
             (stage move, frame after the stage has come to rest, arrived)."""
             s = np.linalg.solve(A, np.asarray(shift_px, dtype=np.float64))
+            # A point in the picture is never further away than the
+            # picture is wide: a longer move comes from a calibration
+            # that is wrong, and is not made.
+            limit = float(np.hypot(*self._fov_um()))
+            if float(np.linalg.norm(s)) > limit:
+                raise _Refused(
+                    f'the calibration asked for a move of ({s[0]:+.0f}, '
+                    f'{s[1]:+.0f}) um, more than the field of view '
+                    f'({limit:.0f} um across)')
             self.hw.move_xy_rel(float(s[0]), float(s[1]))
             arrived = self.hw.xy_arrived()
             # Two new frames after the stage is at rest: the first may
@@ -4032,9 +4098,18 @@ class LumaViewProApp(ExperimentWizardMixin, App):
             if m is None:
                 return None, None, 'image shift not measurable'
             k = acq.centering_scale(planned_px, m[:2])
-            if m[2] < 0.08 or k is None:
+            if m[2] < 0.15 or k is None:
                 return None, None, (f'image shift not measurable '
                                     f'(response {m[2]:.2f})')
+            if not acq.shift_direction_agrees(planned_px, m[:2]):
+                if m[2] >= 0.3:
+                    raise _Refused(
+                        f'the image moved ({m[0]:+.0f}, {m[1]:+.0f}) px for '
+                        f'a planned ({planned_px[0]:+.0f}, '
+                        f'{planned_px[1]:+.0f}) px: in another direction')
+                return None, None, (f'image moved ({m[0]:+.0f}, {m[1]:+.0f}) '
+                                    f'px, not in the planned direction '
+                                    f'(response {m[2]:.2f}): not used')
             return (np.array(m[:2]), k,
                     f'image moved ({m[0]:+.0f}, {m[1]:+.0f}) px = '
                     f'{k:.2f} x plan (response {m[2]:.2f})')
@@ -4044,7 +4119,8 @@ class LumaViewProApp(ExperimentWizardMixin, App):
                 self._set_status('First double-click: calibrating image '
                                  'motion (two short probe moves)...')
                 if not self._image_cal_sync(ch):
-                    self._set_status('Centering calibration FAILED - light a '
+                    self._set_status(f'Centering calibration FAILED '
+                                     f'({self._cal_reason}) - light a '
                                      'featured field and try again')
                     return
             A = self._img_cal_matrix(True)
@@ -5408,14 +5484,15 @@ class LumaViewProApp(ExperimentWizardMixin, App):
 
             def _job():
                 try:
-                    ok = self._image_cal_sync(ch)
+                    ok = self._image_cal_sync(ch, explicit=True)
                 except Exception as e:
                     ok = False
                     self._set_status(f'Lens measurement error: {e}')
 
                 def _done(dt):
                     measure.disabled = False
-                    fill('' if ok else 'MEASUREMENT FAILED: light a field '
+                    fill('' if ok else f'MEASUREMENT FAILED ({self._cal_reason}): '
+                         'light a field '
                          'with visible features, focus, and try again.')
                 Clock.schedule_once(_done, 0)
             self._bg(_job, busy_job=True)
@@ -6064,6 +6141,7 @@ class LumaViewProApp(ExperimentWizardMixin, App):
             'protocol_positions': self.protocol_positions,
             'travel_clearance_um': self.travel_clearance_um,
             'img_cal': self.img_cal,
+            'img_handed': int(self.img_handed or 0),
             'af_channel': self.af_channel,
             'high_stability_on': self.high_stability_on,
             'af_method': self.af_method,
@@ -6224,6 +6302,10 @@ class LumaViewProApp(ExperimentWizardMixin, App):
             self.surface.clear_points()
             self.travel_clearance_um = float(d.get('travel_clearance_um', 500.0))
             self.img_cal = d.get('img_cal')
+            try:
+                self.img_handed = int(d.get('img_handed', 0) or 0)
+            except (TypeError, ValueError):
+                self.img_handed = 0
             self.high_stability_on = bool(d.get('high_stability_on', False))
             if d.get('af_method') in acq.AF_METHODS:
                 self.af_method = d['af_method']
