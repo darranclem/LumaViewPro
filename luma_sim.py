@@ -1,119 +1,110 @@
+"""luma_sim.py - LumaViewPro with a simulated microscope.
+
+Runs the app with ``sim_hardware``'s camera, LED board and stage in place
+of the stock drivers (``pyloncamera``, ``ledboard``, ``motorboard``), so it
+can be tried on a PC without a microscope or the stock install: live view,
+stage moves and homing, the plate navigator, snaps, autofocus, protocol
+runs, the fast time-lapse and bleaching experiments. What the simulated
+specimen and hardware do is described at the top of ``sim_hardware.py``.
+
+    .venv\\Scripts\\python luma_sim.py
+
+Settings are this folder's ``data/lvp_custom_settings.json`` (set through
+``LUMAVIEW_SETTINGS``), never the account's own. Run it from a COPY of the
+program folder (see CLAUDE.md): ``protocol_dir`` / ``output_dir`` in that
+settings file are absolute paths.
+
+What the real application keeps and acts on at its next start is kept
+apart in ``sim_data/`` beside this file, wherever it runs: the logs (with
+``run_active.json`` and ``parked.flag``), the shading references, the
+autofocus template and the custom labware (copied from ``data/`` the first
+time). The simulator never finishes, reports or carries on copying earlier
+runs: those of the real application may be going on at the time.
+"""
 from __future__ import annotations
-"""
-luma_sim.py - Offline Hardware Simulator for LumaViewPro.
 
-Mocks camera acquisition (pyloncamera) and stage motion (motorboard / ledboard)
-with real-time synthetic cell colony generation across multi-well microplates.
-Enables offline desktop development and testing without physical microscope hardware.
-"""
-
-import sys
 import os
-import types
+import shutil
+import sys
 
 script_dir = os.path.dirname(os.path.abspath(__file__))
 if script_dir not in sys.path:
     sys.path.insert(0, script_dir)
+SIM_DATA = os.path.join(script_dir, 'sim_data')
 
 # The simulator keeps its settings with its own copy of the program, so a
 # simulator run never reads or changes the user's real settings.
 os.environ.setdefault('LUMAVIEW_SETTINGS', os.path.join(
     script_dir, 'data', 'lvp_custom_settings.json'))
+os.environ.setdefault('LUMAVIEW_LOGS', os.path.join(SIM_DATA, 'logs'))
 
-import image_utils
-
-print("[LumaViewPro Simulator] Initializing offline hardware & camera mocks...")
-
-
-class MockCamera:
-    def __init__(self):
-        self.is_connected = True
-        self.exposure_ms = 100.0
-        self.gain = 1.0
-        self.is_light_on = False
-        self.led_power = 100.0
-        self.active_channel = "Brightfield"
-        self.stage_x = -49.5
-        self.stage_y = 31.5
-        self.stage_z = 0.0
-        self.best_z = 2.5
-        self.fov_size_mm = (0.60, 0.45)
-        self.num_wells = 96
-
-    def connect(self) -> bool:
-        return True
-
-    def disconnect(self):
-        pass
-
-    def get_frame(self):
-        return image_utils.generate_well_plate_cell_frame(
-            stage_x=self.stage_x,
-            stage_y=self.stage_y,
-            stage_z=self.stage_z,
-            best_z=self.best_z,
-            channel=self.active_channel,
-            is_light_on=self.is_light_on,
-            exposure_ms=self.exposure_ms,
-            gain=self.gain,
-            led_power=self.led_power,
-            fov_size_mm=self.fov_size_mm,
-            num_wells=self.num_wells,
-            sensor_size=(512, 512)
-        )
+import sim_hardware  # noqa: E402
 
 
-mock_pylon = types.ModuleType("pyloncamera")
-mock_pylon.PylonCamera = MockCamera
-sys.modules["pyloncamera"] = mock_pylon
+def _app():
+    try:
+        from kivy.app import App
+        return App.get_running_app()
+    except Exception:
+        return None
 
 
-class MockStage:
-    def __init__(self):
-        self.x = -49.5
-        self.y = 31.5
-        self.z = 0.0
-
-    def connect(self) -> bool:
-        return True
-
-    def move_abs(self, x: float, y: float, z: float):
-        self.x, self.y, self.z = x, y, z
-
-    def move_rel(self, dx: float, dy: float, dz: float):
-        self.x += dx
-        self.y += dy
-        self.z += dz
-
-    def get_pos(self):
-        return (self.x, self.y, self.z)
+def _um_per_px():
+    """The image scale the app uses (it follows the objective chosen)."""
+    app = _app()
+    return getattr(app, 'base_um_per_px', None) if app else None
 
 
-mock_motor = types.ModuleType("motorboard")
-mock_motor.MotorBoard = MockStage
-sys.modules["motorboard"] = mock_motor
+def _labware():
+    """The labware chosen in the app: the simulated plate is that one."""
+    app = _app()
+    return getattr(app, 'current_labware', None) if app else None
 
 
-class MockLEDBoard:
-    def __init__(self):
-        self.active_channel = "Brightfield"
-        self.power = 100
-
-    def set_led(self, channel: str, power: int):
-        self.active_channel = channel
-        self.power = power
-
-    def off(self):
-        self.power = 0
+def _depth_of_field():
+    """The selected objective's AF_max (um): how far the focus spreads."""
+    app = _app()
+    obj = (getattr(app, 'objectives', None) or {}).get(
+        getattr(app, 'objective_name', '')) if app else None
+    return (obj or {}).get('AF_max')
 
 
-mock_led = types.ModuleType("ledboard")
-mock_led.LEDBoard = MockLEDBoard
-sys.modules["ledboard"] = mock_led
+world = sim_hardware.install()
+world.um_per_px_fn = _um_per_px
+world.labware_fn = _labware
+world.dof_fn = _depth_of_field
 
-print("[LumaViewPro Simulator] Hardware Mocks Ready. Starting LumaViewPro...")
+print('[LumaViewPro Simulator] simulated camera, LED board and stage '
+      'installed (sim_hardware.py); settings: '
+      + os.environ['LUMAVIEW_SETTINGS'], flush=True)
 
-import lumaviewpro
+import lumaviewpro  # noqa: E402
+import acquisition  # noqa: E402
+import labware_defs  # noqa: E402
 
-if __name__ == "__main__":
+
+def _keep_apart():
+    """The simulator's state in sim_data/, not where the real application
+    reads it at its next start."""
+    os.makedirs(SIM_DATA, exist_ok=True)
+    acquisition.SHADING_DIR = os.path.join(SIM_DATA, 'shading')
+    lumaviewpro.AF_TEMPLATE_PATH = os.path.join(SIM_DATA, 'af_template.npy')
+    real = labware_defs.CUSTOM_LABWARE_PATH
+    mine = os.path.join(SIM_DATA, 'custom_labware.json')
+    if not os.path.exists(mine) and os.path.exists(real):
+        try:
+            shutil.copyfile(real, mine)     # the plates defined so far
+        except OSError:
+            pass
+    labware_defs.CUSTOM_LABWARE_PATH = mine
+    # No recovery of earlier runs (logs/run_active.json, the machine-wide
+    # local buffer <disk>:\LumaViewPro_runs): the real application's may be
+    # going on at this moment.
+    lumaviewpro.LumaViewProApp._check_last_run = lambda self: None
+
+
+if __name__ == '__main__':
+    _keep_apart()
+    print('[LumaViewPro Simulator] logs, shading references, autofocus '
+          'template and custom labware in ' + SIM_DATA, flush=True)
     lumaviewpro.LumaViewProApp().run()

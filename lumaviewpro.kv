@@ -144,6 +144,256 @@
         size_hint_y: None
         height: self.minimum_height
 
+# ---- LIVE EXPERIMENT phase cards (live_experiment_ui.LivePhaseCard)
+<LivePhaseHead@BoxLayout>:
+    # Given by the card (bindings to root.card.<x> are not followed).
+    card: None
+    kind_text: ''
+    number: 1
+    first: False
+    last: False
+    name_text: ''
+    size_hint_y: None
+    height: '24dp'
+    spacing: '2dp'
+    Label:
+        text: '%d  %s' % (root.number, root.kind_text)
+        bold: True
+        color: (0.3, 0.85, 1.0, 1)
+        font_size: '11sp'
+        size_hint_x: None
+        width: '78dp'
+        halign: 'left'
+        valign: 'middle'
+        text_size: self.size
+    SmallInput:
+        text: root.name_text
+        hint_text: 'name'
+        height: '24dp'
+        font_size: '11sp'
+        on_text: if root.card: app.live_set(root.card.index, 'name', self.text)
+    FlatButton:
+        text: 'Up'
+        size_hint_x: None
+        width: '28dp'
+        height: '24dp'
+        font_size: '10sp'
+        disabled: root.first
+        on_press: app.live_move(root.card.index, -1)
+    FlatButton:
+        text: 'Dn'
+        size_hint_x: None
+        width: '28dp'
+        height: '24dp'
+        font_size: '10sp'
+        disabled: root.last
+        on_press: app.live_move(root.card.index, 1)
+    FlatButton:
+        text: 'Copy'
+        size_hint_x: None
+        width: '36dp'
+        height: '24dp'
+        font_size: '10sp'
+        on_press: app.live_duplicate(root.card.index)
+    StopButton:
+        text: 'X'
+        size_hint_x: None
+        width: '24dp'
+        height: '24dp'
+        font_size: '10sp'
+        on_press: app.live_remove(root.card.index)
+
+<LivePhaseColour@FlatButton>:
+    card: None
+    channel: ''
+    height: '22dp'
+    font_size: '10sp'
+    text: self.channel
+    chosen: False
+    background_color: ACCENT if self.chosen else PANEL2
+    on_press: app.live_toggle_colour(self.card.index, self.channel)
+
+<LivePhaseCard>:
+    orientation: 'vertical'
+    size_hint_y: None
+    height: self.minimum_height
+    padding: '4dp'
+    spacing: '3dp'
+    canvas.before:
+        Color:
+            rgba: (0.13, 0.135, 0.15, 1)
+        Rectangle:
+            pos: self.pos
+            size: self.size
+
+<LivePhaseImage@LivePhaseCard>:
+    LivePhaseHead:
+        card: root
+        kind_text: 'Imaging'
+        number: root.index + 1
+        first: root.index == 0
+        last: root.last
+        name_text: root.name
+    BoxLayout:
+        size_hint_y: None
+        height: '22dp'
+        spacing: '2dp'
+        LivePhaseColour:
+            card: root
+            channel: 'BF'
+            chosen: 'BF' in root.channels
+        LivePhaseColour:
+            card: root
+            channel: 'PC'
+            chosen: 'PC' in root.channels
+        LivePhaseColour:
+            card: root
+            channel: 'DF'
+            chosen: 'DF' in root.channels
+        LivePhaseColour:
+            card: root
+            channel: 'BLUE'
+            chosen: 'BLUE' in root.channels
+        LivePhaseColour:
+            card: root
+            channel: 'GREEN'
+            chosen: 'GREEN' in root.channels
+        LivePhaseColour:
+            card: root
+            channel: 'RED'
+            chosen: 'RED' in root.channels
+    FieldRow:
+        PanelLabel:
+            text: 'Every (s)'
+            size_hint_x: 0.9
+        SmallInput:
+            text: root.interval
+            hint_text: '0 = fast'
+            on_text: app.live_set(root.index, 'interval_s', self.text)
+        PanelLabel:
+            text: 'Frames'
+            size_hint_x: 0.8
+        SmallInput:
+            text: root.frames
+            hint_text: '-'
+            on_text: app.live_set(root.index, 'frames', self.text)
+        PanelLabel:
+            text: 'or (s)'
+            size_hint_x: 0.6
+        SmallInput:
+            text: root.duration
+            hint_text: '-'
+            on_text: app.live_set(root.index, 'duration_s', self.text)
+    BoxLayout:
+        size_hint_y: None
+        height: '22dp'
+        spacing: '2dp'
+        PanelLabel:
+            text: 'Area'
+            size_hint_x: 0.5
+            height: '22dp'
+        FlatButton:
+            text: 'Whole'
+            height: '22dp'
+            font_size: '10sp'
+            background_color: ACCENT if root.area == 'full' else PANEL2
+            on_press: app.live_set_area(root.index, 'full')
+        FlatButton:
+            text: 'Region'
+            height: '22dp'
+            font_size: '10sp'
+            background_color: ACCENT if root.area == 'region' else PANEL2
+            on_press: app.live_set_area(root.index, 'region')
+        FlatButton:
+            text: 'Lines'
+            height: '22dp'
+            font_size: '10sp'
+            background_color: ACCENT if root.area == 'lines' else PANEL2
+            on_press: app.live_set_area(root.index, 'lines')
+        SmallInput:
+            text: root.lines
+            hint_text: 'n'
+            height: '22dp'
+            font_size: '10sp'
+            disabled: root.area != 'lines'
+            opacity: 1 if root.area == 'lines' else 0.3
+            on_text: app.live_set(root.index, 'lines', self.text)
+    WrapLabel:
+        text: root.words
+        font_size: '10sp'
+
+<LivePhaseStim@LivePhaseCard>:
+    canvas.before:
+        Color:
+            rgba: (0.20, 0.14, 0.10, 1)
+        Rectangle:
+            pos: self.pos
+            size: self.size
+    LivePhaseHead:
+        card: root
+        kind_text: 'Stimulus'
+        number: root.index + 1
+        first: root.index == 0
+        last: root.last
+        name_text: root.name
+    FieldRow:
+        PanelLabel:
+            text: 'Light'
+            size_hint_x: 0.5
+        DarkSpinner:
+            text: root.light
+            values: ['BLUE', 'GREEN', 'RED', 'BF', 'PC', 'DF']
+            height: '26dp'
+            on_text: app.live_set(root.index, 'light', self.text)
+        PanelLabel:
+            text: 'mA'
+            size_hint_x: 0.3
+        SmallInput:
+            text: root.current
+            on_text: app.live_set(root.index, 'current_ma', self.text)
+    FieldRow:
+        PanelLabel:
+            text: 'On (s)'
+            size_hint_x: 0.6
+        SmallInput:
+            text: root.on
+            on_text: app.live_set(root.index, 'on_s', self.text)
+        PanelLabel:
+            text: 'Pulses'
+            size_hint_x: 0.6
+        SmallInput:
+            text: root.pulses
+            on_text: app.live_set(root.index, 'pulses', self.text)
+        PanelLabel:
+            text: 'Gap s'
+            size_hint_x: 0.6
+        SmallInput:
+            text: root.off
+            hint_text: '-'
+            on_text: app.live_set(root.index, 'off_s', self.text)
+    WrapLabel:
+        text: root.words
+        font_size: '10sp'
+
+<LivePhaseWait@LivePhaseCard>:
+    LivePhaseHead:
+        card: root
+        kind_text: 'Wait'
+        number: root.index + 1
+        first: root.index == 0
+        last: root.last
+        name_text: root.name
+    FieldRow:
+        PanelLabel:
+            text: 'For (s)'
+            size_hint_x: 0.6
+        SmallInput:
+            text: root.duration
+            on_text: app.live_set(root.index, 'duration_s', self.text)
+    WrapLabel:
+        text: root.words
+        font_size: '10sp'
+
 LumaViewProMainLayout:
     orientation: 'vertical'
     canvas.before:
@@ -172,6 +422,20 @@ LumaViewProMainLayout:
             font_size: '15sp'
             size_hint_x: None
             width: '180dp'
+        FlatButton:
+            text: 'PLATE'
+            size_hint_x: None
+            width: '64dp'
+            bold: app.view_mode == 'plate'
+            background_color: ACCENT if app.view_mode == 'plate' else PANEL2
+            on_press: app.set_view_mode('plate')
+        FlatButton:
+            text: 'SINGLE VIEW'
+            size_hint_x: None
+            width: '96dp'
+            bold: app.view_mode == 'single'
+            background_color: ACCENT if app.view_mode == 'single' else PANEL2
+            on_press: app.set_view_mode('single')
         Label:
             text: 'Objective:'
             color: TXT_DIM
@@ -518,6 +782,135 @@ LumaViewProMainLayout:
                             text: app.shading_info
                             font_size: '10sp'
                             height: '28dp'
+
+                    Collapsible:
+                        title: 'SHADING / FIELD FLATTENING (Quark)'
+                        WrapLabel:
+                            text: 'The illumination of a picture measured from the picture itself (Quark), any picture: one field or stitched. Choose its shape, or let the picture choose; "Curve" is lens vignetting, "Circular" rings about the bright spot (lens, meniscus). Strength: how much is divided out (100 % = all; up to 200 % brightens a dark edge further).'
+                            font_size: '10sp'
+                        FieldRow:
+                            height: '28dp'
+                            PanelLabel:
+                                text: 'Shape'
+                                size_hint_x: 0.3
+                                height: '28dp'
+                            DarkSpinner:
+                                text: app.flat_model_label(app.flat_model)
+                                values: app.flat_labels
+                                font_size: '10sp'
+                                halign: 'center'
+                                valign: 'middle'
+                                text_size: self.width - dp(8), None
+                                shorten: True
+                                shorten_from: 'right'
+                                on_text: app.set_flat_model(self.text)
+                        FieldRow:
+                            PanelLabel:
+                                text: 'Strength %.0f %%' % (100 * app.flat_strength)
+                                size_hint_x: 0.45
+                            Slider:
+                                min: 0
+                                max: 2
+                                step: 0.05
+                                value: app.flat_strength
+                                cursor_size: '14dp', '14dp'
+                                on_value: app.set_flat_strength(self.value)
+                        PanelLabel:
+                            text: 'Colours flattened (live view, runs, folders):'
+                            font_size: '10sp'
+                        BoxLayout:
+                            size_hint_y: None
+                            height: '22dp'
+                            spacing: '2dp'
+                            FlatButton:
+                                text: 'BF'
+                                height: '22dp'
+                                font_size: '10sp'
+                                background_color: ACCENT if 'BF' in app.flat_colours else PANEL2
+                                on_press: app.flat_toggle_colour('BF')
+                            FlatButton:
+                                text: 'PC'
+                                height: '22dp'
+                                font_size: '10sp'
+                                background_color: ACCENT if 'PC' in app.flat_colours else PANEL2
+                                on_press: app.flat_toggle_colour('PC')
+                            FlatButton:
+                                text: 'DF'
+                                height: '22dp'
+                                font_size: '10sp'
+                                background_color: ACCENT if 'DF' in app.flat_colours else PANEL2
+                                on_press: app.flat_toggle_colour('DF')
+                            FlatButton:
+                                text: 'BLUE'
+                                height: '22dp'
+                                font_size: '10sp'
+                                background_color: ACCENT if 'BLUE' in app.flat_colours else PANEL2
+                                on_press: app.flat_toggle_colour('BLUE')
+                            FlatButton:
+                                text: 'GREEN'
+                                height: '22dp'
+                                font_size: '10sp'
+                                background_color: ACCENT if 'GREEN' in app.flat_colours else PANEL2
+                                on_press: app.flat_toggle_colour('GREEN')
+                            FlatButton:
+                                text: 'RED'
+                                height: '22dp'
+                                font_size: '10sp'
+                                background_color: ACCENT if 'RED' in app.flat_colours else PANEL2
+                                on_press: app.flat_toggle_colour('RED')
+                        AccentButton:
+                            text: 'Measure shading from the live image'
+                            font_size: '11sp'
+                            disabled: app.flat_busy or app.worker_busy
+                            on_press: app.flat_measure_live()
+                        FlatButton:
+                            text: 'Live view flattened frame by frame: ' + ('ON' if app.flat_live_on else 'off')
+                            font_size: '11sp'
+                            background_color: ACCENT if app.flat_live_on else PANEL2
+                            on_press: app.flat_toggle_live()
+                        WrapLabel:
+                            text: 'Measure: kept as the shading reference of the colour on view, and the Shading switch goes ON. Frame by frame: the live view corrected about once a second (only where no shading reference is applied); Snap flattens the frame from itself. Protocol runs: "Each image flattened (Quark)" under Shading correction (never rescaled, so frames stay comparable).'
+                            font_size: '9sp'
+                        PanelLabel:
+                            text: 'Any image file or folder (stitched or not):'
+                            font_size: '10sp'
+                        FieldRow:
+                            SmallInput:
+                                id: flat_path_input
+                                text: app.flat_path
+                                hint_text: 'a .tif file or a folder'
+                                font_size: '10sp'
+                            FlatButton:
+                                text: 'File...'
+                                size_hint_x: 0.3
+                                height: '26dp'
+                                font_size: '10sp'
+                                on_press: app.flat_browse('file')
+                            FlatButton:
+                                text: 'Folder...'
+                                size_hint_x: 0.36
+                                height: '26dp'
+                                font_size: '10sp'
+                                on_press: app.flat_browse('folder')
+                        FieldRow:
+                            height: '28dp'
+                            FlatButton:
+                                text: 'Flatten (copy)'
+                                disabled: app.flat_busy
+                                font_size: '10sp'
+                                on_press: app.flat_run_path(flat_path_input.text)
+                            FlatButton:
+                                text: 'BaSiC shading of folder'
+                                disabled: app.flat_busy or app.worker_busy
+                                font_size: '10sp'
+                                on_press: app.flat_basic_path(flat_path_input.text)
+                        WrapLabel:
+                            text: 'Flatten (copy): a file, or the ticked colours of a folder, into field_flattened beside it. BaSiC: the flat field a folder of images shares (tiles, runs) -> each colour shading reference (Shading ON).'
+                            font_size: '9sp'
+                        WrapLabel:
+                            text: app.flat_info
+                            color: (0.3, 0.85, 1.0, 1)
+                            font_size: '10sp'
 
                     Collapsible:
                         title: 'LOAD / WORK POSITION, COARSE FOCUS'
@@ -1182,6 +1575,44 @@ LumaViewProMainLayout:
                         color: TXT
                         font_size: '10sp'
                         halign: 'center'
+            # Single view: brightness of the region while a live
+            # experiment runs (and after it, until hidden).
+            BoxLayout:
+                size_hint_y: None
+                height: '180dp' if (app.view_mode == 'single' and app.live_plot_shown) else 0
+                opacity: 1 if (app.view_mode == 'single' and app.live_plot_shown) else 0
+                disabled: not (app.view_mode == 'single' and app.live_plot_shown)
+                spacing: '4dp'
+                RecoveryPlot:
+                    id: live_plot
+                BoxLayout:
+                    orientation: 'vertical'
+                    size_hint_x: None
+                    width: '120dp'
+                    spacing: '3dp'
+                    PanelLabel:
+                        text: 'Mean in the region'
+                        font_size: '10sp'
+                    FlatButton:
+                        text: 'Log time: ' + ('ON' if app.live_plot_log else 'off')
+                        height: '24dp'
+                        font_size: '10sp'
+                        background_color: ACCENT if app.live_plot_log else PANEL2
+                        on_press: app.live_plot_toggle_log()
+                    FlatButton:
+                        text: 'Normalised: ' + ('ON' if app.live_plot_norm else 'off')
+                        height: '24dp'
+                        font_size: '10sp'
+                        background_color: ACCENT if app.live_plot_norm else PANEL2
+                        on_press: app.live_plot_toggle_norm()
+                    FlatButton:
+                        text: 'Hide plot'
+                        height: '24dp'
+                        font_size: '10sp'
+                        on_press: app.live_plot_shown = False
+                    WrapLabel:
+                        text: 'Normalised: to the mean before the first stimulus of the repeat. Log time: after the stimulus.'
+                        font_size: '9sp'
             # Progress of a protocol run: only there while one runs. The
             # bar fills behind the line that says where the run is.
             Label:
@@ -1387,143 +1818,826 @@ LumaViewProMainLayout:
                                 pos: self.pos
                                 size: self.size
 
+                        # Plate mode: the wizard and the plate panels
                         Collapsible:
-                            title: 'EXPERIMENT SETUP WIZARD'
-                            open: True
-                            AccentButton:
-                                text: 'Set up an experiment...'
-                                disabled: app.wiz_active
-                                opacity: 0 if app.wiz_active else 1
-                                height: '0dp' if app.wiz_active else '28dp'
-                                on_press: app.wiz_start()
+                            show_header: False
+                            open: app.view_mode == 'plate'
                             Collapsible:
-                                show_header: False
-                                open: app.wiz_active
-                                GridLayout:
-                                    cols: 10
-                                    spacing: '2dp'
-                                    size_hint_y: None
-                                    height: '24dp'
-                                    FlatButton:
-                                        text: '1'
-                                        height: '24dp'
-                                        bold: app.wiz_step == 0
-                                        background_color: ACCENT if app.wiz_step == 0 else PANEL2
-                                        on_press: app.wiz_jump(0)
-                                    FlatButton:
-                                        text: '2'
-                                        height: '24dp'
-                                        bold: app.wiz_step == 1
-                                        background_color: ACCENT if app.wiz_step == 1 else PANEL2
-                                        on_press: app.wiz_jump(1)
-                                    FlatButton:
-                                        text: '3'
-                                        height: '24dp'
-                                        bold: app.wiz_step == 2
-                                        background_color: ACCENT if app.wiz_step == 2 else PANEL2
-                                        on_press: app.wiz_jump(2)
-                                    FlatButton:
-                                        text: '4'
-                                        height: '24dp'
-                                        bold: app.wiz_step == 3
-                                        background_color: ACCENT if app.wiz_step == 3 else PANEL2
-                                        on_press: app.wiz_jump(3)
-                                    FlatButton:
-                                        text: '5'
-                                        height: '24dp'
-                                        bold: app.wiz_step == 4
-                                        background_color: ACCENT if app.wiz_step == 4 else PANEL2
-                                        on_press: app.wiz_jump(4)
-                                    FlatButton:
-                                        text: '6'
-                                        height: '24dp'
-                                        bold: app.wiz_step == 5
-                                        background_color: ACCENT if app.wiz_step == 5 else PANEL2
-                                        on_press: app.wiz_jump(5)
-                                    FlatButton:
-                                        text: '7'
-                                        height: '24dp'
-                                        bold: app.wiz_step == 6
-                                        background_color: ACCENT if app.wiz_step == 6 else PANEL2
-                                        on_press: app.wiz_jump(6)
-                                    FlatButton:
-                                        text: '8'
-                                        height: '24dp'
-                                        bold: app.wiz_step == 7
-                                        background_color: ACCENT if app.wiz_step == 7 else PANEL2
-                                        on_press: app.wiz_jump(7)
-                                    FlatButton:
-                                        text: '9'
-                                        height: '24dp'
-                                        bold: app.wiz_step == 8
-                                        background_color: ACCENT if app.wiz_step == 8 else PANEL2
-                                        on_press: app.wiz_jump(8)
-                                    FlatButton:
-                                        text: '10'
-                                        height: '24dp'
-                                        bold: app.wiz_step == 9
-                                        background_color: ACCENT if app.wiz_step == 9 else PANEL2
-                                        on_press: app.wiz_jump(9)
-                                Label:
-                                    text: app.wiz_title
-                                    color: (0.3, 0.85, 1.0, 1)
-                                    bold: True
-                                    font_size: '16sp'
-                                    size_hint_y: None
-                                    height: '30dp'
-                                    halign: 'left'
-                                    valign: 'middle'
-                                    text_size: self.size
-                                WrapLabel:
-                                    # hidden while calibrating, so the plate
-                                    # map below stays in view
-                                    text: '' if app.cal_active else app.wiz_help
-                                WrapLabel:
-                                    text: app.wiz_info
-                                    color: (1.0, 0.85, 0.1, 1)
-
-                                # ---- 1 plate
+                                title: 'EXPERIMENT SETUP WIZARD'
+                                open: True
+                                AccentButton:
+                                    text: 'Set up an experiment...'
+                                    disabled: app.wiz_active
+                                    opacity: 0 if app.wiz_active else 1
+                                    height: '0dp' if app.wiz_active else '28dp'
+                                    on_press: app.wiz_start()
                                 Collapsible:
                                     show_header: False
-                                    open: app.wiz_key == 'plate'
-                                    FieldRow:
-                                        PanelLabel:
-                                            text: 'Objective on the microscope now'
-                                            size_hint_x: 1.4
-                                        DarkSpinner:
-                                            text: app.objective_name or 'Select...'
-                                            values: app.objective_options
-                                            on_text: app.set_objective(self.text)
-                                    FlatButton:
-                                        text: 'No plate (free positions): ' + ('ON' if app.no_plate_on else 'off')
-                                        background_color: ACCENT if app.no_plate_on else PANEL2
-                                        on_press: app.wiz_toggle_no_plate()
+                                    open: app.wiz_active
+                                    GridLayout:
+                                        cols: 10
+                                        spacing: '2dp'
+                                        size_hint_y: None
+                                        height: '24dp'
+                                        FlatButton:
+                                            text: '1'
+                                            height: '24dp'
+                                            bold: app.wiz_step == 0
+                                            background_color: ACCENT if app.wiz_step == 0 else PANEL2
+                                            on_press: app.wiz_jump(0)
+                                        FlatButton:
+                                            text: '2'
+                                            height: '24dp'
+                                            bold: app.wiz_step == 1
+                                            background_color: ACCENT if app.wiz_step == 1 else PANEL2
+                                            on_press: app.wiz_jump(1)
+                                        FlatButton:
+                                            text: '3'
+                                            height: '24dp'
+                                            bold: app.wiz_step == 2
+                                            background_color: ACCENT if app.wiz_step == 2 else PANEL2
+                                            on_press: app.wiz_jump(2)
+                                        FlatButton:
+                                            text: '4'
+                                            height: '24dp'
+                                            bold: app.wiz_step == 3
+                                            background_color: ACCENT if app.wiz_step == 3 else PANEL2
+                                            on_press: app.wiz_jump(3)
+                                        FlatButton:
+                                            text: '5'
+                                            height: '24dp'
+                                            bold: app.wiz_step == 4
+                                            background_color: ACCENT if app.wiz_step == 4 else PANEL2
+                                            on_press: app.wiz_jump(4)
+                                        FlatButton:
+                                            text: '6'
+                                            height: '24dp'
+                                            bold: app.wiz_step == 5
+                                            background_color: ACCENT if app.wiz_step == 5 else PANEL2
+                                            on_press: app.wiz_jump(5)
+                                        FlatButton:
+                                            text: '7'
+                                            height: '24dp'
+                                            bold: app.wiz_step == 6
+                                            background_color: ACCENT if app.wiz_step == 6 else PANEL2
+                                            on_press: app.wiz_jump(6)
+                                        FlatButton:
+                                            text: '8'
+                                            height: '24dp'
+                                            bold: app.wiz_step == 7
+                                            background_color: ACCENT if app.wiz_step == 7 else PANEL2
+                                            on_press: app.wiz_jump(7)
+                                        FlatButton:
+                                            text: '9'
+                                            height: '24dp'
+                                            bold: app.wiz_step == 8
+                                            background_color: ACCENT if app.wiz_step == 8 else PANEL2
+                                            on_press: app.wiz_jump(8)
+                                        FlatButton:
+                                            text: '10'
+                                            height: '24dp'
+                                            bold: app.wiz_step == 9
+                                            background_color: ACCENT if app.wiz_step == 9 else PANEL2
+                                            on_press: app.wiz_jump(9)
+                                    Label:
+                                        text: app.wiz_title
+                                        color: (0.3, 0.85, 1.0, 1)
+                                        bold: True
+                                        font_size: '16sp'
+                                        size_hint_y: None
+                                        height: '30dp'
+                                        halign: 'left'
+                                        valign: 'middle'
+                                        text_size: self.size
                                     WrapLabel:
-                                        text: ('Loaded configuration: "%s". Calibrate the plate (step 2), then "Update focus" in step 7. Change wells or positions if you wish and press Update in step 9.' % app.protocol_loaded) if app.protocol_loaded else 'Or reuse a saved configuration (wells, colours, positions, focus points):'
-                                    FieldRow:
-                                        DarkSpinner:
-                                            id: wiz_cfg_spinner
-                                            text: '(saved configurations)'
-                                            values: app.protocol_files
-                                        FlatButton:
-                                            text: 'Load'
-                                            size_hint_x: None
-                                            width: '52dp'
-                                            on_press: app.wiz_load(wiz_cfg_spinner.text)
-                                        FlatButton:
-                                            text: 'Browse...'
-                                            size_hint_x: None
-                                            width: '70dp'
-                                            on_press: app.wiz_load_file()
+                                        # hidden while calibrating, so the plate
+                                        # map below stays in view
+                                        text: '' if app.cal_active else app.wiz_help
+                                    WrapLabel:
+                                        text: app.wiz_info
+                                        color: (1.0, 0.85, 0.1, 1)
 
-                                # ---- 2 calibrate
+                                    # ---- 1 plate
+                                    Collapsible:
+                                        show_header: False
+                                        open: app.wiz_key == 'plate'
+                                        FieldRow:
+                                            PanelLabel:
+                                                text: 'Objective on the microscope now'
+                                                size_hint_x: 1.4
+                                            DarkSpinner:
+                                                text: app.objective_name or 'Select...'
+                                                values: app.objective_options
+                                                on_text: app.set_objective(self.text)
+                                        FlatButton:
+                                            text: 'No plate (free positions): ' + ('ON' if app.no_plate_on else 'off')
+                                            background_color: ACCENT if app.no_plate_on else PANEL2
+                                            on_press: app.wiz_toggle_no_plate()
+                                        WrapLabel:
+                                            text: ('Loaded configuration: "%s". Calibrate the plate (step 2), then "Update focus" in step 7. Change wells or positions if you wish and press Update in step 9.' % app.protocol_loaded) if app.protocol_loaded else 'Or reuse a saved configuration (wells, colours, positions, focus points):'
+                                        FieldRow:
+                                            DarkSpinner:
+                                                id: wiz_cfg_spinner
+                                                text: '(saved configurations)'
+                                                values: app.protocol_files
+                                            FlatButton:
+                                                text: 'Load'
+                                                size_hint_x: None
+                                                width: '52dp'
+                                                on_press: app.wiz_load(wiz_cfg_spinner.text)
+                                            FlatButton:
+                                                text: 'Browse...'
+                                                size_hint_x: None
+                                                width: '70dp'
+                                                on_press: app.wiz_load_file()
+
+                                    # ---- 2 calibrate
+                                    Collapsible:
+                                        show_header: False
+                                        open: app.wiz_key == 'calibrate'
+                                        AccentButton:
+                                            text: 'Start calibration'
+                                            disabled: app.cal_active
+                                            on_press: app.cal_start()
+                                        Label:
+                                            text: app.cal_label
+                                            color: (1.0, 0.45, 0.35, 1) if app.cal_active else (0.3, 0.9, 0.45, 1)
+                                            bold: True
+                                            font_size: '12sp'
+                                            size_hint_y: None
+                                            height: '20dp'
+                                        WrapLabel:
+                                            text: app.cal_progress
+                                        AccentButton:
+                                            text: 'CONFIRM THIS POINT (rim at image center)  [Enter]'
+                                            disabled: not app.cal_active
+                                            height: '40dp'
+                                            bold: True
+                                            on_press: app.cal_mark()
+                                        FieldRow:
+                                            height: '28dp'
+                                            FlatButton:
+                                                text: '< Go back'
+                                                disabled: not app.cal_active
+                                                on_press: app.cal_prev()
+                                            FlatButton:
+                                                text: 'Skip >'
+                                                disabled: not app.cal_active
+                                                on_press: app.cal_next()
+                                            FlatButton:
+                                                text: 'Finish'
+                                                disabled: not app.cal_active
+                                                on_press: app.cal_finish()
+                                            StopButton:
+                                                text: 'Cancel'
+                                                disabled: not app.cal_active
+                                                on_press: app.cal_cancel()
+                                        FlatButton:
+                                            text: 'Save measured plate definition'
+                                            on_press: app.cal_save_measured_labware()
+
+                                    # ---- 3 autofocus
+                                    Collapsible:
+                                        show_header: False
+                                        open: app.wiz_key == 'autofocus'
+                                        FlatButton:
+                                            text: 'Show the Autofocus channel; set it in Channel settings (left)'
+                                            background_color: ACCENT if app.live_channel == 'AF' else PANEL2
+                                            disabled: app.worker_busy
+                                            on_press: app.show_af_channel()
+                                        PanelLabel:
+                                            text: 'Coarse search: from / to / step (um)'
+                                        FieldRow:
+                                            SmallInput:
+                                                id: wiz_coarse_bottom
+                                                text: '0'
+                                            SmallInput:
+                                                id: wiz_coarse_top
+                                                text: '14000'
+                                            SmallInput:
+                                                id: wiz_coarse_step
+                                                text: '100'
+                                        FlatButton:
+                                            text: 'Find focus (coarse, whole range)'
+                                            disabled: app.worker_busy
+                                            on_press: app.wiz_find_focus()
+                                        PanelLabel:
+                                            text: 'Fine autofocus: range +/- (um) / step (um)'
+                                        FieldRow:
+                                            SmallInput:
+                                                id: wiz_fine_range
+                                                text: '100'
+                                            SmallInput:
+                                                id: wiz_fine_step
+                                                text: '5'
+                                            FlatButton:
+                                                text: 'Apply'
+                                                height: '26dp'
+                                                on_press: app.wiz_apply_fine()
+                                        FieldRow:
+                                            height: '28dp'
+                                            AccentButton:
+                                                text: 'Set AF point here (X, Y, Z)'
+                                                on_press: app.wiz_set_af_point()
+                                            AccentButton:
+                                                text: 'Run autofocus'
+                                                disabled: app.worker_busy
+                                                on_press: app.wiz_run_af()
+
+                                    # ---- 4 wells
+                                    Collapsible:
+                                        show_header: False
+                                        open: app.wiz_key == 'wells'
+                                        FieldRow:
+                                            height: '28dp'
+                                            FlatButton:
+                                                text: 'Add position here' if app.no_plate_on else 'Select all wells'
+                                                on_press: app.wiz_add_position() if app.no_plate_on else app.wiz_select_all_wells()
+                                            FlatButton:
+                                                text: 'Clear'
+                                                on_press: app.wiz_clear_wells()
+
+                                    # ---- 5 colours
+                                    Collapsible:
+                                        show_header: False
+                                        open: app.wiz_key == 'channels'
+                                        GridLayout:
+                                            cols: 3
+                                            spacing: '3dp'
+                                            size_hint_y: None
+                                            height: '59dp'
+                                            FlatButton:
+                                                text: 'BF'
+                                                background_color: ACCENT if app.wiz_channel_on('BF', app.wiz_rev) else PANEL2
+                                                on_press: app.wiz_toggle_channel('BF')
+                                            FlatButton:
+                                                text: 'PC'
+                                                background_color: ACCENT if app.wiz_channel_on('PC', app.wiz_rev) else PANEL2
+                                                on_press: app.wiz_toggle_channel('PC')
+                                            FlatButton:
+                                                text: 'DF'
+                                                background_color: ACCENT if app.wiz_channel_on('DF', app.wiz_rev) else PANEL2
+                                                on_press: app.wiz_toggle_channel('DF')
+                                            FlatButton:
+                                                text: 'BLUE'
+                                                background_color: ACCENT if app.wiz_channel_on('BLUE', app.wiz_rev) else PANEL2
+                                                on_press: app.wiz_toggle_channel('BLUE')
+                                            FlatButton:
+                                                text: 'GREEN'
+                                                background_color: ACCENT if app.wiz_channel_on('GREEN', app.wiz_rev) else PANEL2
+                                                on_press: app.wiz_toggle_channel('GREEN')
+                                            FlatButton:
+                                                text: 'RED'
+                                                background_color: ACCENT if app.wiz_channel_on('RED', app.wiz_rev) else PANEL2
+                                                on_press: app.wiz_toggle_channel('RED')
+                                        PanelLabel:
+                                            text: 'Chromatic focus offset (selected channel: ' + app.selected_channel + ')'
+                                        FieldRow:
+                                            height: '28dp'
+                                            FlatButton:
+                                                text: 'Reference = here (' + app.af_channel + ')'
+                                                on_press: app.wiz_offset_reference_here()
+                                            FlatButton:
+                                                text: 'Set offset for ' + app.selected_channel
+                                                on_press: app.wiz_set_offset_here()
+
+                                    # ---- 6 sampling
+                                    Collapsible:
+                                        show_header: False
+                                        open: app.wiz_key == 'sampling'
+                                        DarkSpinner:
+                                            text: app.sampling_text(app.wiz_sampling)
+                                            values: app.sampling_labels
+                                            on_text: app.wiz_set_sampling(self.text)
+                                        FieldRow:
+                                            disabled: app.wiz_sampling != 'tiles'
+                                            opacity: 1 if app.wiz_sampling == 'tiles' else 0.35
+                                            PanelLabel:
+                                                text: 'Tile rows'
+                                            SmallInput:
+                                                id: wiz_tile_rows
+                                                text: '3'
+                                            PanelLabel:
+                                                text: 'columns'
+                                            SmallInput:
+                                                id: wiz_tile_cols
+                                                text: '3'
+                                        FieldRow:
+                                            disabled: app.wiz_sampling not in ('tiles', 'coverage')
+                                            opacity: 1 if app.wiz_sampling in ('tiles', 'coverage') else 0.35
+                                            PanelLabel:
+                                                text: 'Tile overlap (%)'
+                                                size_hint_x: 1.5
+                                            SmallInput:
+                                                id: wiz_overlap
+                                                text: '10'
+                                        FieldRow:
+                                            disabled: app.wiz_sampling not in ('random', 'random_same')
+                                            opacity: 1 if app.wiz_sampling in ('random', 'random_same') else 0.35
+                                            PanelLabel:
+                                                text: 'Random points per well'
+                                                size_hint_x: 1.5
+                                            SmallInput:
+                                                id: wiz_random_n
+                                                text: '3'
+                                        FlatButton:
+                                            text: 'Random fields must not overlap: ' + ('ON' if app.wiz_no_overlap else 'off (overlap allowed)')
+                                            background_color: ACCENT if app.wiz_no_overlap else PANEL2
+                                            disabled: app.wiz_sampling not in ('random', 'random_same')
+                                            opacity: 1 if app.wiz_sampling in ('random', 'random_same') else 0.35
+                                            on_press: app.wiz_no_overlap = not app.wiz_no_overlap
+                                        FieldRow:
+                                            disabled: app.wiz_sampling != 'coverage'
+                                            opacity: 1 if app.wiz_sampling == 'coverage' else 0.35
+                                            PanelLabel:
+                                                text: 'Well coverage (%)'
+                                                size_hint_x: 1.5
+                                            SmallInput:
+                                                id: wiz_coverage
+                                                text: '100'
+                                        AccentButton:
+                                            text: 'Generate positions'
+                                            on_press: app.wiz_generate()
+                                        PanelLabel:
+                                            text: 'Adjust (names are kept): drive to the place and use "here", or switch a map mode on and click in a well. A tile scan moves as a whole, centered on the point. An added point is named after its well: B3_P1, B3_P2, ...'
+                                            height: '58dp'
+                                            valign: 'top'
+                                        FieldRow:
+                                            FlatButton:
+                                                text: 'Move to here'
+                                                on_press: app.pos_move_here()
+                                            FlatButton:
+                                                text: 'Add point here'
+                                                on_press: app.position_add_here()
+                                        FieldRow:
+                                            FlatButton:
+                                                text: 'Map click moves: ' + ('ON' if app.pos_edit_mode == 'move' else 'off')
+                                                background_color: ACCENT if app.pos_edit_mode == 'move' else PANEL2
+                                                on_press: app.set_pos_edit('move')
+                                            FlatButton:
+                                                text: 'Map click adds: ' + ('ON' if app.pos_edit_mode == 'add' else 'off')
+                                                background_color: ACCENT if app.pos_edit_mode == 'add' else PANEL2
+                                                on_press: app.set_pos_edit('add')
+
+                                    # ---- 7 focus map
+                                    Collapsible:
+                                        show_header: False
+                                        open: app.wiz_key == 'focusmap'
+                                        DarkSpinner:
+                                            text: app.focus_text(app.wiz_focus_mode)
+                                            values: app.focus_labels
+                                            disabled: app.fmap_active
+                                            on_text: app.wiz_set_focus_mode(self.text)
+                                        FieldRow:
+                                            disabled: app.wiz_focus_mode != 'multi'
+                                            opacity: 1 if app.wiz_focus_mode == 'multi' else 0.35
+                                            PanelLabel:
+                                                text: 'Focus points per well'
+                                                size_hint_x: 1.5
+                                            SmallInput:
+                                                id: wiz_fmap_n
+                                                text: '3'
+                                                on_text: app.fmap_marks_refresh()
+                                        WrapLabel:
+                                            text: 'The focus points are the squares with a cross on the plate map (white once moved). To move one: switch "Map click moves" on and click in its well, or drive the stage there and press "Focus point = stage position". During the walk, driving somewhere else in the well before Set focus moves it too.'
+                                            color: TXT_DIM
+                                            font_size: '10sp'
+                                        FlatButton:
+                                            text: 'Map click moves focus point: ' + ('ON' if app.pos_edit_mode == 'focus' else 'off')
+                                            background_color: ACCENT if app.pos_edit_mode == 'focus' else PANEL2
+                                            on_press: app.set_pos_edit('focus')
+                                        FlatButton:
+                                            text: 'Focus point = stage position'
+                                            on_press: app.wiz_fmap_point_here()
+                                        FlatButton:
+                                            text: 'Put moved focus points back'
+                                            disabled: app.fmap_active
+                                            on_press: app.wiz_fmap_reset()
+                                        AccentButton:
+                                            text: 'Start (autofocus, then first point)'
+                                            disabled: app.fmap_active or app.worker_busy
+                                            on_press: app.wiz_fmap_start()
+                                        FlatButton:
+                                            text: 'Update focus (AF point, then stored points)'
+                                            disabled: app.fmap_active or app.worker_busy
+                                            on_press: app.wiz_focus_update()
+                                        Label:
+                                            text: app.fmap_label
+                                            color: (1.0, 0.45, 0.35, 1)
+                                            bold: True
+                                            font_size: '12sp'
+                                            size_hint_y: None
+                                            height: '20dp'
+                                        FieldRow:
+                                            height: '28dp'
+                                            FlatButton:
+                                                text: 'AF here'
+                                                disabled: not app.fmap_active or app.worker_busy
+                                                on_press: app.wiz_af_here()
+                                            AccentButton:
+                                                text: 'Set focus = here, next'
+                                                size_hint_x: 1.6
+                                                disabled: not app.fmap_active
+                                                on_press: app.wiz_fmap_set()
+                                        FieldRow:
+                                            height: '28dp'
+                                            FlatButton:
+                                                text: '< Prev'
+                                                disabled: not app.fmap_active
+                                                on_press: app.wiz_fmap_step(-1)
+                                            FlatButton:
+                                                text: 'Skip >'
+                                                disabled: not app.fmap_active
+                                                on_press: app.wiz_fmap_step(1)
+                                            FlatButton:
+                                                text: 'Finish'
+                                                disabled: not app.fmap_active
+                                                on_press: app.wiz_fmap_finish()
+                                            StopButton:
+                                                text: 'Cancel'
+                                                disabled: not app.fmap_active
+                                                on_press: app.wiz_fmap_cancel()
+
+                                    # ---- 8 z-stack
+                                    Collapsible:
+                                        show_header: False
+                                        open: app.wiz_key == 'acquire'
+                                        FlatButton:
+                                            text: 'Z-stack everywhere: ' + ('ON' if app.wiz_zstack_on else 'off')
+                                            background_color: ACCENT if app.wiz_zstack_on else PANEL2
+                                            on_press: app.wiz_zstack_on = not app.wiz_zstack_on
+                                        BoxLayout:
+                                            orientation: 'vertical'
+                                            size_hint_y: None
+                                            height: self.minimum_height
+                                            spacing: '4dp'
+                                            disabled: not app.wiz_zstack_on
+                                            opacity: 1 if app.wiz_zstack_on else 0.35
+                                            FieldRow:
+                                                PanelLabel:
+                                                    text: 'Range (um), centered on focus'
+                                                    size_hint_x: 2.2
+                                                SmallInput:
+                                                    id: wiz_z_range
+                                                    text: '50'
+                                                    on_text: app.wiz_update_step_hint()
+                                            FieldRow:
+                                                PanelLabel:
+                                                    text: 'Lens NA (' + (app.objective_name or 'no objective selected') + ')'
+                                                    size_hint_x: 2.2
+                                                SmallInput:
+                                                    id: wiz_z_na
+                                                    text: '0.3'
+                                                    on_text: app.wiz_update_step_hint()
+                                            FieldRow:
+                                                PanelLabel:
+                                                    text: 'Sampling'
+                                                SmallInput:
+                                                    id: wiz_z_rate
+                                                    text: '1'
+                                                    on_text: app.wiz_update_step_hint()
+                                                FlatButton:
+                                                    text: '1x'
+                                                    height: '26dp'
+                                                    on_press: wiz_z_rate.text = '1'
+                                                FlatButton:
+                                                    text: 'Nyquist 2.3x'
+                                                    height: '26dp'
+                                                    size_hint_x: 1.6
+                                                    on_press: wiz_z_rate.text = '2.3'
+                                            FieldRow:
+                                                PanelLabel:
+                                                    text: 'Or type a step (um), blank = suggested'
+                                                    size_hint_x: 2.6
+                                                SmallInput:
+                                                    id: wiz_z_override
+                                                    text: ''
+                                                    on_text: app.wiz_update_step_hint()
+                                            WrapLabel:
+                                                text: app.wiz_step_hint
+                                                color: (0.3, 0.85, 1.0, 1)
+                                            PanelLabel:
+                                                text: 'Colours that are stacked (click to opt one out)'
+                                            GridLayout:
+                                                cols: 6
+                                                spacing: '3dp'
+                                                size_hint_y: None
+                                                height: '26dp'
+                                                FlatButton:
+                                                    text: 'BF'
+                                                    height: '26dp'
+                                                    background_color: ACCENT if app.wiz_stack_channel_on('BF', app.wiz_rev) else PANEL2
+                                                    on_press: app.wiz_toggle_stack_channel('BF')
+                                                FlatButton:
+                                                    text: 'PC'
+                                                    height: '26dp'
+                                                    background_color: ACCENT if app.wiz_stack_channel_on('PC', app.wiz_rev) else PANEL2
+                                                    on_press: app.wiz_toggle_stack_channel('PC')
+                                                FlatButton:
+                                                    text: 'DF'
+                                                    height: '26dp'
+                                                    background_color: ACCENT if app.wiz_stack_channel_on('DF', app.wiz_rev) else PANEL2
+                                                    on_press: app.wiz_toggle_stack_channel('DF')
+                                                FlatButton:
+                                                    text: 'BLUE'
+                                                    height: '26dp'
+                                                    background_color: ACCENT if app.wiz_stack_channel_on('BLUE', app.wiz_rev) else PANEL2
+                                                    on_press: app.wiz_toggle_stack_channel('BLUE')
+                                                FlatButton:
+                                                    text: 'GREEN'
+                                                    height: '26dp'
+                                                    background_color: ACCENT if app.wiz_stack_channel_on('GREEN', app.wiz_rev) else PANEL2
+                                                    on_press: app.wiz_toggle_stack_channel('GREEN')
+                                                FlatButton:
+                                                    text: 'RED'
+                                                    height: '26dp'
+                                                    background_color: ACCENT if app.wiz_stack_channel_on('RED', app.wiz_rev) else PANEL2
+                                                    on_press: app.wiz_toggle_stack_channel('RED')
+                                            PanelLabel:
+                                                text: 'Wells without a z-stack (struck through on the map)'
+                                            FieldRow:
+                                                height: '28dp'
+                                                DarkSpinner:
+                                                    text: app.zmark_scope
+                                                    values: ['All channels', 'BF', 'PC', 'DF', 'BLUE', 'GREEN', 'RED']
+                                                    on_text: app.zmark_scope = self.text
+                                                FlatButton:
+                                                    text: 'Mark on map: ' + ('ON' if app.zmark_on else 'off')
+                                                    size_hint_x: 1.3
+                                                    background_color: ACCENT if app.zmark_on else PANEL2
+                                                    on_press: app.wiz_toggle_zmark()
+                                                FlatButton:
+                                                    text: 'Clear'
+                                                    size_hint_x: 0.6
+                                                    on_press: app.wiz_clear_optout()
+
+                                    # ---- 9 time-lapse
+                                    Collapsible:
+                                        show_header: False
+                                        open: app.wiz_key == 'timelapse'
+                                        AccentButton:
+                                            text: 'Time-lapse: ' + ('ON' if app.wiz_timelapse_on else 'off (imaged once)')
+                                            height: '32dp'
+                                            background_color: ACCENT if app.wiz_timelapse_on else PANEL2
+                                            on_press: app.wiz_toggle_timelapse()
+                                        BoxLayout:
+                                            orientation: 'vertical'
+                                            size_hint_y: None
+                                            height: self.minimum_height
+                                            spacing: '4dp'
+                                            disabled: not app.wiz_timelapse_on
+                                            opacity: 1 if app.wiz_timelapse_on else 0.35
+                                            FieldRow:
+                                                PanelLabel:
+                                                    text: 'Number of timepoints'
+                                                    size_hint_x: 2.2
+                                                SmallInput:
+                                                    id: wiz_cycles
+                                                    text: '1'
+                                                    on_text: app.wiz_update_timelapse_text()
+                                            FieldRow:
+                                                PanelLabel:
+                                                    text: 'One timepoint every (min)'
+                                                    size_hint_x: 2.2
+                                                SmallInput:
+                                                    id: wiz_interval
+                                                    text: '5'
+                                                    on_text: app.wiz_update_timelapse_text()
+                                            FlatButton:
+                                                text: 'Autofocus during the time-lapse: ' + ('ON' if app.af_each_cycle_on else 'off')
+                                                background_color: ACCENT if app.af_each_cycle_on else PANEL2
+                                                on_press: app.af_each_cycle_on = not app.af_each_cycle_on
+                                            FieldRow:
+                                                disabled: not app.af_each_cycle_on
+                                                opacity: 1 if app.af_each_cycle_on else 0.35
+                                                PanelLabel:
+                                                    text: 'Autofocus every N timepoints'
+                                                    size_hint_x: 2.2
+                                                SmallInput:
+                                                    id: wiz_af_every
+                                                    text: '1'
+
+                                    # ---- 10 save
+                                    Collapsible:
+                                        show_header: False
+                                        open: app.wiz_key == 'save'
+                                        PanelLabel:
+                                            text: 'Processing while the experiment runs'
+                                            bold: True
+                                        FlatButton:
+                                            text: 'Online compositing (all colours of a position in one file): ' + ('ON' if app.compose_on else 'off')
+                                            background_color: ACCENT if app.compose_on else PANEL2
+                                            on_press: app.toggle_online('compose')
+                                        FlatButton:
+                                            text: 'Online stitching (tiles of a well in one image, video of time-lapses): ' + ('ON' if app.stitch_on else 'off')
+                                            background_color: ACCENT if app.stitch_on else PANEL2
+                                            on_press: app.toggle_online('stitch')
+                                        FieldRow:
+                                            PanelLabel:
+                                                text: 'Shading correction (Automatic = Quark, from the images)'
+                                                size_hint_x: 2.2
+                                            DarkSpinner:
+                                                text: app.run_shading_label(app.run_shading)
+                                                values: app.shading_labels
+                                                background_color: ACCENT if app.run_shading != 'off' else PANEL2
+                                                on_text: app.set_run_shading(self.text)
+                                        PanelLabel:
+                                            text: 'Where the images go'
+                                            bold: True
+                                        WrapLabel:
+                                            text: 'Final destination of the image data. Every run makes its own dated folder in it, with the images (a folder for each well, or for the dish or slide) and a copy of the protocol (experiment.json). ' + app.spool_note(app.spool_dir, app.output_dir)
+                                        SmallInput:
+                                            id: wiz_output_dir
+                                            text: app.output_dir
+                                            on_text_validate: app.set_output_dir(self.text)
+                                        FieldRow:
+                                            height: '28dp'
+                                            FlatButton:
+                                                text: 'Browse...'
+                                                on_press: app.browse_dir('output')
+                                            FlatButton:
+                                                text: 'Use typed folder'
+                                                on_press: app.set_output_dir(wiz_output_dir.text)
+                                            FlatButton:
+                                                text: 'Open folder'
+                                                on_press: app.open_output_dir()
+                                        PanelLabel:
+                                            text: 'Local buffer (for a network or USB drive)'
+                                            bold: True
+                                        WrapLabel:
+                                            text: 'A run kept on a network drive or a USB disk is written to this folder on an internal disk first and copied to the destination in the background (checked after copying). If the drive stops answering, the run carries on into the buffer; when the buffer is full, timepoints are skipped until the drive takes the images again. Leave the folder empty to have it chosen automatically.'
+                                        SmallInput:
+                                            id: wiz_spool_dir
+                                            text: app.spool_dir
+                                            hint_text: 'automatic: ' + app.spool_default()
+                                            on_text_validate: app.set_spool_dir(self.text)
+                                        FieldRow:
+                                            height: '28dp'
+                                            FlatButton:
+                                                text: 'Browse...'
+                                                on_press: app.browse_dir('spool')
+                                            FlatButton:
+                                                text: 'Use typed folder'
+                                                on_press: app.set_spool_dir(wiz_spool_dir.text)
+                                            FlatButton:
+                                                text: 'Open folder'
+                                                on_press: app.open_spool_dir()
+                                        FieldRow:
+                                            height: '28dp'
+                                            PanelLabel:
+                                                text: 'Buffer size (GB)'
+                                            SmallInput:
+                                                id: wiz_buffer_gb
+                                                text: '%g' % app.buffer_gb
+                                                on_text_validate: app.set_buffer_gb(self.text)
+                                            FlatButton:
+                                                text: 'Set'
+                                                on_press: app.set_buffer_gb(wiz_buffer_gb.text)
+                                        FlatButton:
+                                            size_hint_y: None
+                                            height: '28dp'
+                                            text: 'Delete local images once checked on the drive: ' + ('ON' if app.buffer_delete_on else 'off (kept)')
+                                            background_color: ACCENT if app.buffer_delete_on else PANEL2
+                                            on_press: app.set_buffer_delete(not app.buffer_delete_on)
+                                        WrapLabel:
+                                            text: app.buffer_info
+                                        PanelLabel:
+                                            text: 'Where the protocol is saved'
+                                            bold: True
+                                        WrapLabel:
+                                            text: 'Protocol folder. Saved protocols go here, and the setup is autosaved here at every change (_autosave; the one before the last start is kept as _last_session).'
+                                        SmallInput:
+                                            id: wiz_protocol_dir
+                                            text: app.protocol_dir
+                                            on_text_validate: app.set_protocol_dir(self.text)
+                                        FieldRow:
+                                            height: '28dp'
+                                            FlatButton:
+                                                text: 'Browse...'
+                                                on_press: app.browse_dir('protocol')
+                                            FlatButton:
+                                                text: 'Use typed folder'
+                                                on_press: app.set_protocol_dir(wiz_protocol_dir.text)
+                                            FlatButton:
+                                                text: 'Open folder'
+                                                on_press: app.open_protocol_dir()
+                                        FieldRow:
+                                            PanelLabel:
+                                                text: 'Protocol name'
+                                            SmallInput:
+                                                id: wiz_name
+                                                text: app.protocol_name
+                                        FieldRow:
+                                            height: '28dp'
+                                            AccentButton:
+                                                text: 'Save protocol'
+                                                on_press: app.wiz_save()
+                                            FlatButton:
+                                                text: 'Save as...'
+                                                on_press: app.wiz_save_as()
+                                            FlatButton:
+                                                text: 'Load...'
+                                                on_press: app.wiz_load_file()
+                                            AccentButton:
+                                                text: 'Save and run'
+                                                disabled: app.worker_busy
+                                                on_press: app.wiz_run()
+                                        FlatButton:
+                                            text: ('Update "%s" (same name)' % app.protocol_loaded) if app.protocol_loaded else 'Update (nothing loaded or saved yet)'
+                                            disabled: not app.protocol_loaded
+                                            on_press: app.update_protocol()
+
+                                    FieldRow:
+                                        height: '28dp'
+                                        FlatButton:
+                                            text: '< Previous step'
+                                            disabled: app.wiz_step == 0 or app.cal_active
+                                            on_press: app.wiz_prev()
+                                        AccentButton:
+                                            text: 'Next step >'
+                                            disabled: app.wiz_key == 'save' or app.cal_active
+                                            on_press: app.wiz_next()
+                                        FlatButton:
+                                            text: 'Close'
+                                            on_press: app.wiz_close()
+
+                            Collapsible:
+                                title: 'PLATE NAVIGATOR'
+                                open: True
+                                FieldRow:
+                                    height: '28dp'
+                                    PanelLabel:
+                                        text: 'Labware'
+                                        size_hint_x: None
+                                        width: '52dp'
+                                        height: '28dp'
+                                    DarkSpinner:
+                                        id: labware_spinner
+                                        text: app.labware_name
+                                        values: app.labware_options
+                                        on_text: app.select_labware(self.text)
+                                FieldRow:
+                                    FlatButton:
+                                        text: 'New...'
+                                        on_press: app.new_labware()
+                                    FlatButton:
+                                        text: 'Edit...'
+                                        on_press: app.open_labware_editor()
+                                    FlatButton:
+                                        text: 'Duplicate'
+                                        on_press: app.duplicate_labware()
+                                    FlatButton:
+                                        text: 'Delete'
+                                        disabled: app.labware_name in app.builtin_labware_names
+                                        on_press: app.delete_labware()
+                                BoxLayout:
+                                    id: plate_map_home
+                                    # Kept here, unseen: the plate map is shown
+                                    # in the image area only (no second map).
+                                    size_hint_y: None
+                                    height: 0
+                                    opacity: 0
+                                    WellPlateMapWidget:
+                                        id: plate_map
+                                        flip_x: app.map_flip_x
+                                FieldRow:
+                                    FlatButton:
+                                        text: 'Mirror left-right: ' + ('ON' if app.map_flip_x else 'off')
+                                        background_color: ACCENT if app.map_flip_x else PANEL2
+                                        on_press: app.toggle_map_flip()
+                                PanelLabel:
+                                    text: 'The plate map is the image area (PLATE mode). Ctrl + mouse wheel zooms, right-drag pans, the wheel alone focuses. The live image is drawn on the plate at its real size. Zoomed in, a double-click goes to the exact point.'
+                                    height: '44dp'
+                                    valign: 'top'
+                                    text_size: self.width, None
+                                FieldRow:
+                                    PanelLabel:
+                                        text: 'Selected well: ' + app.selected_well_str
+                                        size_hint_x: 0.6
+                                    FlatButton:
+                                        text: 'Set A1 = here'
+                                        on_press: app.set_a1_here()
+                                PanelLabel:
+                                    text: 'Click a well to turn it on/off as a protocol position. Drag a box to switch a group (start on an on well to turn the group off; Shift = on, Ctrl = off). Double-click moves the stage there.'
+                                    height: '58dp'
+                                    valign: 'top'
+
+                            Collapsible:
+                                title: 'PLATE CALIBRATION'
+                                PanelLabel:
+                                    text: app.cal_info
+                                    height: '30dp'
+                                    text_size: self.width, None
+                                AccentButton:
+                                    text: 'Calibrate plate...'
+                                    disabled: app.cal_active
+                                    opacity: 0 if app.cal_active else 1
+                                    size_hint_y: None
+                                    height: '0dp' if app.cal_active else '28dp'
+                                    on_press: app.cal_start()
                                 Collapsible:
                                     show_header: False
-                                    open: app.wiz_key == 'calibrate'
-                                    AccentButton:
-                                        text: 'Start calibration'
-                                        disabled: app.cal_active
-                                        on_press: app.cal_start()
+                                    open: app.cal_active
                                     Label:
                                         text: app.cal_label
                                         color: (1.0, 0.45, 0.35, 1) if app.cal_active else (0.3, 0.9, 0.45, 1)
@@ -1532,805 +2646,222 @@ LumaViewProMainLayout:
                                         size_hint_y: None
                                         height: '20dp'
                                     WrapLabel:
-                                        text: app.cal_progress
+                                        text: 'Center the well rim in the image, then confirm. ' + app.cal_progress
                                     AccentButton:
-                                        text: 'CONFIRM THIS POINT (rim at image center)  [Enter]'
-                                        disabled: not app.cal_active
+                                        text: 'CONFIRM THIS POINT  [Enter]'
                                         height: '40dp'
                                         bold: True
                                         on_press: app.cal_mark()
                                     FieldRow:
-                                        height: '28dp'
                                         FlatButton:
                                             text: '< Go back'
-                                            disabled: not app.cal_active
                                             on_press: app.cal_prev()
                                         FlatButton:
                                             text: 'Skip >'
-                                            disabled: not app.cal_active
                                             on_press: app.cal_next()
+                                    FieldRow:
                                         FlatButton:
                                             text: 'Finish'
-                                            disabled: not app.cal_active
                                             on_press: app.cal_finish()
                                         StopButton:
                                             text: 'Cancel'
-                                            disabled: not app.cal_active
                                             on_press: app.cal_cancel()
+                                FlatButton:
+                                    text: 'Save measured geometry as labware copy'
+                                    on_press: app.cal_save_measured_labware()
+                                FieldRow:
                                     FlatButton:
-                                        text: 'Save measured plate definition'
-                                        on_press: app.cal_save_measured_labware()
+                                        text: 'Flip plate X'
+                                        on_press: app.toggle_invert('plate_x')
+                                    FlatButton:
+                                        text: 'Flip plate Y'
+                                        on_press: app.toggle_invert('plate_y')
 
-                                # ---- 3 autofocus
-                                Collapsible:
-                                    show_header: False
-                                    open: app.wiz_key == 'autofocus'
+                            Collapsible:
+                                title: 'PROTOCOL POSITIONS'
+                                PanelLabel:
+                                    text: app.positions_info
+                                    height: '30dp'
+                                    text_size: self.width, None
+                                FieldRow:
                                     FlatButton:
-                                        text: 'Show the Autofocus channel; set it in Channel settings (left)'
-                                        background_color: ACCENT if app.live_channel == 'AF' else PANEL2
-                                        disabled: app.worker_busy
-                                        on_press: app.show_af_channel()
+                                        text: '+ here'
+                                        on_press: app.position_add_here()
+                                    FlatButton:
+                                        text: 'Remove last'
+                                        on_press: app.position_remove_last()
+                                    FlatButton:
+                                        text: 'Clear'
+                                        on_press: app.position_clear()
+                                FieldRow:
+                                    FlatButton:
+                                        text: 'Move to here'
+                                        on_press: app.pos_move_here()
+                                    FlatButton:
+                                        text: 'Map moves: ' + ('ON' if app.pos_edit_mode == 'move' else 'off')
+                                        background_color: ACCENT if app.pos_edit_mode == 'move' else PANEL2
+                                        on_press: app.set_pos_edit('move')
+                                    FlatButton:
+                                        text: 'Map adds: ' + ('ON' if app.pos_edit_mode == 'add' else 'off')
+                                        background_color: ACCENT if app.pos_edit_mode == 'add' else PANEL2
+                                        on_press: app.set_pos_edit('add')
+                                FieldRow:
                                     PanelLabel:
-                                        text: 'Coarse search: from / to / step (um)'
-                                    FieldRow:
-                                        SmallInput:
-                                            id: wiz_coarse_bottom
-                                            text: '0'
-                                        SmallInput:
-                                            id: wiz_coarse_top
-                                            text: '14000'
-                                        SmallInput:
-                                            id: wiz_coarse_step
-                                            text: '100'
-                                    FlatButton:
-                                        text: 'Find focus (coarse, whole range)'
-                                        disabled: app.worker_busy
-                                        on_press: app.wiz_find_focus()
-                                    PanelLabel:
-                                        text: 'Fine autofocus: range +/- (um) / step (um)'
-                                    FieldRow:
-                                        SmallInput:
-                                            id: wiz_fine_range
-                                            text: '100'
-                                        SmallInput:
-                                            id: wiz_fine_step
-                                            text: '5'
-                                        FlatButton:
-                                            text: 'Apply'
-                                            height: '26dp'
-                                            on_press: app.wiz_apply_fine()
-                                    FieldRow:
-                                        height: '28dp'
-                                        AccentButton:
-                                            text: 'Set AF point here (X, Y, Z)'
-                                            on_press: app.wiz_set_af_point()
-                                        AccentButton:
-                                            text: 'Run autofocus'
-                                            disabled: app.worker_busy
-                                            on_press: app.wiz_run_af()
-
-                                # ---- 4 wells
+                                        text: 'Travel Z drop (um)'
+                                        size_hint_x: 0.55
+                                    SmallInput:
+                                        id: travel_clearance_input
+                                        text: '500'
+                                        on_text_validate: app.travel_clearance_um = float(self.text or 500)
+                                AccentButton:
+                                    text: 'Review positions...'
+                                    disabled: app.pos_review_active
+                                    opacity: 0 if app.pos_review_active else 1
+                                    size_hint_y: None
+                                    height: '0dp' if app.pos_review_active else '28dp'
+                                    on_press: app.pos_review_start()
                                 Collapsible:
                                     show_header: False
-                                    open: app.wiz_key == 'wells'
-                                    FieldRow:
-                                        height: '28dp'
-                                        FlatButton:
-                                            text: 'Add position here' if app.no_plate_on else 'Select all wells'
-                                            on_press: app.wiz_add_position() if app.no_plate_on else app.wiz_select_all_wells()
-                                        FlatButton:
-                                            text: 'Clear'
-                                            on_press: app.wiz_clear_wells()
-
-                                # ---- 5 colours
-                                Collapsible:
-                                    show_header: False
-                                    open: app.wiz_key == 'channels'
-                                    GridLayout:
-                                        cols: 3
-                                        spacing: '3dp'
-                                        size_hint_y: None
-                                        height: '59dp'
-                                        FlatButton:
-                                            text: 'BF'
-                                            background_color: ACCENT if app.wiz_channel_on('BF', app.wiz_rev) else PANEL2
-                                            on_press: app.wiz_toggle_channel('BF')
-                                        FlatButton:
-                                            text: 'PC'
-                                            background_color: ACCENT if app.wiz_channel_on('PC', app.wiz_rev) else PANEL2
-                                            on_press: app.wiz_toggle_channel('PC')
-                                        FlatButton:
-                                            text: 'DF'
-                                            background_color: ACCENT if app.wiz_channel_on('DF', app.wiz_rev) else PANEL2
-                                            on_press: app.wiz_toggle_channel('DF')
-                                        FlatButton:
-                                            text: 'BLUE'
-                                            background_color: ACCENT if app.wiz_channel_on('BLUE', app.wiz_rev) else PANEL2
-                                            on_press: app.wiz_toggle_channel('BLUE')
-                                        FlatButton:
-                                            text: 'GREEN'
-                                            background_color: ACCENT if app.wiz_channel_on('GREEN', app.wiz_rev) else PANEL2
-                                            on_press: app.wiz_toggle_channel('GREEN')
-                                        FlatButton:
-                                            text: 'RED'
-                                            background_color: ACCENT if app.wiz_channel_on('RED', app.wiz_rev) else PANEL2
-                                            on_press: app.wiz_toggle_channel('RED')
-                                    PanelLabel:
-                                        text: 'Chromatic focus offset (selected channel: ' + app.selected_channel + ')'
-                                    FieldRow:
-                                        height: '28dp'
-                                        FlatButton:
-                                            text: 'Reference = here (' + app.af_channel + ')'
-                                            on_press: app.wiz_offset_reference_here()
-                                        FlatButton:
-                                            text: 'Set offset for ' + app.selected_channel
-                                            on_press: app.wiz_set_offset_here()
-
-                                # ---- 6 sampling
-                                Collapsible:
-                                    show_header: False
-                                    open: app.wiz_key == 'sampling'
-                                    DarkSpinner:
-                                        text: app.sampling_text(app.wiz_sampling)
-                                        values: app.sampling_labels
-                                        on_text: app.wiz_set_sampling(self.text)
-                                    FieldRow:
-                                        disabled: app.wiz_sampling != 'tiles'
-                                        opacity: 1 if app.wiz_sampling == 'tiles' else 0.35
-                                        PanelLabel:
-                                            text: 'Tile rows'
-                                        SmallInput:
-                                            id: wiz_tile_rows
-                                            text: '3'
-                                        PanelLabel:
-                                            text: 'columns'
-                                        SmallInput:
-                                            id: wiz_tile_cols
-                                            text: '3'
-                                    FieldRow:
-                                        disabled: app.wiz_sampling not in ('tiles', 'coverage')
-                                        opacity: 1 if app.wiz_sampling in ('tiles', 'coverage') else 0.35
-                                        PanelLabel:
-                                            text: 'Tile overlap (%)'
-                                            size_hint_x: 1.5
-                                        SmallInput:
-                                            id: wiz_overlap
-                                            text: '10'
-                                    FieldRow:
-                                        disabled: app.wiz_sampling not in ('random', 'random_same')
-                                        opacity: 1 if app.wiz_sampling in ('random', 'random_same') else 0.35
-                                        PanelLabel:
-                                            text: 'Random points per well'
-                                            size_hint_x: 1.5
-                                        SmallInput:
-                                            id: wiz_random_n
-                                            text: '3'
-                                    FlatButton:
-                                        text: 'Random fields must not overlap: ' + ('ON' if app.wiz_no_overlap else 'off (overlap allowed)')
-                                        background_color: ACCENT if app.wiz_no_overlap else PANEL2
-                                        disabled: app.wiz_sampling not in ('random', 'random_same')
-                                        opacity: 1 if app.wiz_sampling in ('random', 'random_same') else 0.35
-                                        on_press: app.wiz_no_overlap = not app.wiz_no_overlap
-                                    FieldRow:
-                                        disabled: app.wiz_sampling != 'coverage'
-                                        opacity: 1 if app.wiz_sampling == 'coverage' else 0.35
-                                        PanelLabel:
-                                            text: 'Well coverage (%)'
-                                            size_hint_x: 1.5
-                                        SmallInput:
-                                            id: wiz_coverage
-                                            text: '100'
-                                    AccentButton:
-                                        text: 'Generate positions'
-                                        on_press: app.wiz_generate()
-                                    PanelLabel:
-                                        text: 'Adjust (names are kept): drive to the place and use "here", or switch a map mode on and click in a well. A tile scan moves as a whole, centered on the point. An added point is named after its well: B3_P1, B3_P2, ...'
-                                        height: '58dp'
-                                        valign: 'top'
-                                    FieldRow:
-                                        FlatButton:
-                                            text: 'Move to here'
-                                            on_press: app.pos_move_here()
-                                        FlatButton:
-                                            text: 'Add point here'
-                                            on_press: app.position_add_here()
-                                    FieldRow:
-                                        FlatButton:
-                                            text: 'Map click moves: ' + ('ON' if app.pos_edit_mode == 'move' else 'off')
-                                            background_color: ACCENT if app.pos_edit_mode == 'move' else PANEL2
-                                            on_press: app.set_pos_edit('move')
-                                        FlatButton:
-                                            text: 'Map click adds: ' + ('ON' if app.pos_edit_mode == 'add' else 'off')
-                                            background_color: ACCENT if app.pos_edit_mode == 'add' else PANEL2
-                                            on_press: app.set_pos_edit('add')
-
-                                # ---- 7 focus map
-                                Collapsible:
-                                    show_header: False
-                                    open: app.wiz_key == 'focusmap'
-                                    DarkSpinner:
-                                        text: app.focus_text(app.wiz_focus_mode)
-                                        values: app.focus_labels
-                                        disabled: app.fmap_active
-                                        on_text: app.wiz_set_focus_mode(self.text)
-                                    FieldRow:
-                                        disabled: app.wiz_focus_mode != 'multi'
-                                        opacity: 1 if app.wiz_focus_mode == 'multi' else 0.35
-                                        PanelLabel:
-                                            text: 'Focus points per well'
-                                            size_hint_x: 1.5
-                                        SmallInput:
-                                            id: wiz_fmap_n
-                                            text: '3'
-                                            on_text: app.fmap_marks_refresh()
-                                    WrapLabel:
-                                        text: 'The focus points are the squares with a cross on the plate map (white once moved). To move one: switch "Map click moves" on and click in its well, or drive the stage there and press "Focus point = stage position". During the walk, driving somewhere else in the well before Set focus moves it too.'
-                                        color: TXT_DIM
-                                        font_size: '10sp'
-                                    FlatButton:
-                                        text: 'Map click moves focus point: ' + ('ON' if app.pos_edit_mode == 'focus' else 'off')
-                                        background_color: ACCENT if app.pos_edit_mode == 'focus' else PANEL2
-                                        on_press: app.set_pos_edit('focus')
-                                    FlatButton:
-                                        text: 'Focus point = stage position'
-                                        on_press: app.wiz_fmap_point_here()
-                                    FlatButton:
-                                        text: 'Put moved focus points back'
-                                        disabled: app.fmap_active
-                                        on_press: app.wiz_fmap_reset()
-                                    AccentButton:
-                                        text: 'Start (autofocus, then first point)'
-                                        disabled: app.fmap_active or app.worker_busy
-                                        on_press: app.wiz_fmap_start()
-                                    FlatButton:
-                                        text: 'Update focus (AF point, then stored points)'
-                                        disabled: app.fmap_active or app.worker_busy
-                                        on_press: app.wiz_focus_update()
+                                    open: app.pos_review_active
                                     Label:
-                                        text: app.fmap_label
-                                        color: (1.0, 0.45, 0.35, 1)
+                                        text: app.pos_review_label
+                                        color: (1.0, 0.85, 0.1, 1)
                                         bold: True
                                         font_size: '12sp'
                                         size_hint_y: None
                                         height: '20dp'
+                                    PanelLabel:
+                                        text: 'Fine-tune focus, then set and move on'
+                                    AccentButton:
+                                        text: 'Set focus = here'
+                                        on_press: app.pos_review_set_focus()
                                     FieldRow:
-                                        height: '28dp'
-                                        FlatButton:
-                                            text: 'AF here'
-                                            disabled: not app.fmap_active or app.worker_busy
-                                            on_press: app.wiz_af_here()
-                                        AccentButton:
-                                            text: 'Set focus = here, next'
-                                            size_hint_x: 1.6
-                                            disabled: not app.fmap_active
-                                            on_press: app.wiz_fmap_set()
-                                    FieldRow:
-                                        height: '28dp'
                                         FlatButton:
                                             text: '< Prev'
-                                            disabled: not app.fmap_active
-                                            on_press: app.wiz_fmap_step(-1)
+                                            on_press: app.pos_review_prev()
                                         FlatButton:
-                                            text: 'Skip >'
-                                            disabled: not app.fmap_active
-                                            on_press: app.wiz_fmap_step(1)
-                                        FlatButton:
-                                            text: 'Finish'
-                                            disabled: not app.fmap_active
-                                            on_press: app.wiz_fmap_finish()
-                                        StopButton:
-                                            text: 'Cancel'
-                                            disabled: not app.fmap_active
-                                            on_press: app.wiz_fmap_cancel()
+                                            text: 'Next >'
+                                            on_press: app.pos_review_next()
+                                    FlatButton:
+                                        text: 'Done'
+                                        on_press: app.pos_review_done()
 
-                                # ---- 8 z-stack
-                                Collapsible:
-                                    show_header: False
-                                    open: app.wiz_key == 'acquire'
-                                    FlatButton:
-                                        text: 'Z-stack everywhere: ' + ('ON' if app.wiz_zstack_on else 'off')
-                                        background_color: ACCENT if app.wiz_zstack_on else PANEL2
-                                        on_press: app.wiz_zstack_on = not app.wiz_zstack_on
-                                    BoxLayout:
-                                        orientation: 'vertical'
-                                        size_hint_y: None
-                                        height: self.minimum_height
-                                        spacing: '4dp'
-                                        disabled: not app.wiz_zstack_on
-                                        opacity: 1 if app.wiz_zstack_on else 0.35
-                                        FieldRow:
-                                            PanelLabel:
-                                                text: 'Range (um), centered on focus'
-                                                size_hint_x: 2.2
-                                            SmallInput:
-                                                id: wiz_z_range
-                                                text: '50'
-                                                on_text: app.wiz_update_step_hint()
-                                        FieldRow:
-                                            PanelLabel:
-                                                text: 'Lens NA (' + (app.objective_name or 'no objective selected') + ')'
-                                                size_hint_x: 2.2
-                                            SmallInput:
-                                                id: wiz_z_na
-                                                text: '0.3'
-                                                on_text: app.wiz_update_step_hint()
-                                        FieldRow:
-                                            PanelLabel:
-                                                text: 'Sampling'
-                                            SmallInput:
-                                                id: wiz_z_rate
-                                                text: '1'
-                                                on_text: app.wiz_update_step_hint()
-                                            FlatButton:
-                                                text: '1x'
-                                                height: '26dp'
-                                                on_press: wiz_z_rate.text = '1'
-                                            FlatButton:
-                                                text: 'Nyquist 2.3x'
-                                                height: '26dp'
-                                                size_hint_x: 1.6
-                                                on_press: wiz_z_rate.text = '2.3'
-                                        FieldRow:
-                                            PanelLabel:
-                                                text: 'Or type a step (um), blank = suggested'
-                                                size_hint_x: 2.6
-                                            SmallInput:
-                                                id: wiz_z_override
-                                                text: ''
-                                                on_text: app.wiz_update_step_hint()
-                                        WrapLabel:
-                                            text: app.wiz_step_hint
-                                            color: (0.3, 0.85, 1.0, 1)
-                                        PanelLabel:
-                                            text: 'Colours that are stacked (click to opt one out)'
-                                        GridLayout:
-                                            cols: 6
-                                            spacing: '3dp'
-                                            size_hint_y: None
-                                            height: '26dp'
-                                            FlatButton:
-                                                text: 'BF'
-                                                height: '26dp'
-                                                background_color: ACCENT if app.wiz_stack_channel_on('BF', app.wiz_rev) else PANEL2
-                                                on_press: app.wiz_toggle_stack_channel('BF')
-                                            FlatButton:
-                                                text: 'PC'
-                                                height: '26dp'
-                                                background_color: ACCENT if app.wiz_stack_channel_on('PC', app.wiz_rev) else PANEL2
-                                                on_press: app.wiz_toggle_stack_channel('PC')
-                                            FlatButton:
-                                                text: 'DF'
-                                                height: '26dp'
-                                                background_color: ACCENT if app.wiz_stack_channel_on('DF', app.wiz_rev) else PANEL2
-                                                on_press: app.wiz_toggle_stack_channel('DF')
-                                            FlatButton:
-                                                text: 'BLUE'
-                                                height: '26dp'
-                                                background_color: ACCENT if app.wiz_stack_channel_on('BLUE', app.wiz_rev) else PANEL2
-                                                on_press: app.wiz_toggle_stack_channel('BLUE')
-                                            FlatButton:
-                                                text: 'GREEN'
-                                                height: '26dp'
-                                                background_color: ACCENT if app.wiz_stack_channel_on('GREEN', app.wiz_rev) else PANEL2
-                                                on_press: app.wiz_toggle_stack_channel('GREEN')
-                                            FlatButton:
-                                                text: 'RED'
-                                                height: '26dp'
-                                                background_color: ACCENT if app.wiz_stack_channel_on('RED', app.wiz_rev) else PANEL2
-                                                on_press: app.wiz_toggle_stack_channel('RED')
-                                        PanelLabel:
-                                            text: 'Wells without a z-stack (struck through on the map)'
-                                        FieldRow:
-                                            height: '28dp'
-                                            DarkSpinner:
-                                                text: app.zmark_scope
-                                                values: ['All channels', 'BF', 'PC', 'DF', 'BLUE', 'GREEN', 'RED']
-                                                on_text: app.zmark_scope = self.text
-                                            FlatButton:
-                                                text: 'Mark on map: ' + ('ON' if app.zmark_on else 'off')
-                                                size_hint_x: 1.3
-                                                background_color: ACCENT if app.zmark_on else PANEL2
-                                                on_press: app.wiz_toggle_zmark()
-                                            FlatButton:
-                                                text: 'Clear'
-                                                size_hint_x: 0.6
-                                                on_press: app.wiz_clear_optout()
-
-                                # ---- 9 time-lapse
-                                Collapsible:
-                                    show_header: False
-                                    open: app.wiz_key == 'timelapse'
-                                    AccentButton:
-                                        text: 'Time-lapse: ' + ('ON' if app.wiz_timelapse_on else 'off (imaged once)')
-                                        height: '32dp'
-                                        background_color: ACCENT if app.wiz_timelapse_on else PANEL2
-                                        on_press: app.wiz_toggle_timelapse()
-                                    BoxLayout:
-                                        orientation: 'vertical'
-                                        size_hint_y: None
-                                        height: self.minimum_height
-                                        spacing: '4dp'
-                                        disabled: not app.wiz_timelapse_on
-                                        opacity: 1 if app.wiz_timelapse_on else 0.35
-                                        FieldRow:
-                                            PanelLabel:
-                                                text: 'Number of timepoints'
-                                                size_hint_x: 2.2
-                                            SmallInput:
-                                                id: wiz_cycles
-                                                text: '1'
-                                                on_text: app.wiz_update_timelapse_text()
-                                        FieldRow:
-                                            PanelLabel:
-                                                text: 'One timepoint every (min)'
-                                                size_hint_x: 2.2
-                                            SmallInput:
-                                                id: wiz_interval
-                                                text: '5'
-                                                on_text: app.wiz_update_timelapse_text()
-                                        FlatButton:
-                                            text: 'Autofocus during the time-lapse: ' + ('ON' if app.af_each_cycle_on else 'off')
-                                            background_color: ACCENT if app.af_each_cycle_on else PANEL2
-                                            on_press: app.af_each_cycle_on = not app.af_each_cycle_on
-                                        FieldRow:
-                                            disabled: not app.af_each_cycle_on
-                                            opacity: 1 if app.af_each_cycle_on else 0.35
-                                            PanelLabel:
-                                                text: 'Autofocus every N timepoints'
-                                                size_hint_x: 2.2
-                                            SmallInput:
-                                                id: wiz_af_every
-                                                text: '1'
-
-                                # ---- 10 save
-                                Collapsible:
-                                    show_header: False
-                                    open: app.wiz_key == 'save'
-                                    PanelLabel:
-                                        text: 'Processing while the experiment runs'
-                                        bold: True
-                                    FlatButton:
-                                        text: 'Online compositing (all colours of a position in one file): ' + ('ON' if app.compose_on else 'off')
-                                        background_color: ACCENT if app.compose_on else PANEL2
-                                        on_press: app.toggle_online('compose')
-                                    FlatButton:
-                                        text: 'Online stitching (tiles of a well in one image, video of time-lapses): ' + ('ON' if app.stitch_on else 'off')
-                                        background_color: ACCENT if app.stitch_on else PANEL2
-                                        on_press: app.toggle_online('stitch')
-                                    FieldRow:
-                                        PanelLabel:
-                                            text: 'Shading correction (Automatic = Quark, from the images)'
-                                            size_hint_x: 2.2
-                                        DarkSpinner:
-                                            text: app.run_shading_label(app.run_shading)
-                                            values: app.shading_labels
-                                            background_color: ACCENT if app.run_shading != 'off' else PANEL2
-                                            on_text: app.set_run_shading(self.text)
-                                    PanelLabel:
-                                        text: 'Where the images go'
-                                        bold: True
-                                    WrapLabel:
-                                        text: 'Final destination of the image data. Every run makes its own dated folder in it, with the images (a folder for each well, or for the dish or slide) and a copy of the protocol (experiment.json). ' + app.spool_note(app.spool_dir, app.output_dir)
-                                    SmallInput:
-                                        id: wiz_output_dir
-                                        text: app.output_dir
-                                        on_text_validate: app.set_output_dir(self.text)
-                                    FieldRow:
-                                        height: '28dp'
-                                        FlatButton:
-                                            text: 'Browse...'
-                                            on_press: app.browse_dir('output')
-                                        FlatButton:
-                                            text: 'Use typed folder'
-                                            on_press: app.set_output_dir(wiz_output_dir.text)
-                                        FlatButton:
-                                            text: 'Open folder'
-                                            on_press: app.open_output_dir()
-                                    PanelLabel:
-                                        text: 'Local buffer (for a network or USB drive)'
-                                        bold: True
-                                    WrapLabel:
-                                        text: 'A run kept on a network drive or a USB disk is written to this folder on an internal disk first and copied to the destination in the background (checked after copying). If the drive stops answering, the run carries on into the buffer; when the buffer is full, timepoints are skipped until the drive takes the images again. Leave the folder empty to have it chosen automatically.'
-                                    SmallInput:
-                                        id: wiz_spool_dir
-                                        text: app.spool_dir
-                                        hint_text: 'automatic: ' + app.spool_default()
-                                        on_text_validate: app.set_spool_dir(self.text)
-                                    FieldRow:
-                                        height: '28dp'
-                                        FlatButton:
-                                            text: 'Browse...'
-                                            on_press: app.browse_dir('spool')
-                                        FlatButton:
-                                            text: 'Use typed folder'
-                                            on_press: app.set_spool_dir(wiz_spool_dir.text)
-                                        FlatButton:
-                                            text: 'Open folder'
-                                            on_press: app.open_spool_dir()
-                                    FieldRow:
-                                        height: '28dp'
-                                        PanelLabel:
-                                            text: 'Buffer size (GB)'
-                                        SmallInput:
-                                            id: wiz_buffer_gb
-                                            text: '%g' % app.buffer_gb
-                                            on_text_validate: app.set_buffer_gb(self.text)
-                                        FlatButton:
-                                            text: 'Set'
-                                            on_press: app.set_buffer_gb(wiz_buffer_gb.text)
-                                    FlatButton:
-                                        size_hint_y: None
-                                        height: '28dp'
-                                        text: 'Delete local images once checked on the drive: ' + ('ON' if app.buffer_delete_on else 'off (kept)')
-                                        background_color: ACCENT if app.buffer_delete_on else PANEL2
-                                        on_press: app.set_buffer_delete(not app.buffer_delete_on)
-                                    WrapLabel:
-                                        text: app.buffer_info
-                                    PanelLabel:
-                                        text: 'Where the protocol is saved'
-                                        bold: True
-                                    WrapLabel:
-                                        text: 'Protocol folder. Saved protocols go here, and the setup is autosaved here at every change (_autosave; the one before the last start is kept as _last_session).'
-                                    SmallInput:
-                                        id: wiz_protocol_dir
-                                        text: app.protocol_dir
-                                        on_text_validate: app.set_protocol_dir(self.text)
-                                    FieldRow:
-                                        height: '28dp'
-                                        FlatButton:
-                                            text: 'Browse...'
-                                            on_press: app.browse_dir('protocol')
-                                        FlatButton:
-                                            text: 'Use typed folder'
-                                            on_press: app.set_protocol_dir(wiz_protocol_dir.text)
-                                        FlatButton:
-                                            text: 'Open folder'
-                                            on_press: app.open_protocol_dir()
-                                    FieldRow:
-                                        PanelLabel:
-                                            text: 'Protocol name'
-                                        SmallInput:
-                                            id: wiz_name
-                                            text: app.protocol_name
-                                    FieldRow:
-                                        height: '28dp'
-                                        AccentButton:
-                                            text: 'Save protocol'
-                                            on_press: app.wiz_save()
-                                        FlatButton:
-                                            text: 'Save as...'
-                                            on_press: app.wiz_save_as()
-                                        FlatButton:
-                                            text: 'Load...'
-                                            on_press: app.wiz_load_file()
-                                        AccentButton:
-                                            text: 'Save and run'
-                                            disabled: app.worker_busy
-                                            on_press: app.wiz_run()
-                                    FlatButton:
-                                        text: ('Update "%s" (same name)' % app.protocol_loaded) if app.protocol_loaded else 'Update (nothing loaded or saved yet)'
-                                        disabled: not app.protocol_loaded
-                                        on_press: app.update_protocol()
-
-                                FieldRow:
-                                    height: '28dp'
-                                    FlatButton:
-                                        text: '< Previous step'
-                                        disabled: app.wiz_step == 0 or app.cal_active
-                                        on_press: app.wiz_prev()
-                                    AccentButton:
-                                        text: 'Next step >'
-                                        disabled: app.wiz_key == 'save' or app.cal_active
-                                        on_press: app.wiz_next()
-                                    FlatButton:
-                                        text: 'Close'
-                                        on_press: app.wiz_close()
-
+                        # Single view: timed experiments at one place
                         Collapsible:
-                            title: 'PLATE NAVIGATOR'
-                            open: True
-                            FieldRow:
-                                height: '28dp'
-                                PanelLabel:
-                                    text: 'Labware'
-                                    size_hint_x: None
-                                    width: '52dp'
-                                    height: '28dp'
-                                DarkSpinner:
-                                    id: labware_spinner
-                                    text: app.labware_name
-                                    values: app.labware_options
-                                    on_text: app.select_labware(self.text)
-                            FieldRow:
-                                FlatButton:
-                                    text: 'New...'
-                                    on_press: app.new_labware()
-                                FlatButton:
-                                    text: 'Edit...'
-                                    on_press: app.open_labware_editor()
-                                FlatButton:
-                                    text: 'Duplicate'
-                                    on_press: app.duplicate_labware()
-                                FlatButton:
-                                    text: 'Delete'
-                                    disabled: app.labware_name in app.builtin_labware_names
-                                    on_press: app.delete_labware()
-                            BoxLayout:
-                                id: plate_map_home
-                                size_hint_y: None
-                                height: 0 if app.map_big else self.width * 0.68
-                                WellPlateMapWidget:
-                                    id: plate_map
-                                    flip_x: app.map_flip_x
-                            FieldRow:
-                                FlatButton:
-                                    text: 'Map in the image area: ' + ('ON' if app.map_big else 'off')
-                                    background_color: ACCENT if app.map_big else PANEL2
-                                    on_press: app.set_map_big(not app.map_big)
-                                FlatButton:
-                                    text: 'Mirror left-right: ' + ('ON' if app.map_flip_x else 'off')
-                                    background_color: ACCENT if app.map_flip_x else PANEL2
-                                    on_press: app.toggle_map_flip()
-                            FieldRow:
-                                FlatButton:
-                                    text: '-'
-                                    size_hint_x: 0.12
-                                    on_press: app.plate_zoom('out')
-                                FlatButton:
-                                    text: '+'
-                                    size_hint_x: 0.12
-                                    on_press: app.plate_zoom('in')
-                                FlatButton:
-                                    text: 'Whole plate'
-                                    size_hint_x: 0.26
-                                    on_press: app.plate_zoom('fit')
-                                FlatButton:
-                                    text: 'Zoom to stage'
-                                    size_hint_x: 0.28
-                                    on_press: app.plate_zoom('stage')
-                                FlatButton:
-                                    text: 'Follow: ON' if plate_map.follow_stage else 'Follow: off'
-                                    size_hint_x: 0.22
-                                    on_press: plate_map.follow_stage = not plate_map.follow_stage
-                            PanelLabel:
-                                text: 'Zoom %.0fx. Ctrl + mouse wheel zooms, right-drag pans. In the image area the wheel alone focuses. The live image is drawn on the plate at its real size. Zoomed in, a double-click goes to the exact point.' % plate_map.zoom
-                                height: '44dp'
-                                valign: 'top'
-                            FieldRow:
-                                PanelLabel:
-                                    text: 'Selected well: ' + app.selected_well_str
-                                    size_hint_x: 0.6
-                                FlatButton:
-                                    text: 'Set A1 = here'
-                                    on_press: app.set_a1_here()
-                            PanelLabel:
-                                text: 'Click a well to turn it on/off as a protocol position. Drag a box to switch a group (start on an on well to turn the group off; Shift = on, Ctrl = off). Double-click moves the stage there.'
-                                height: '58dp'
-                                valign: 'top'
-
-                        Collapsible:
-                            title: 'PLATE CALIBRATION'
-                            PanelLabel:
-                                text: app.cal_info
-                                height: '30dp'
-                                text_size: self.width, None
-                            AccentButton:
-                                text: 'Calibrate plate...'
-                                disabled: app.cal_active
-                                opacity: 0 if app.cal_active else 1
-                                size_hint_y: None
-                                height: '0dp' if app.cal_active else '28dp'
-                                on_press: app.cal_start()
+                            show_header: False
+                            open: app.view_mode == 'single'
                             Collapsible:
-                                show_header: False
-                                open: app.cal_active
-                                Label:
-                                    text: app.cal_label
-                                    color: (1.0, 0.45, 0.35, 1) if app.cal_active else (0.3, 0.9, 0.45, 1)
-                                    bold: True
-                                    font_size: '12sp'
-                                    size_hint_y: None
-                                    height: '20dp'
+                                title: 'LIVE EXPERIMENT (FRAP, activation, optogenetics)'
+                                open: True
                                 WrapLabel:
-                                    text: 'Center the well rim in the image, then confirm. ' + app.cal_progress
-                                AccentButton:
-                                    text: 'CONFIRM THIS POINT  [Enter]'
-                                    height: '40dp'
-                                    bold: True
-                                    on_press: app.cal_mark()
+                                    text: 'Phases run one after the other on one clock, at the place the stage is: imaging (one or more colours, a set time start to start, the whole frame, the drawn region or a strip of lines), stimulus (a light at a set current, one pulse or a train: bleaching or activation; the light of a colour is the LED that excites its dye, e.g. GREEN = the ~470 nm LED for GFP or channelrhodopsin; the Lumascope lights the whole field) and wait. The whole list can be repeated.'
+                                    font_size: '10sp'
                                 FieldRow:
+                                    PanelLabel:
+                                        text: 'Examples:'
+                                        size_hint_x: 0.7
                                     FlatButton:
-                                        text: '< Go back'
-                                        on_press: app.cal_prev()
+                                        text: 'FRAP'
+                                        height: '26dp'
+                                        on_press: app.live_preset('frap')
                                     FlatButton:
-                                        text: 'Skip >'
-                                        on_press: app.cal_next()
-                                FieldRow:
+                                        text: 'Optogenetics'
+                                        height: '26dp'
+                                        on_press: app.live_preset('opto')
                                     FlatButton:
-                                        text: 'Finish'
-                                        on_press: app.cal_finish()
-                                    StopButton:
-                                        text: 'Cancel'
-                                        on_press: app.cal_cancel()
-                            FlatButton:
-                                text: 'Save measured geometry as labware copy'
-                                on_press: app.cal_save_measured_labware()
-                            FieldRow:
-                                FlatButton:
-                                    text: 'Flip plate X'
-                                    on_press: app.toggle_invert('plate_x')
-                                FlatButton:
-                                    text: 'Flip plate Y'
-                                    on_press: app.toggle_invert('plate_y')
-
-                        Collapsible:
-                            title: 'PROTOCOL POSITIONS'
-                            PanelLabel:
-                                text: app.positions_info
-                                height: '30dp'
-                                text_size: self.width, None
-                            FieldRow:
-                                FlatButton:
-                                    text: '+ here'
-                                    on_press: app.position_add_here()
-                                FlatButton:
-                                    text: 'Remove last'
-                                    on_press: app.position_remove_last()
-                                FlatButton:
-                                    text: 'Clear'
-                                    on_press: app.position_clear()
-                            FieldRow:
-                                FlatButton:
-                                    text: 'Move to here'
-                                    on_press: app.pos_move_here()
-                                FlatButton:
-                                    text: 'Map moves: ' + ('ON' if app.pos_edit_mode == 'move' else 'off')
-                                    background_color: ACCENT if app.pos_edit_mode == 'move' else PANEL2
-                                    on_press: app.set_pos_edit('move')
-                                FlatButton:
-                                    text: 'Map adds: ' + ('ON' if app.pos_edit_mode == 'add' else 'off')
-                                    background_color: ACCENT if app.pos_edit_mode == 'add' else PANEL2
-                                    on_press: app.set_pos_edit('add')
-                            FieldRow:
-                                PanelLabel:
-                                    text: 'Travel Z drop (um)'
-                                    size_hint_x: 0.55
-                                SmallInput:
-                                    id: travel_clearance_input
-                                    text: '500'
-                                    on_text_validate: app.travel_clearance_um = float(self.text or 500)
-                            AccentButton:
-                                text: 'Review positions...'
-                                disabled: app.pos_review_active
-                                opacity: 0 if app.pos_review_active else 1
-                                size_hint_y: None
-                                height: '0dp' if app.pos_review_active else '28dp'
-                                on_press: app.pos_review_start()
-                            Collapsible:
-                                show_header: False
-                                open: app.pos_review_active
-                                Label:
-                                    text: app.pos_review_label
-                                    color: (1.0, 0.85, 0.1, 1)
-                                    bold: True
-                                    font_size: '12sp'
+                                        text: 'Empty'
+                                        height: '26dp'
+                                        on_press: app.live_preset('empty')
+                                BoxLayout:
+                                    id: live_phases_box
+                                    orientation: 'vertical'
                                     size_hint_y: None
-                                    height: '20dp'
-                                PanelLabel:
-                                    text: 'Fine-tune focus, then set and move on'
-                                AccentButton:
-                                    text: 'Set focus = here'
-                                    on_press: app.pos_review_set_focus()
+                                    height: self.minimum_height
+                                    spacing: '4dp'
                                 FieldRow:
+                                    PanelLabel:
+                                        text: 'Add:'
+                                        size_hint_x: 0.35
                                     FlatButton:
-                                        text: '< Prev'
-                                        on_press: app.pos_review_prev()
+                                        text: '+ Imaging'
+                                        height: '26dp'
+                                        on_press: app.live_add('image')
                                     FlatButton:
-                                        text: 'Next >'
-                                        on_press: app.pos_review_next()
+                                        text: '+ Stimulus'
+                                        height: '26dp'
+                                        on_press: app.live_add('stimulus')
+                                    FlatButton:
+                                        text: '+ Wait'
+                                        height: '26dp'
+                                        on_press: app.live_add('wait')
+                                FieldRow:
+                                    PanelLabel:
+                                        text: 'Repeat the whole list (0 = until Stop)'
+                                        size_hint_x: 2.2
+                                    SmallInput:
+                                        id: live_repeats_input
+                                        text: '1'
+                                        on_text: app.live_set_sequence(self.text, live_every_input.text, live_name_input.text)
+                                FieldRow:
+                                    PanelLabel:
+                                        text: 'Start a repeat every (s, start to start)'
+                                        size_hint_x: 2.2
+                                    SmallInput:
+                                        id: live_every_input
+                                        text: ''
+                                        hint_text: 'straight on'
+                                        on_text: app.live_set_sequence(live_repeats_input.text, self.text, live_name_input.text)
                                 FlatButton:
-                                    text: 'Done'
-                                    on_press: app.pos_review_done()
+                                    text: 'Autofocus (AF channel) before each repeat: ' + ('ON' if app.live_af_each else 'off')
+                                    background_color: ACCENT if app.live_af_each else PANEL2
+                                    on_press: app.live_toggle_af()
+                                WrapLabel:
+                                    text: app.live_summary
+                                    color: (1.0, 0.85, 0.1, 1)
+                                FieldRow:
+                                    PanelLabel:
+                                        text: 'Name'
+                                        size_hint_x: 0.35
+                                    SmallInput:
+                                        id: live_name_input
+                                        text: 'FRAP'
+                                        on_text: app.live_set_sequence(live_repeats_input.text, live_every_input.text, self.text)
+                                    FlatButton:
+                                        text: 'Save'
+                                        size_hint_x: 0.4
+                                        height: '26dp'
+                                        on_press: app.live_save()
+                                FieldRow:
+                                    height: '28dp'
+                                    PanelLabel:
+                                        text: 'Load'
+                                        size_hint_x: 0.35
+                                    DarkSpinner:
+                                        text: 'Saved experiments...'
+                                        values: app.live_files
+                                        on_press: app.live_refresh_files()
+                                        on_text: app.live_load(self.text, self)
+                                FieldRow:
+                                    height: '34dp'
+                                    AccentButton:
+                                        text: 'RUN LIVE EXPERIMENT'
+                                        bold: True
+                                        height: '34dp'
+                                        disabled: app.worker_busy
+                                        on_press: app.live_run()
+                                    StopButton:
+                                        text: 'Stop'
+                                        size_hint_x: 0.4
+                                        height: '34dp'
+                                        on_press: app.cancel_job()
+                                PanelLabel:
+                                    text: 'Saved in the data folder (PROTOCOL / TIMELAPSE): live_<time>, local first for a network or USB drive.'
+                                    font_size: '9sp'
+                                    height: '24dp'
+                                    text_size: self.width, None
+                                WrapLabel:
+                                    text: app.live_info
+                                    color: (0.3, 0.85, 1.0, 1)
 
                 Collapsible:
                     title: 'STAGE'

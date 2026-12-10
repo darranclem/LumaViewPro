@@ -252,7 +252,8 @@ def test_a_meniscus_spot_is_divided_out_of_each_field_and_the_folder_copy_is_wri
     record = quark_stitch.flatten_folder(str(src))
     assert list(record['corrected']) == ['custom0002_BF_0000.tiff'] and not record['skipped']
     out = tifffile.imread(os.path.join(record['out_dir'], 'custom0002_BF_0000.tiff'))
-    assert np.array_equal(out, fixed)
+    # The fields of a folder are never scaled to stay in range (they stay comparable).
+    assert np.array_equal(out, quark_stitch.flatten_field(field, fit_range=False)[0])
     assert np.array_equal(tifffile.imread(src / 'custom0002_BF_0000.tiff'), field), 'the original is untouched'
     assert os.path.exists(os.path.join(record['out_dir'], 'flatten.json'))
 

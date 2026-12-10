@@ -134,3 +134,16 @@ def test_a_camera_that_does_not_say_its_rate_reads_the_lines_asked_for():
     hw = hw_with(Camera())
     assert hw.set_frame_rows_fastest(130 + 900, 20, (130, 1900)) == \
         (1030, 20, None)
+
+
+def test_mask_is_the_shape_inside_its_rectangle():
+    import numpy as np
+    ell = roi.make('ellipse', [(0.2, 0.2), (0.6, 0.6)])
+    m = roi.mask(ell, 200, 200)
+    assert m.shape == (200, 200) and m.dtype == np.bool_
+    assert abs(m.mean() - np.pi / 4) < 0.02
+    assert m[100, 100] and not m[0, 0]
+    tri = roi.make('polygon', [(0, 0), (1, 0), (0, 1)])
+    assert abs(roi.mask(tri, 100, 100).mean() - 0.5) < 0.03
+    rect = roi.make('rectangle', [(0.1, 0.1), (0.3, 0.2)])
+    assert roi.mask(rect, 10, 30).all()

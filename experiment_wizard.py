@@ -127,9 +127,11 @@ class ExperimentWizardMixin:
     # the run's own images by Quark) or 'reference' (the empty-field
     # reference of each colour, applied as the frames are taken).
     run_shading = StringProperty('off')
-    shading_labels = ['Off', 'Automatic (Quark)', 'Reference image']
+    shading_labels = ['Off', 'Automatic (Quark)', 'Reference image',
+                      'Each image flattened (Quark)']
     _SHADING_BY_LABEL = {'Off': 'off', 'Automatic (Quark)': 'auto',
-                         'Reference image': 'reference'}
+                         'Reference image': 'reference',
+                         'Each image flattened (Quark)': 'flatten'}
     zmark_scope = StringProperty('All channels')
 
     sampling_labels = [experiment.SAMPLING_LABELS[m]
@@ -146,6 +148,8 @@ class ExperimentWizardMixin:
     # ---------------------------------------------------------- stepping
 
     def wiz_start(self):
+        if getattr(self, 'view_mode', 'plate') != 'plate':
+            self.set_view_mode('plate')
         self.wiz_active = True
         self._wiz_goto(0)
         # The plate map becomes the main view for the setup (the live
@@ -161,6 +165,10 @@ class ExperimentWizardMixin:
                      None)
         if index is None:
             return
+        if getattr(self, 'view_mode', 'plate') != 'plate':
+            # The wizard panel is shown in plate mode only; the image area
+            # stays as it is (the camera).
+            self.view_mode = 'plate'
         if self.wiz_active:
             self._wiz_leave()
         self.wiz_active = True
@@ -172,7 +180,9 @@ class ExperimentWizardMixin:
         self._wiz_leave()
         self.wiz_active = False
         self.fmap_marks_refresh()
-        self.set_map_big(False)
+        # Plate mode keeps the plate map in the image area.
+        self.set_map_big(getattr(self, 'view_mode', '') == 'plate'
+                         and not self.no_plate_on)
 
     def _wiz_skipped(self, index: int) -> bool:
         return self.no_plate_on and WIZARD_STEPS[index][0] == 'calibrate'
@@ -844,6 +854,14 @@ class ExperimentWizardMixin:
                         'AF point refreshed (this configuration has no '
                         'focus map points)' + self._update_hint())
                     return
+                if not self.wiz_active:
+                    # Closed (or SINGLE VIEW chosen) during the autofocus:
+                    # the stage is not sent round the points.
+                    self._persist()
+                    self._set_status('AF point refreshed; the focus map was '
+                                     'not walked because the wizard was '
+                                     'closed')
+                    return
                 self.fmap_active = True
                 self._fmap_goto()
             Clock.schedule_once(_begin, 0)
@@ -1216,6 +1234,17 @@ class ExperimentWizardMixin:
                     'Shading: measured by Quark from the images of the run '
                     'after the first timepoint; corrected copy in '
                     'shading_corrected/, raw data unchanged')
+        elif mode == 'flatten':
+            import quark_stitch
+            flat, not_flat = self._flattened_colours()
+            self._set_status(
+                'Shading: each image of the colours ticked in SHADING / FIELD '
+                'FLATTENING is flattened from itself as it is taken (Quark: '
+                + self._flat_words() + '): '
+                + (', '.join(flat) or 'NONE of the colours in the protocol')
+                + (f'; {", ".join(not_flat)} saved as taken' if not_flat else '')
+                + ('' if quark_stitch.available() else
+                   '. NOT POSSIBLE here: ' + quark_stitch.why_unavailable()))
         elif mode == 'reference':
             missing = self._shading_missing()
             self._set_status(
@@ -1229,11 +1258,26 @@ class ExperimentWizardMixin:
             self._wiz_refresh_info()
 
     def _shading_missing(self) -> list[str]:
-        chans = [ch for ch, cs in self.channel_settings.items()
-                 if getattr(cs, 'enabled', False)]
+        chans = [ch for ch in acq.CHANNELS
+                 if getattr(self.channel_settings.get(ch), 'enabled', False)]
         return [ch for ch in chans if not self.shading.has_reference(ch)]
 
+    def _flattened_colours(self) -> tuple[list[str], list[str]]:
+        """The colours of the protocol that 'flatten' flattens (ticked in
+        SHADING / FIELD FLATTENING) and those it saves as taken."""
+        chans = [ch for ch in acq.CHANNELS
+                 if getattr(self.channel_settings.get(ch), 'enabled', False)]
+        return ([c for c in chans if c in self.flat_colours],
+                [c for c in chans if c not in self.flat_colours])
+
     def _shading_text(self) -> str:
+        if self.run_shading == 'flatten':
+            flat, not_flat = self._flattened_colours()
+            return ('each image flattened from itself as it is taken (Quark, '
+                    + self._flat_words() + ') in '
+                    + (', '.join(flat) or 'NO COLOUR of the protocol')
+                    + (f'; {", ".join(not_flat)} saved as taken'
+                       if not_flat else ''))
         if self.run_shading == 'auto':
             return ('automatic (measured by Quark from the first timepoint; '
                     'corrected copy in shading_corrected/)')

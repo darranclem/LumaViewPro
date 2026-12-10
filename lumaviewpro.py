@@ -111,6 +111,8 @@ import experiment
 import online_processing
 import well_file
 from experiment_wizard import ExperimentWizardMixin
+from live_experiment_ui import LiveExperimentMixin
+from shading_tools_ui import ShadingToolsMixin
 
 # LED current ceiling for the sliders/fields (mA).
 LED_MAX_MA = 600
@@ -170,10 +172,15 @@ XY_BACKLASH_UM = 100.0
 TUBE_FOCAL_MM = 47.8
 
 
-LOGS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'logs')
+# LUMAVIEW_LOGS: another place for the logs (the simulator keeps its own).
+LOGS_DIR = os.environ.get('LUMAVIEW_LOGS') or \
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), 'logs')
 # Written on a clean shutdown after the stage was parked; the park guard
 # process parks the stage itself when the app ends without leaving it.
 PARKED_FLAG = os.path.join(LOGS_DIR, 'parked.flag')
+# The in-focus picture high-stability autofocus compares with.
+AF_TEMPLATE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                'data', 'af_template.npy')
 
 # A native crash (camera, LED or graphics driver) leaves the stack of every
 # thread in logs/crash.log; an error on a background thread goes to
@@ -276,7 +283,8 @@ class ColumnSplitter(Splitter):
     strip_cls = ObjectProperty(ColumnStrip)
 
 
-class LumaViewProApp(ExperimentWizardMixin, App):
+class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
+                     ShadingToolsMixin, App):
     title = 'LumaViewPro Navigator'
 
     status_msg = StringProperty('Starting...')
@@ -423,10 +431,8 @@ class LumaViewProApp(ExperimentWizardMixin, App):
         # In-focus reference template for high-stability AF.
         self.af_template = None
         try:
-            p = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                             'data', 'af_template.npy')
-            if os.path.exists(p):
-                self.af_template = np.load(p)
+            if os.path.exists(AF_TEMPLATE_PATH):
+                self.af_template = np.load(AF_TEMPLATE_PATH)
         except Exception:
             pass
 
@@ -527,6 +533,8 @@ class LumaViewProApp(ExperimentWizardMixin, App):
         Clock.schedule_interval(self.refresh_buffer_info, 10.0)
         # A protocol run that never ended (the program died during it).
         threading.Thread(target=self._check_last_run, daemon=True).start()
+        # The live experiment designer; the window opens in plate mode.
+        self.live_on_start()
 
     # ------------------------------------------- runs that did not end
 
@@ -898,8 +906,15 @@ class LumaViewProApp(ExperimentWizardMixin, App):
         live_bin = self.hw.soft_bin
         if live_bin > 1:
             frame = acq.bin_sum(frame, live_bin, self.hw.soft_bin_top)
+        # As the camera gave it: what saturation is judged on, whatever
+        # correction is shown (a correction pulls a saturated bright spot
+        # below full scale).
+        raw = frame
+        self.flat_keep_raw(frame, ch)
         if self.shading_on and self.shading.has_reference(ch):
             frame = self.shading.apply(frame, ch, self.stage_z_um)
+        # Each frame flattened from itself (Quark), when that is on.
+        frame = self.flat_live_frame(frame, ch)
         self._live_bin = live_bin
         self.latest_frame = frame
         self.frame_count += 1
@@ -910,12 +925,12 @@ class LumaViewProApp(ExperimentWizardMixin, App):
                   f'dtype={frame.dtype}, min={frame.min()}, max={frame.max()}, '
                   f'mean={frame.mean():.1f}', flush=True)
         if self.frame_count % 15 == 0:
-            sat = acq.saturated_fraction(frame, self.significant_bits) * 100.0
+            sat = acq.saturated_fraction(raw, self.significant_bits) * 100.0
             self.sat_pct = sat
             full = acq.saturation_level(self.significant_bits)
             self.frame_stats = (f'Live #{self.frame_count}  {frame.shape[1]}x'
                                 f'{frame.shape[0]}  {self.significant_bits}-bit  '
-                                f'min {frame.min()}  max {frame.max()}/{full}  '
+                                f'min {raw.min()}  max {raw.max()}/{full}  '
                                 f'mean {frame.mean():.1f}  '
                                 f'SAT {sat:.2f}%{self.camera_auto_warning}')
         viewport = self.root.ids.get('main_camera_viewport') if self.root else None
@@ -930,10 +945,14 @@ class LumaViewProApp(ExperimentWizardMixin, App):
             frame_full = frame
             frame, self._roi_box, viewport.roi_view = self._roi_shown(frame)
             viewport.roi_region = self.roi_region
+            box = self._roi_box
             viewport.update_frame_texture(
                 frame, tint=tint, significant_bits=self.significant_bits,
                 clip_level=(acq.saturation_level(self.significant_bits)
-                            if self.clip_overlay_on else None))
+                            if self.clip_overlay_on else None),
+                # Red where the CAMERA saturated, not the corrected frame.
+                clip_source=raw if box is None else raw[box[1]:box[3],
+                                                        box[0]:box[2]])
             # The plate map draws the same texture: repaint it too.
             plate = self.root.ids.get('plate_map')
             if plate is not None and plate.live_texture is not None:
@@ -1989,7 +2008,9 @@ class LumaViewProApp(ExperimentWizardMixin, App):
             return frame
 
         def _progress(taken, t_s, last_cycle):
-            self.watchdog.beat('run', 600.0, f'fast time-lapse frame {taken}')
+            # The wait for the next frame is not a stall.
+            self.watchdog.beat('run', 600.0 + cycle,
+                               f'fast time-lapse frame {taken}')
             now = time.time()
             if now - shown['t'] < 0.25:
                 return
@@ -2461,7 +2482,10 @@ class LumaViewProApp(ExperimentWizardMixin, App):
         self._sync_channel_fields()   # show the clamped values
         self._refresh_shading_info()  # z-stack / offset change the planes
         self._persist()
-        if self.live_channel == self.selected_channel:
+        # While a job runs (a protocol, a live experiment waiting with the
+        # light off) only its thread switches the light: the values are
+        # kept and used the next time the colour is lit.
+        if self.live_channel == self.selected_channel and not self.worker_busy:
             self._bg(self.hw.set_channel, self.selected_channel, cs)
         self._set_status(f'{self.selected_channel} settings applied')
 
@@ -2751,8 +2775,42 @@ class LumaViewProApp(ExperimentWizardMixin, App):
         os.makedirs(self._out_base(), exist_ok=True)
         ch = self.live_channel if self.live_channel in LIVE_CHANNELS \
             else 'IMG'
-        path =os.path.join(self._out_base(),
-                            f'snap_{ch}_{time.strftime("%Y%m%d_%H%M%S")}.tiff')
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        if ch in CHANNELS and self.flat_live_applies(ch) and \
+                self._raw_live_frame is not None:
+            # The live view is flattened with a correction up to a second
+            # old (measured before a move, perhaps): the frame on view is
+            # flattened from itself for the file.
+            box = self._roi_box
+            shown = self._roi_shown(frame)[0]
+
+            def _flat_snap():
+                import quark_stitch
+                try:
+                    got = self.flat_snap_frame(ch)
+                    if got is None:
+                        raise ValueError('the frame on view changed colour')
+                    fixed, info = got
+                    if box is not None:
+                        fixed = fixed[box[1]:box[3], box[0]:box[2]]
+                    path = os.path.join(self._out_base(),
+                                        f'snap_{ch}_{stamp}_flattened.tiff')
+                    acq.save_image(path, fixed)
+                    self._set_status(
+                        f'Saved {os.path.basename(path)} (flattened from '
+                        f'itself: {quark_stitch.describe_flatten(info)})')
+                except Exception as e:
+                    # (too dark to measure, for one) The frame as shown.
+                    path = os.path.join(self._out_base(),
+                                        f'snap_{ch}_{stamp}.tiff')
+                    acq.save_image(path, shown)
+                    self._set_status(f'Saved {os.path.basename(path)} (not '
+                                     f'flattened: {e})')
+            self._bg(_flat_snap)
+            if ch in CHANNELS:
+                self.leave_preview(ch, frame, self.stage_x_um, self.stage_y_um)
+            return
+        path = os.path.join(self._out_base(), f'snap_{ch}_{stamp}.tiff')
         acq.save_image(path, self._roi_shown(frame)[0])
         if ch in CHANNELS:
             self.leave_preview(ch, frame, self.stage_x_um, self.stage_y_um)
@@ -3598,6 +3656,10 @@ class LumaViewProApp(ExperimentWizardMixin, App):
             'compose_on': bool(self.compose_on),
             'stitch_on': bool(self.stitch_on),
             'run_shading': self.run_shading,
+            # What 'flatten' does (SHADING / FIELD FLATTENING): the shape,
+            # the strength and the colours.
+            'field_flatten': {k: v for k, v in self.flat_to_settings().items()
+                              if k != 'path'},
             'objective_name': self.objective_name,
             'positions_objective': getattr(self, 'positions_objective', ''),
             'travel_clearance_um': self.travel_clearance_um,
@@ -3706,6 +3768,8 @@ class LumaViewProApp(ExperimentWizardMixin, App):
             self.stitch_on = bool(d.get('stitch_on', False))
             if d.get('run_shading') in online_processing.SHADING_MODES:
                 self.run_shading = d['run_shading']
+            # (A protocol from before it has none: the panel is left as it is.)
+            self.flat_from_settings({'field_flatten': d.get('field_flatten')})
             self.positions_objective = (d.get('positions_objective')
                                         or d.get('objective_name') or '')
             self.travel_clearance_um = float(d.get('travel_clearance_um', 500.0))
@@ -4307,10 +4371,9 @@ class LumaViewProApp(ExperimentWizardMixin, App):
 
     def _save_af_template(self):
         try:
-            p = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                             'data', 'af_template.npy')
             if self.af_template is not None:
-                np.save(p, self.af_template)
+                os.makedirs(os.path.dirname(AF_TEMPLATE_PATH), exist_ok=True)
+                np.save(AF_TEMPLATE_PATH, self.af_template)
         except Exception:
             pass
 
@@ -4851,6 +4914,16 @@ class LumaViewProApp(ExperimentWizardMixin, App):
         import quark_stitch
         folder = self._quark_folder_for(text, 'Shading from folder')
         if folder is None:
+            return
+        if self.worker_busy:
+            # A run applying the references would change part way.
+            self._set_status('Shading from folder: not while an acquisition runs')
+            return
+        if not quark_stitch.shading_was_applied(folder) and \
+                quark_stitch.saved_corrected(folder):
+            self._set_status('Shading from folder: these images were saved corrected as they '
+                             'were taken: measure from images taken with Shading correction '
+                             'off')
             return
 
         def _job():
@@ -5577,6 +5650,56 @@ class LumaViewProApp(ExperimentWizardMixin, App):
         else:
             base_dir = acq.timestamp_dir(self._out_base(), 'protocol')
             keep_dir = base_dir
+        # Shading correction of this run (the pulldown beside the online
+        # processing), settled before anything is written: 'reference'
+        # divides each colour's reference out as the frames are taken;
+        # 'auto' has Quark measure the pattern from the run's own images
+        # (online processing); 'flatten' flattens each frame of the colours
+        # ticked in SHADING / FIELD FLATTENING from itself, as fixed now.
+        run_shading = self.run_shading
+        if run_shading in ('auto', 'flatten'):
+            import quark_stitch
+            if not quark_stitch.available():
+                self._set_status(
+                    ('Automatic shading' if run_shading == 'auto' else
+                     'Field flattening') + ' is not possible ('
+                    + quark_stitch.why_unavailable() + ') - running without')
+                run_shading = 'off'
+        flat_cfg = (self.flat_snapshot(channels) if run_shading == 'flatten'
+                    else None)
+        flat_stats: dict = {}
+        if flat_cfg is not None and not flat_cfg['colours']:
+            self._set_status("Field flattening: none of this run's colours is "
+                             'ticked in SHADING / FIELD FLATTENING - every '
+                             'frame is saved as taken')
+        ref_missing = (set(ch for ch in channels
+                           if not self.shading.has_reference(ch))
+                       if run_shading == 'reference' else set())
+        if ref_missing:
+            self._set_status('Shading: no reference image for '
+                             + ', '.join(sorted(ref_missing))
+                             + ' - those colours are saved uncorrected')
+        if run_shading == 'off':
+            shading_words = 'none: the frames are saved as taken'
+        elif run_shading == 'reference':
+            shading_words = (
+                "each colour's reference image divided out as the frames "
+                'are taken (' + (', '.join(c for c in channels
+                                           if c not in ref_missing)
+                                 or 'no colour') + ')'
+                + (f'; {", ".join(sorted(ref_missing))} saved uncorrected '
+                   f'(no reference)' if ref_missing else ''))
+        elif run_shading == 'auto':
+            shading_words = ('measured from the run by Quark (online '
+                             'processing): the frames are saved as taken, a '
+                             'corrected copy in shading_corrected')
+        else:
+            shading_words = (
+                f"each image flattened (Quark, {flat_cfg['shape_words']}) in "
+                + (', '.join(flat_cfg['colours']) or 'no colour')
+                + (f"; {', '.join(flat_cfg['saved_as_taken'])} saved as "
+                   f"taken" if flat_cfg['saved_as_taken'] else '')
+                + f"; {flat_cfg['how']}")
         try:
             import json
             manifest = self._protocol_payload(self.protocol_name)
@@ -5597,8 +5720,11 @@ class LumaViewProApp(ExperimentWizardMixin, App):
                           'timepoint; <same name>.json beside it describes it'
                           if self.save_format == 'position' else ''),
                 'written_to': base_dir, 'kept_in': keep_dir,
-                'shading': self.run_shading,
+                'shading': run_shading,
+                'shading_done': shading_words,
             }
+            if flat_cfg is not None:
+                manifest['run']['flatten'] = flat_cfg
             with open(os.path.join(base_dir, 'experiment.json'), 'w',
                       encoding='utf-8') as f:
                 json.dump(manifest, f, indent=2)
@@ -5612,21 +5738,6 @@ class LumaViewProApp(ExperimentWizardMixin, App):
         # processing): 'reference' divides each colour's empty-field
         # reference out as the frames are taken; 'auto' has Quark measure
         # the pattern from the run's own images (online processing).
-        run_shading = self.run_shading
-        if run_shading == 'auto':
-            import quark_stitch
-            if not quark_stitch.available():
-                self._set_status('Automatic shading is not possible ('
-                                 + quark_stitch.why_unavailable()
-                                 + ') - running without')
-                run_shading = 'off'
-        ref_missing = (set(ch for ch in channels
-                           if not self.shading.has_reference(ch))
-                       if run_shading == 'reference' else set())
-        if ref_missing:
-            self._set_status('Shading: no reference image for '
-                             + ', '.join(sorted(ref_missing))
-                             + ' - those colours are saved uncorrected')
         proc = None
         if self.compose_on or self.stitch_on or run_shading == 'auto':
             if online_processing.available():
@@ -5696,6 +5807,7 @@ class LumaViewProApp(ExperimentWizardMixin, App):
                 'objective': self.objective_name or '',
                 'timepoints': cycles, 'interval_s': interval_s,
                 'shading': run_shading,
+                **({'flatten': flat_cfg} if flat_cfg is not None else {}),
                 'colours': {ch: dict(v) for ch, v in
                             acq.channel_settings_to_dict(
                                 {c: self.channel_settings[c]
@@ -5775,6 +5887,7 @@ class LumaViewProApp(ExperimentWizardMixin, App):
                 setattr(self, 'run_active', True)), 0)
             run_log = run_guard.RunLog(base_dir, LOGS_DIR, about)
             state['log'] = run_log
+            run_log.write('shading: ' + shading_words)
             self._active_run = (saver, run_log)
             if mirror is not None:
                 run_log.write(
@@ -5830,6 +5943,8 @@ class LumaViewProApp(ExperimentWizardMixin, App):
                         f'drive did not take the images; local buffer full): '
                         + ', '.join(str(t) for t in state['skipped'])
                         + f'. See run.log in {base_dir}'), 6.0)
+                if flat_cfg is not None:
+                    run_log.write(self.flat_run_summary(flat_stats))
                 run_log.end(state['how'] or (
                     'stopped by the user' if cancel.is_set() else 'finished'))
                 self._active_run = None
@@ -6054,6 +6169,12 @@ class LumaViewProApp(ExperimentWizardMixin, App):
                     planes = acq.zstack_planes(
                         base_z, cs, self.use_z_offsets_on)[::-1]
                 self.hw.set_channel(ch, cs)
+                # Field flattening ('flatten'): the colour's correction is
+                # measured from its first plane here, with the light off
+                # (Quark takes a good part of a second), and divided out of
+                # every plane of it, so a z-stack is corrected as one.
+                flatten = flat_cfg is not None and ch in flat_cfg['colours']
+                factor, measured, relight = None, False, False
                 for zi, z in enumerate(planes, 1):
                     if cancel.is_set():
                         break
@@ -6063,19 +6184,32 @@ class LumaViewProApp(ExperimentWizardMixin, App):
                     if abs(z - at_z) > 0.01:
                         self.hw.move_z(z)
                         at_z = z
-                    frame = self.hw.grab_settled(
-                        settle_s=0.2 if zi == 1 else 0.1)
+                    settle = 0.2 if zi == 1 else 0.1
+                    if relight:
+                        self.hw.set_channel(ch, cs)
+                        relight, settle = False, 0.2
+                    frame = self.hw.grab_settled(settle_s=settle)
+                    t_grab = time.time() - t_run
                     if frame is None:
                         complete = False
                         state['missing'] += 1
                         continue
                     if apply_reference and ch not in ref_missing:
                         frame = self.shading.apply(frame, ch, z)
+                    elif flatten:
+                        if not measured:
+                            measured = True
+                            self.hw.leds_off()
+                            relight = zi < len(planes)
+                            factor = self.flat_run_measure(
+                                frame, ch, flat_cfg, flat_stats)
+                        frame = self.flat_run_apply(frame, ch, factor,
+                                                    flat_stats)
                     path = saver.save(
                         frame, well=p['well'], site=p['site'],
                         z_index=zi, channel=ch, timepoint=cyc + 1,
                         x_um=p['x_um'], y_um=p['y_um'], z_um=z,
-                        t_s=time.time() - t_run,
+                        t_s=t_grab,
                         exposure_ms=cs.exposure_ms)
                     taken += 1
                     if path is not None:
@@ -6172,6 +6306,8 @@ class LumaViewProApp(ExperimentWizardMixin, App):
             'compose_on': bool(self.compose_on),
             'stitch_on': bool(self.stitch_on),
             'run_shading': self.run_shading,
+            'live_design': self.live_to_settings(),
+            'field_flatten': self.flat_to_settings(),
         }
         try:
             acq.save_settings(payload)
@@ -6210,6 +6346,8 @@ class LumaViewProApp(ExperimentWizardMixin, App):
         except (TypeError, ValueError):
             pass
         self.buffer_delete_on = bool(d.get('buffer_delete_on', True))
+        self.live_from_settings(d)
+        self.flat_from_settings(d)
         self.zman_mode = ('centre' if d.get('zman_mode') == 'centre'
                           else 'ends')
         self.zman_order = ('channel' if d.get('zman_order') == 'channel'

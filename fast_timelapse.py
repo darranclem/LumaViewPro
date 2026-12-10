@@ -114,8 +114,11 @@ class Recorder:
     def __init__(self, path: str, channel: str, *, um_per_px: float = 0.0,
                  x_um=None, y_um=None, z_um=None, exposure_ms=None,
                  info: dict | None = None, describe: dict | None = None,
-                 queue_bytes: int = QUEUE_BYTES, should_stop=None):
+                 queue_bytes: int = QUEUE_BYTES, should_stop=None,
+                 json_name: str = 'timelapse.json', tile: str = 'P1'):
         self.path = path
+        self.json_name = json_name
+        self.tile = tile
         self.channel = channel
         self.where = (x_um, y_um, z_um)
         self.exposure_ms = exposure_ms
@@ -172,7 +175,7 @@ class Recorder:
                     return
                 plane, number, t_s = self._q[0]
             try:
-                self._writer.add(plane, tile='P1', z=0, channel=self.channel,
+                self._writer.add(plane, tile=self.tile, z=0, channel=self.channel,
                                  timepoint=number, x_um=x, y_um=y, z_um=z,
                                  t_s=t_s, exposure_ms=self.exposure_ms)
             except BaseException as e:
@@ -189,7 +192,8 @@ class Recorder:
                 self._cv.notify_all()
 
     def close(self, result: dict | None = None) -> dict:
-        """Returns the description that was written to ``timelapse.json``.
+        """Returns the description that was written to ``json_name``
+        (``timelapse.json``).
         Raises what stopped the writing, after the file was finished with
         the frames that are in it."""
         with self._cv:
@@ -216,7 +220,7 @@ class Recorder:
         if self.error is not None:
             doc['error'] = f'{type(self.error).__name__}: {self.error}'
         try:
-            side = os.path.join(os.path.dirname(self.path), 'timelapse.json')
+            side = os.path.join(os.path.dirname(self.path), self.json_name)
             with open(side + '.tmp', 'w', encoding='utf-8') as f:
                 json.dump(doc, f, indent=1)
             os.replace(side + '.tmp', side)

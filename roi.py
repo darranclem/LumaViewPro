@@ -109,6 +109,42 @@ def outline(region: dict, steps: int = 72) -> list[tuple[float, float]]:
     return [(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)]
 
 
+def mask(region: dict, height: int, width: int):
+    """Which pixels of the region's rectangle (as :func:`crop` gives it,
+    ``height`` x ``width``) are inside the drawn shape: a bool array. A
+    rectangle or square is all of it."""
+    import numpy as np
+    h, w = int(height), int(width)
+    out = np.zeros((h, w), dtype=bool)
+    if region is None or region['kind'] in ('rectangle', 'square'):
+        out[:] = True
+        return out
+    x0, y0, x1, y1 = bounds(region)
+    sx = w / max(x1 - x0, 1e-9)
+    sy = h / max(y1 - y0, 1e-9)
+    pts = [((x - x0) * sx, (y - y0) * sy) for x, y in outline(region)]
+    try:
+        import cv2
+        poly = np.array([[round(x - 0.5), round(y - 0.5)] for x, y in pts],
+                        dtype=np.int32)
+        m = np.zeros((h, w), dtype=np.uint8)
+        cv2.fillPoly(m, [poly], 1)
+        out = m.astype(bool)
+    except ImportError:
+        # Even-odd rule at the pixel centres.
+        yy, xx = np.mgrid[0:h, 0:w]
+        xx = xx + 0.5
+        yy = yy + 0.5
+        for (ax, ay), (bx, by) in zip(pts, pts[1:]):
+            if ay == by:
+                continue
+            cross = ((ay > yy) != (by > yy)) &                 (xx < (bx - ax) * (yy - ay) / (by - ay) + ax)
+            out ^= cross
+    if not out.any():
+        out[:] = True
+    return out
+
+
 def describe(region: dict | None, width: int = 0, height: int = 0) -> str:
     """The region in words: its shape and, with the size of the full frame
     given, the size of its rectangle in pixels."""

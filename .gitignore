@@ -65,3 +65,5 @@ data/protocols/_autosave.json
 data/protocols/_last_session.json
 logs/parked.flag
 
+# The simulator's own logs, shading references, AF template and labware (luma_sim.py)
+sim_data/

@@ -71,7 +71,9 @@ MAX_STITCH_PIXELS = 120e6
 MAX_IMAGEJ_BYTES = 3.8e9
 PREVIEW_MAX_SIDE = 1600
 VIDEO_FPS = 5
-SHADING_MODES = ('off', 'auto', 'reference')
+# 'flatten': each image flattened from itself as it is taken (Quark's
+# field flattening, in the application); nothing to do here.
+SHADING_MODES = ('off', 'auto', 'reference', 'flatten')
 # At most this many fields per colour are read to measure the shading
 # (spread evenly over the first timepoint), to bound the memory used.
 MAX_SHADING_FIELDS = 64

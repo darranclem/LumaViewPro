@@ -233,14 +233,24 @@ class ZoomPanCameraWidget(Image):
         if frame_np.dtype == np.uint8 and bits <= 8:
             return frame_np
         if bits > 8:
-            return (frame_np >> (bits - 8)).astype(np.uint8)
+            # A corrected frame can go past the camera's full scale (a
+            # shading correction brightens the dim edge): shown white, not
+            # wrapped round to black.
+            if np.issubdtype(frame_np.dtype, np.integer):
+                top = min((1 << bits) - 1, int(np.iinfo(frame_np.dtype).max))
+                return (np.minimum(frame_np, frame_np.dtype.type(top))
+                        >> (bits - 8)).astype(np.uint8)
+            return np.clip(frame_np / float(1 << (bits - 8)), 0, 255).astype(np.uint8)
         return np.clip(frame_np, 0, 255).astype(np.uint8)
 
     def update_frame_texture(self, frame_np: np.ndarray, tint=None,
-                             significant_bits: int = 8, clip_level=None):
+                             significant_bits: int = 8, clip_level=None,
+                             clip_source=None):
         """``clip_level``: raw value at/above which a pixel is saturated;
         those pixels are painted red so clipping is visible regardless of
-        display autoscale or LUT tint."""
+        display autoscale or LUT tint. ``clip_source``: the frame as the
+        camera gave it, of the same size, when ``frame_np`` is corrected:
+        saturation is judged on it."""
         if frame_np is None or not isinstance(frame_np, np.ndarray) or frame_np.size == 0:
             return
 
@@ -269,7 +279,11 @@ class ZoomPanCameraWidget(Image):
                 frame_rgb = frame_8u
 
             if clip_level is not None:
-                raw = frame_np if frame_np.ndim == 2 else frame_np.max(axis=2)
+                src = frame_np
+                if isinstance(clip_source, np.ndarray) and \
+                        clip_source.shape[:2] == frame_np.shape[:2]:
+                    src = clip_source
+                raw = src if src.ndim == 2 else src.max(axis=2)
                 clipped = raw >= clip_level
                 if clipped.any():
                     if frame_rgb is frame_np or not frame_rgb.flags.writeable:
