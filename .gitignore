@@ -64,6 +64,13 @@ data/af_template.npy
 data/protocols/_autosave.json
 data/protocols/_last_session.json
 logs/parked.flag
+<<<<<<< Updated upstream
 
 # The simulator's own logs, shading references, AF template and labware (luma_sim.py)
 sim_data/
+=======
+# The copy of Python every account can read (tools/setup_all_users.ps1), and its shortcut
+runtime/
+*.lnk
+.venv/
+>>>>>>> Stashed changes

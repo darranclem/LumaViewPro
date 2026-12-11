@@ -50,8 +50,8 @@
         text: root.label
         color: root.tint
         height: '25dp'
-        background_color: ACCENT if app.live_channel == root.channel else PANEL2
-        on_press: app.set_live(root.channel)
+        background_color: ACCENT if app.live_channel == root.channel else ((0.2, 0.3, 0.42, 1) if app.selected_channel == root.channel else PANEL2)
+        on_press: app.channel_pressed(root.channel)
     BoxLayout:
         size_hint_y: None
         height: '16dp'
@@ -569,10 +569,11 @@ LumaViewProMainLayout:
                                 label: 'DF'
                                 tint: TXT
                             FlatButton:
-                                text: 'OFF'
+                                text: 'LIVE' if app.live_channel != 'OFF' else 'Live'
+                                bold: app.live_channel != 'OFF'
                                 size_hint_y: 1
-                                background_color: RED if app.live_channel == 'OFF' else PANEL2
-                                on_press: app.set_live('OFF')
+                                background_color: (0.1, 0.62, 0.35, 1) if app.live_channel != 'OFF' else PANEL2
+                                on_press: app.toggle_live()
                             ChannelCell:
                                 channel: 'BLUE'
                                 label: 'Blue'
@@ -589,10 +590,104 @@ LumaViewProMainLayout:
                                 channel: 'AF'
                                 label: 'AF'
                                 tint: (1.0, 0.72, 0.1, 1)
+                        WrapLabel:
+                            text: 'START takes every colour marked P, the stack set in Z-STACK, the tiles set in TILE SCAN and the times. Lit below: included (press to skip).'
+                            font_size: '10sp'
+                        FieldRow:
+                            FlatButton:
+                                text: app.acq_z_text
+                                background_color: ACCENT if app.acq_z_active else PANEL2
+                                on_press: app.acq_toggle('z')
+                            FlatButton:
+                                text: app.acq_tiles_text
+                                background_color: ACCENT if app.acq_tiles_active else PANEL2
+                                on_press: app.acq_toggle('tiles')
+                        FieldRow:
+                            PanelLabel:
+                                text: 'Times'
+                                size_hint_x: 0.4
+                            SmallInput:
+                                text: app.acq_times_text
+                                on_text: app.acq_times_text = self.text
+                                on_text_validate: app._persist()
+                            PanelLabel:
+                                text: 'every (s)'
+                                size_hint_x: 0.55
+                            SmallInput:
+                                text: app.acq_interval_text
+                                on_text: app.acq_interval_text = self.text
+                                on_text_validate: app._persist()
+                        FieldRow:
+                            FlatButton:
+                                text: 'Autosave: ' + ('ON' if app.acq_autosave_on else 'off')
+                                size_hint_x: 0.7
+                                background_color: ACCENT if app.acq_autosave_on else PANEL2
+                                on_press: app.acq_toggle('autosave')
+                            SmallInput:
+                                id: acq_dir_input
+                                text: app.acq_autosave_dir
+                                hint_text: 'the data directory'
+                                on_text_validate: app.set_acq_dir(self.text)
+                        FieldRow:
+                            FlatButton:
+                                text: 'Browse...'
+                                on_press: app.browse_dir('acq')
+                            FlatButton:
+                                text: 'Set'
+                                on_press: app.set_acq_dir(acq_dir_input.text)
+                            FlatButton:
+                                text: 'Open folder'
+                                on_press: app.open_acq_dir()
+                        WrapLabel:
+                            text: app.acq_plan
+                            color: (0.3, 0.85, 1.0, 1)
+                        FieldRow:
+                            AccentButton:
+                                text: 'STOP' if app.worker_busy else 'START'
+                                bold: True
+                                background_color: RED if app.worker_busy else (0.1, 0.62, 0.35, 1)
+                                on_press: app.start_acquisition()
+                            FlatButton:
+                                text: 'View'
+                                size_hint_x: 0.5
+                                disabled: not app.acq_in_memory
+                                on_press: app.acq_view()
+                            FlatButton:
+                                text: 'Save as...'
+                                size_hint_x: 0.7
+                                disabled: not app.acq_in_memory
+                                on_press: app.acq_save_as()
+                        FieldRow:
+                            disabled: not app.acq_in_memory
+                            FlatButton:
+                                text: 'Showing: acquired image' if app.acq_review_on else 'Show acquired image'
+                                background_color: ACCENT if app.acq_review_on else PANEL2
+                                on_press: app.acq_review_toggle()
+                            FlatButton:
+                                text: app.acq_review_colour or '-'
+                                size_hint_x: 0.4
+                                on_press: app.acq_review_next_colour()
+                        FieldRow:
+                            disabled: not app.acq_in_memory
+                            FlatButton:
+                                text: 'Shading corrected: ' + ('ON' if app.acq_shade_on else 'off')
+                                background_color: ACCENT if app.acq_shade_on else PANEL2
+                                on_press: app.acq_shade_toggle()
+                            FlatButton:
+                                text: 'Keep as reference'
+                                size_hint_x: 0.7
+                                on_press: app.acq_keep_correction()
+                        FieldRow:
+                            disabled: not app.acq_in_memory
+                            FlatButton:
+                                text: 'Save stitched image...'
+                                on_press: app.acq_save_stitched()
                         PanelLabel:
-                            text: 'P: in protocols.  AF = Autofocus channel: focuses once per timepoint.'
+                            text: 'Acquired image: wheel zooms, double-click goes there.'
                             font_size: '9sp'
                             height: '13dp'
+                        WrapLabel:
+                            text: app.acq_info
                         WrapLabel:
                             text: app.channel_summary
                             color: (0.3, 0.85, 1.0, 1)
@@ -759,29 +854,105 @@ LumaViewProMainLayout:
                             text: 'Colour Z offsets: ' + ('ON' if app.use_z_offsets_on else 'off')
                             background_color: ACCENT if app.use_z_offsets_on else PANEL2
                             on_press: app.use_z_offsets_on = not app.use_z_offsets_on
-                        FlatButton:
-                            text: 'Shading: ' + ('ON' if app.shading_on else 'off')
-                            background_color: ACCENT if app.shading_on else PANEL2
-                            on_press: app.toggle_shading(not app.shading_on)
-                        FlatButton:
-                            text: 'Capture shading ref (selected ch)'
-                            on_press: app.capture_shading_reference()
                         PanelLabel:
-                            text: 'Shading Z-stack = the acquisition z-stack planes'
+                            text: 'Shading correction: in its own panel below'
+
+                    Collapsible:
+                        title: 'SHADING CORRECTION (optional)'
+                        WrapLabel:
+                            text: 'Uneven illumination divided out. Off unless chosen; the raw images of a protocol run are never changed.'
+                        FieldRow:
+                            PanelLabel:
+                                text: 'Live image'
+                                size_hint_x: 0.45
+                            Spinner:
+                                text: app.live_shading_label(app.live_shading)
+                                values: list(app.LIVE_SHADING_LABELS.values())
+                                background_color: ACCENT if app.live_shading != 'off' else PANEL2
+                                on_text: app.set_live_shading(self.text)
                         PanelLabel:
-                            text: '1. Labware IN, sample in focus:'
-                        FlatButton:
-                            text: 'Focus Z = here'
-                            on_press: app.shading_focus_here()
-                        PanelLabel:
-                            text: '2. Remove the labware (empty field), then:'
-                        FlatButton:
-                            text: 'Capture shading Z-stack (selected ch)'
-                            on_press: app.capture_shading_stack()
-                        PanelLabel:
+                            text: 'Applies to the live view, Snap, map previews, tile scans and z-stacks.'
+                            font_size: '9sp'
+                            height: '13dp'
+                        FieldRow:
+                            PanelLabel:
+                                text: 'Protocol runs'
+                                size_hint_x: 0.45
+                            Spinner:
+                                text: app.run_shading_label(app.run_shading)
+                                values: app.shading_labels
+                                background_color: ACCENT if app.run_shading != 'off' else PANEL2
+                                on_text: app.set_run_shading(self.text)
+                        WrapLabel:
                             text: app.shading_info
-                            font_size: '10sp'
-                            height: '28dp'
+                            color: (0.3, 0.85, 1.0, 1)
+                        FieldRow:
+                            PanelLabel:
+                                text: 'References'
+                                size_hint_x: 0.45
+                            Spinner:
+                                text: app.shading_set_label(app.shading_set)
+                                values: app.shading_set_labels
+                                background_color: ACCENT if app.shading_set else PANEL2
+                                on_text: app.set_shading_set(self.text)
+                        FieldRow:
+                            SmallInput:
+                                id: shading_set_name
+                                hint_text: 'new set: sample, dish...'
+                                on_text_validate: app.new_shading_set(self.text)
+                            FlatButton:
+                                text: 'New set'
+                                size_hint_x: 0.5
+                                on_press: app.new_shading_set(shading_set_name.text)
+                            FlatButton:
+                                text: 'Delete'
+                                size_hint_x: 0.45
+                                on_press: app.delete_shading_set()
+                        WrapLabel:
+                            text: app.shading_where
+                        PanelLabel:
+                            text: 'Reference for ' + app.selected_channel + ' (the colour in Channel settings):'
+                        AccentButton:
+                            text: 'Shading corrector (linear, circular, marks, folders)...'
+                            on_press: app.open_shading_tool()
+                        AccentButton:
+                            text: 'Measure here: 9 overlapping fields (any colour)'
+                            disabled: app.worker_busy
+                            on_press: app.shading_measure_here()
+                        FieldRow:
+                            FlatButton:
+                                text: 'Take reference (empty field)'
+                                disabled: app.worker_busy
+                                on_press: app.capture_shading_reference()
+                            FlatButton:
+                                text: 'Remove'
+                                size_hint_x: 0.4
+                                on_press: app.shading_clear()
+                        PanelLabel:
+                            text: 'From a tile scan or run folder (Tile scan panel folder):'
+                        FieldRow:
+                            FlatButton:
+                                text: 'Reference from folder'
+                                on_press: app.quark_measure_shading(app.quark_folder)
+                            FlatButton:
+                                text: 'Corrected copy'
+                                on_press: app.quark_correct_folder(app.quark_folder)
+                        FieldRow:
+                            FlatButton:
+                                text: 'Flatten BF/PC copy'
+                                on_press: app.quark_flatten_folder(app.quark_folder)
+                            FlatButton:
+                                text: 'Stitch (corrected)'
+                                on_press: app.quark_stitch_folder(app.quark_folder)
+                        PanelLabel:
+                            text: 'Reference Z-stack (phase contrast), planes of the acquisition z-stack:'
+                        FieldRow:
+                            FlatButton:
+                                text: '1. Sample in: Focus Z = here'
+                                on_press: app.shading_focus_here()
+                            FlatButton:
+                                text: '2. Field empty: capture'
+                                on_press: app.capture_shading_stack()
 
                     Collapsible:
                         title: 'SHADING / FIELD FLATTENING (Quark)'
@@ -926,9 +1097,13 @@ LumaViewProMainLayout:
                                 text: 'Go to work position'
                                 disabled: app.worker_busy
                                 on_press: app.lens_goto_work()
-                        FlatButton:
-                            text: 'Work position = here (for this lens)'
-                            on_press: app.lens_set_work_here()
+                        FieldRow:
+                            FlatButton:
+                                text: 'Load = here (this lens)'
+                                on_press: app.lens_set_load_here()
+                            FlatButton:
+                                text: 'Work = here (this lens)'
+                                on_press: app.lens_set_work_here()
                         FlatButton:
                             text: 'Go to the work position at start-up: ' + ('ON' if app.work_at_start_on else 'off')
                             background_color: ACCENT if app.work_at_start_on else PANEL2
@@ -2748,8 +2923,106 @@ LumaViewProMainLayout:
 
                         # Single view: timed experiments at one place
                         Collapsible:
+<<<<<<< Updated upstream
                             show_header: False
                             open: app.view_mode == 'single'
+=======
+                            title: 'PLATE NAVIGATOR'
+                            open: True
+                            FieldRow:
+                                height: '28dp'
+                                PanelLabel:
+                                    text: 'Labware'
+                                    size_hint_x: None
+                                    width: '52dp'
+                                    height: '28dp'
+                                DarkSpinner:
+                                    id: labware_spinner
+                                    text: app.labware_name
+                                    values: app.labware_options
+                                    on_text: app.select_labware(self.text)
+                            FieldRow:
+                                FlatButton:
+                                    text: 'New...'
+                                    on_press: app.new_labware()
+                                FlatButton:
+                                    text: 'Edit...'
+                                    on_press: app.open_labware_editor()
+                                FlatButton:
+                                    text: 'Duplicate'
+                                    on_press: app.duplicate_labware()
+                                FlatButton:
+                                    text: 'Delete'
+                                    disabled: app.labware_name in app.builtin_labware_names
+                                    on_press: app.delete_labware()
+                            BoxLayout:
+                                id: plate_map_home
+                                size_hint_y: None
+                                height: 0 if app.map_big else self.width * 0.68
+                                WellPlateMapWidget:
+                                    id: plate_map
+                                    flip_x: app.map_flip_x
+                                    show_crosshair: app.crosshair_on
+                            FieldRow:
+                                FlatButton:
+                                    text: 'Map in the image area: ' + ('ON' if app.map_big else 'off')
+                                    background_color: ACCENT if app.map_big else PANEL2
+                                    on_press: app.set_map_big(not app.map_big)
+                                FlatButton:
+                                    text: 'Mirror left-right: ' + ('ON' if app.map_flip_x else 'off')
+                                    background_color: ACCENT if app.map_flip_x else PANEL2
+                                    on_press: app.toggle_map_flip()
+                            FieldRow:
+                                FlatButton:
+                                    text: '-'
+                                    size_hint_x: 0.12
+                                    on_press: app.plate_zoom('out')
+                                FlatButton:
+                                    text: '+'
+                                    size_hint_x: 0.12
+                                    on_press: app.plate_zoom('in')
+                                FlatButton:
+                                    text: 'Whole plate'
+                                    size_hint_x: 0.26
+                                    on_press: app.plate_zoom('fit')
+                                FlatButton:
+                                    text: 'Zoom to stage'
+                                    size_hint_x: 0.28
+                                    on_press: app.plate_zoom('stage')
+                                FlatButton:
+                                    text: 'Follow: ON' if plate_map.follow_stage else 'Follow: off'
+                                    size_hint_x: 0.22
+                                    on_press: plate_map.follow_stage = not plate_map.follow_stage
+                            PanelLabel:
+                                text: 'Zoom %.0fx. Ctrl + mouse wheel zooms, right-drag pans. In the image area the wheel alone focuses. The live image is drawn on the plate at its real size. Zoomed in, a double-click goes to the exact point.' % plate_map.zoom
+                                height: '44dp'
+                                valign: 'top'
+                            FieldRow:
+                                PanelLabel:
+                                    text: 'Selected well: ' + app.selected_well_str
+                                    size_hint_x: 0.6
+                                FlatButton:
+                                    text: 'Set A1 = here'
+                                    on_press: app.set_a1_here()
+                            PanelLabel:
+                                text: 'Click a well to turn it on/off as a protocol position. Drag a box to switch a group (start on an on well to turn the group off; Shift = on, Ctrl = off). Double-click moves the stage there.'
+                                height: '58dp'
+                                valign: 'top'
+
+                        Collapsible:
+                            title: 'PLATE CALIBRATION'
+                            PanelLabel:
+                                text: app.cal_info
+                                height: '30dp'
+                                text_size: self.width, None
+                            AccentButton:
+                                text: 'Calibrate plate...'
+                                disabled: app.cal_active
+                                opacity: 0 if app.cal_active else 1
+                                size_hint_y: None
+                                height: '0dp' if app.cal_active else '28dp'
+                                on_press: app.cal_start()
+>>>>>>> Stashed changes
                             Collapsible:
                                 title: 'LIVE EXPERIMENT (FRAP, activation, optogenetics)'
                                 open: True

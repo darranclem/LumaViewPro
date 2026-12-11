@@ -196,7 +196,7 @@ def test_shading_measured_from_a_scan_becomes_the_reference_for_new_frames(tmp_p
         def grab_fresh(self):
             return np.full((TH, TW), 1000, np.uint16)
     assert again.capture_reference(_Flat(), 'BF', n_frames=2)
-    assert again.describe('BF') == 'BF: single plane'
+    assert again.describe('BF') == 'BF (general reference): single plane'
 
 
 @pytest.mark.skipif(not quark_stitch.available(), reason=quark_stitch.why_unavailable())

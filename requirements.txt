@@ -1,6 +1,7 @@
 kivy[base]==2.3.1
 opencv-python
 numpy
+scipy
 tifffile
 Pillow
 pypylon

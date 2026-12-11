@@ -190,6 +190,8 @@ run_guard.install(LOGS_DIR)
 import run_mirror
 import fast_timelapse
 import roi
+import live_shading
+import multi_acquire
 
 
 class _LogAndContinue(ExceptionHandler):
@@ -315,6 +317,40 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
     initializing = BooleanProperty(False)
     frame_stats = StringProperty('No frames yet')
     shading_on = BooleanProperty(False)
+    # Shading correction of the LIVE image (and of Snap, the map
+    # previews, tile scans and live z-stacks where it applies): 'off'
+    # (the default), 'reference' (each colour's stored reference) or
+    # 'auto' (Quark measures each transmitted-light field from itself,
+    # live_shading.py; fluorescence colours use their reference).
+    # shading_on is live_shading == 'reference'.
+    live_shading = StringProperty('off')
+    # Shading references: the general ones of the lens (set by the
+    # administrator account) and the user's own sets on top of them.
+    shading_set = StringProperty('')          # the user's set chosen ('' = general only)
+    shading_set_labels = ListProperty(['General (all users)'])
+    shading_where = StringProperty('')
+    # "Start" under LIVE CHANNEL (multi_acquire): what is included, what
+    # it will do, the last one, and the autosave folder.
+    # Start takes every dimension that is set (a z-stack in the Z-STACK
+    # panel, more than one tile in TILE SCAN); these only skip one.
+    acq_use_z = BooleanProperty(True)
+    acq_use_tiles = BooleanProperty(True)
+    acq_z_text = StringProperty('Z: -')
+    acq_tiles_text = StringProperty('Tiles: -')
+    acq_z_active = BooleanProperty(False)
+    acq_tiles_active = BooleanProperty(False)
+    acq_times_text = StringProperty('1')
+    acq_interval_text = StringProperty('0')
+    acq_autosave_on = BooleanProperty(False)
+    acq_autosave_dir = StringProperty('')
+    acq_plan = StringProperty('')
+    acq_info = StringProperty('')
+    acq_in_memory = BooleanProperty(False)
+    # The last acquisition shown as ONE image in the camera view (all
+    # its tiles), with its shading divided out or not.
+    acq_review_on = BooleanProperty(False)
+    acq_shade_on = BooleanProperty(False)
+    acq_review_colour = StringProperty('')
     surface_info = StringProperty('Surface: no anchor')
     worker_busy = BooleanProperty(False)
     # Progress of a protocol run, shown in a strip under the image.
@@ -399,6 +435,7 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
         self.worker = AcquisitionWorker()
         self.surface = FocusSurface()
         self.shading = ShadingCorrector()
+        self.live_flat = None          # live_shading.LiveFlatField, made when first used
         self.shading_focus_z: float | None = None
         self.channel_settings: dict[str, ChannelSettings] = acq.default_channel_settings()
         self.af_config = AutofocusConfig()
@@ -406,6 +443,17 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
         self.led_connected = False
         self.stage_connected = False
         self.latest_frame = None
+        self.latest_raw = None
+        self.acq_images = None           # multi_acquire.ImageSet of the last Start
+        self._review = None              # its tiles as one image (2-D)
+        self._review_dirty = False
+        self._review_to_stage = None     # image pixel -> stage position
+        self._review_shown = None        # the part in view, and where it is
+        self._review_rect = None
+        self._review_zoom = 1.0
+        self._review_centre = (0.5, 0.5)
+        self._acq_stitched = {}          # {(colour, corrected): (image, to_stage, how)}
+        self._acq_gains = {}             # {colour: (gain, how measured)}
         self.significant_bits = 8
         self.frame_count = 0
         self.last_log_time = 0.0
@@ -470,6 +518,7 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
         # in focus, {objective name: z um}. The load position is the same
         # for every lens: objective fully down, stage centered.
         self.lens_work_z: dict[str, float] = {}
+        self.lens_load_z: dict[str, float] = {}
         # Widths of the left and right columns in dp, as the user left
         # them ({} = the usual widths).
         self.panel_widths: dict[str, float] = {}
@@ -487,6 +536,7 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
         for delay in (0.3, 1.5, 4.0):
             Clock.schedule_once(self._bring_to_front, delay)
         self.root_widget = self.root
+        Clock.schedule_interval(self.acq_refresh, 1.0)
         viewport = self.root.ids.get('main_camera_viewport')
         if viewport:
             viewport.on_image_double_click = self._viewport_double_click
@@ -612,8 +662,12 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
     def _on_request_close(self, *args, **kwargs):
         """Closing the window while a protocol runs asks first (a stray
         click or Alt+F4 used to end a multi-day run)."""
+        if getattr(self, '_close_ready', False):
+            return False                # parked: the window may go
+        if getattr(self, '_closing', False):
+            return True                 # parking: wait for it
         if not self.run_active or getattr(self, '_close_confirmed', False):
-            return False
+            return self._begin_shutdown()
         try:
             from kivy.metrics import dp
             from kivy.uix.button import Button
@@ -637,13 +691,70 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                 popup.dismiss()
                 self._close_confirmed = True
                 run_guard.log_error('window closed by the user during a run')
-                self.stop()
+                if not self._begin_shutdown():
+                    self.stop()
             stop_b.bind(on_press=_close)
             keep.bind(on_press=popup.dismiss)
             popup.open()
         except Exception:
             return False
         return True
+
+    def _begin_shutdown(self) -> bool:
+        """Closing: say what is happening while the microscope is made
+        safe (any acquisition stopped, light off, objective lowered, stage
+        centered), then close. True when the window is kept open for it."""
+        if not self.stage_connected:
+            return False                # nothing to wait for
+        try:
+            from kivy.metrics import dp
+            self._closing = True
+            msg = Label(text='', halign='center', valign='middle',
+                        font_size='18sp', bold=True)
+            msg.bind(size=lambda w, s: setattr(w, 'text_size', s))
+            popup = Popup(title='LumaViewPro is closing', content=msg,
+                          size_hint=(None, None), size=(dp(620), dp(240)),
+                          auto_dismiss=False)
+            popup.open()
+
+            def say(text):
+                Clock.schedule_once(lambda dt: setattr(msg, 'text', text), 0)
+            say('Closing: please wait.\n\nThe objective is being lowered to '
+                'a safe position, then the stage is centered.')
+
+            def work():
+                parked = False
+                try:
+                    self.worker.request_cancel()
+                    job = self.worker._thread
+                    if job is not None and job.is_alive():
+                        say('Closing: stopping the acquisition...')
+                        job.join(10.0)
+                    try:
+                        self.hw.leds_off()
+                    except Exception:
+                        pass
+                    say('Closing: please wait.\n\nLowering the objective to '
+                        'a safe position, then centering the stage...')
+                    parked = bool(self.hw.park())
+                except Exception as e:
+                    run_guard.log_error(f'parking at close: {e}')
+                self._parked_early = parked
+                say('The objective is down and the stage is centered.\n\n'
+                    'Closing.' if parked else
+                    'THE STAGE COULD NOT BE PARKED (the objective was not '
+                    'confirmed down).\n\nClosing.')
+
+                def _finish(dt):
+                    self._close_ready = True
+                    self.stop()
+                Clock.schedule_once(_finish, 0.8 if parked else 3.0)
+            threading.Thread(target=work, daemon=True,
+                             name='shutdown-park').start()
+            return True
+        except Exception:
+            self._closing = False
+            return False
 
     def _bring_to_front(self, *_):
         """Put the application window above every other window and give
@@ -906,6 +1017,7 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
         live_bin = self.hw.soft_bin
         if live_bin > 1:
             frame = acq.bin_sum(frame, live_bin, self.hw.soft_bin_top)
+<<<<<<< Updated upstream
         # As the camera gave it: what saturation is judged on, whatever
         # correction is shown (a correction pulls a saturated bright spot
         # below full scale).
@@ -915,6 +1027,10 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
             frame = self.shading.apply(frame, ch, self.stage_z_um)
         # Each frame flattened from itself (Quark), when that is on.
         frame = self.flat_live_frame(frame, ch)
+=======
+        self.latest_raw = frame            # before the live shading correction
+        frame = self._live_correct(frame, ch)
+>>>>>>> Stashed changes
         self._live_bin = live_bin
         self.latest_frame = frame
         self.frame_count += 1
@@ -935,6 +1051,25 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                                 f'SAT {sat:.2f}%{self.camera_auto_warning}')
         viewport = self.root.ids.get('main_camera_viewport') if self.root else None
         if viewport:
+            # The last acquisition as one image, until Live is pressed.
+            if self.acq_review_on and self._review is not None \
+                    and not self.worker_busy:
+                if self._review_dirty:
+                    self._review_dirty = False
+                    self._roi_box = None
+                    viewport.roi_region = None
+                    viewport.roi_view = (0.0, 0.0, 1.0, 1.0)
+                    # Shown as the live image is: the same brightness.
+                    self._review_shown, self._review_rect = \
+                        multi_acquire.view_of(self._review, self._review_centre,
+                                              self._review_zoom)
+                    viewport.autoscale = self.autoscale_on
+                    viewport.update_frame_texture(
+                        self._review_shown,
+                        significant_bits=self.significant_bits,
+                        tint=CHANNEL_LUTS.get(self.acq_review_colour,
+                                              (1.0, 1.0, 1.0)))
+                return
             # During a tile scan show the growing mosaic instead of live frames.
             if self.worker_busy and self._mosaic is not None:
                 viewport.autoscale = False
@@ -987,6 +1122,15 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
         corners = self._live_image_corners_rel()
         plate.set_live_image(viewport.texture if viewport and corners
                              else None, corners)
+        # The crosshair marks the middle of the whole field (where the
+        # stage is), also while the image is cut to a region.
+        full = None
+        f = self.latest_frame
+        if f is not None:
+            h, w = f.shape[:2]
+            full = self._image_corners_rel(self.stage_x_um, self.stage_y_um,
+                                           w, h, live=True)
+        plate.set_field_corners(full)
         plate.set_marker_plate_mm(rel[0], rel[1])
 
     def _live_image_corners_rel(self):
@@ -999,7 +1143,8 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
         drawn with its real orientation and scale. Without it, the image
         is drawn upright at the scale given by the objective."""
         f = self.latest_frame
-        if f is None or (self.worker_busy and self._mosaic is not None):
+        if f is None or (self.worker_busy and self._mosaic is not None) \
+                or self.acq_review_on:
             return None
         # No light on (all channels off, or the end of a scan): the frame
         # is black, and would cover the preview left on the map there.
@@ -1850,6 +1995,9 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
         """Double-click on the camera view: (dx, dy) from the centre of
         what is shown. With the image cut to a region that centre is not
         the centre of the frame."""
+        if self.acq_review_on:
+            self._review_goto(dx_px, dy_px)
+            return
         f, box = self.latest_frame, self._roi_box
         if box and f is not None:
             h, w = f.shape[:2]
@@ -2500,6 +2648,7 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
             self._bg(self.hw.set_channel, None)
             self._set_status('All channels off')
             return
+        self.acq_review_on = False      # the live image again
         self.live_channel = channel
         # The Channel settings panel shows the channel that is live. (Its
         # pulldown shows the Autofocus light while that channel is shown:
@@ -2513,6 +2662,773 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
             f'Live: Autofocus channel ({self.af_channel_text()}): set it '
             f'in Channel settings' if channel == AF_CHANNEL
             else f'Live: {channel}')
+
+    def toggle_live(self):
+        """The Live button: the live image of the selected colour on, or
+        off (the light off)."""
+        if self.worker_busy:
+            self._set_status('Busy: acquisition running')
+            return
+        if self.live_channel != 'OFF':
+            self.set_live('OFF')
+            self._set_status('Live off (press Live to see the image again)')
+            return
+        ch = self.selected_channel if self.selected_channel in LIVE_CHANNELS \
+            else 'BF'
+        self.set_live(ch)
+
+    def channel_pressed(self, channel: str):
+        """A colour button: that colour is selected (its settings are shown)
+        and, while Live is on, shown live; with Live off the light stays
+        off."""
+        if self.live_channel != 'OFF':
+            self.set_live(channel)
+            return
+        if self.worker_busy:
+            self._set_status('Busy: acquisition running')
+            return
+        self.af_source = acq.led_channel(AF_CHANNEL, self._af_cs())
+        self.selected_channel = channel
+        self._sync_channel_fields()
+        self._set_status(f'{channel} selected (Live is off: press Live to '
+                         f'see it, or Start to take the images)')
+
+    # ------------------------------------------------- Start (multi_acquire)
+
+    def set_acq_dir(self, text: str):
+        path = (text or '').strip().strip('"')
+        self.acq_autosave_dir = os.path.normpath(path) if path else ''
+        self._persist()
+        self._set_status('Images of Start are autosaved to '
+                         + (self.acq_autosave_dir or self._out_base()))
+
+    def open_acq_dir(self):
+        folder = self.acq_autosave_dir or self._out_base()
+        try:
+            os.makedirs(folder, exist_ok=True)
+            os.startfile(folder)
+        except Exception as e:
+            self._set_status(f'Open folder failed: {e}')
+
+    def acq_toggle(self, what: str):
+        if what == 'z':
+            self.acq_use_z = not self.acq_use_z
+        elif what == 'tiles':
+            self.acq_use_tiles = not self.acq_use_tiles
+        elif what == 'autosave':
+            self.acq_autosave_on = not self.acq_autosave_on
+        self._persist()
+        self.acq_refresh()
+
+    def _stage_here(self):
+        """(x, y, z) read from the stage now. (The position shown is asked
+        for twice a second, so straight after a move it can still be the
+        place the stage came from: a scan centred on that would begin with
+        a jump back.)"""
+        if self.stage_connected:
+            try:
+                p = self.hw.get_pos_now()
+                if p is not None:
+                    return p
+            except Exception:
+                pass
+        return (self.stage_x_um, self.stage_y_um, self.stage_z_um)
+
+    def _acq_setup(self, here=None):
+        """What Start will take, from the left column as it is: (plan,
+        '') or (None, why not). ``here``: the stage position to take it
+        at (default: the one shown)."""
+        channels = self._marked_channels() or (
+            [self.selected_channel] if self.selected_channel in CHANNELS else [])
+        if not channels:
+            return None, ('Mark the colours to take with P (or select a '
+                          'colour)')
+        x0, y0, z0 = here or (self.stage_x_um, self.stage_y_um,
+                              self.stage_z_um)
+        # Z: the stack set in the Z-STACK panel (begin and end, or a centre
+        # and a range, and an interval); none set there: this plane only.
+        begin, end, step = self._zman_fields()
+        z_set = begin is not None and end is not None and step > 0
+        planes = experiment.stack_between(begin, end, step) if z_set else [z0]
+        self.acq_z_active = bool(self.acq_use_z and z_set and len(planes) > 1)
+        if not self.acq_use_z:
+            planes = [z0]
+            self.acq_z_text = 'Z: skipped'
+        elif z_set and len(planes) > 1:
+            self.acq_z_text = f'Z: {len(planes)} planes'
+        else:
+            planes = [z0]
+            self.acq_z_text = 'Z: 1 (set a stack in Z-STACK)'
+        # Tiles: the TILE SCAN panel's rows x columns around the stage.
+        rows, cols, overlap = self._tile_params()
+        self.acq_tiles_active = bool(self.acq_use_tiles and rows * cols > 1)
+        if self.acq_tiles_active:
+            fx, fy = self._fov_um()
+            # From where the stage is outwards, each tile the nearest one
+            # not yet taken: no jump to a corner at the start.
+            tiles = multi_acquire.nearest_first(
+                acq.tile_positions_grid(x0, y0, fx, fy, rows, cols,
+                                        overlap_pct=overlap), (x0, y0))
+            self.acq_tiles_text = f'Tiles: {rows} x {cols}'
+        else:
+            tiles = [(x0, y0)]
+            self.acq_tiles_text = ('Tiles: skipped' if not self.acq_use_tiles
+                                   else 'Tiles: 1 (set rows x cols)')
+        times = max(int(self._f(self.acq_times_text, 1) or 1), 1)
+        interval = max(float(self._f(self.acq_interval_text, 0.0) or 0.0), 0.0)
+        surface = self.surface if (self.use_surface_on and
+                                   self.surface.current_z is not None) else None
+        dz = []
+        for tx, ty in tiles:
+            d = 0.0
+            if surface is not None and len(tiles) > 1:
+                zt, zc = surface.z_at(tx, ty), surface.z_at(x0, y0)
+                if zt is not None and zc is not None:
+                    d = float(zt - zc)
+            dz.append(d)
+        offsets = {ch: (self._cs(ch).z_offset_um if self.use_z_offsets_on
+                        else 0.0) for ch in channels}
+
+        def planes_for(ch, i):
+            return [min(max(z + offsets[ch] + dz[i], 0.0), self.Z_TRAVEL_UM)
+                    for z in planes]
+        order = self.zman_order if len(planes) > 1 else 'slice'
+        return {'channels': channels, 'planes': planes, 'tiles': tiles,
+                'times': times, 'interval': interval, 'order': order,
+                'planes_for': planes_for, 'start': (x0, y0, z0),
+                'steps': multi_acquire.steps(len(tiles), channels, planes_for,
+                                             times, order)}, ''
+
+    def _acq_bytes_each(self) -> int:
+        mb = self._plane_mb_estimate()
+        if mb is None:
+            return 1900 * 1900 * 2
+        return int(mb * 2 ** 20 * 3 / 4)       # without the reduced copies
+
+    def acq_refresh(self, *_):
+        """The line under Start: what it will take."""
+        if self.worker_busy:
+            return
+        try:
+            plan, why = self._acq_setup()
+        except Exception as e:
+            plan, why = None, str(e)
+        if plan is None:
+            self.acq_plan = why
+            return
+        n = len(plan['steps'])
+        gb = n * self._acq_bytes_each() / 2 ** 30
+        fits = n * self._acq_bytes_each() <= multi_acquire.memory_budget()
+        where = []
+        if fits:
+            where.append('kept in memory (View, Save as)')
+        if self.acq_autosave_on:
+            where.append('autosaved to ' + (self.acq_autosave_dir or self._out_base()))
+        if not where:
+            where.append('TOO LARGE for memory: switch Autosave on')
+        b = acq.imaging_binning(self.channel_settings)
+        self.acq_plan = (multi_acquire.describe(
+            plan['channels'], len(plan['planes']), len(plan['tiles']),
+            plan['times'], plan['interval'])
+            + f', {b}x{b} binning ({self.effective_um_per_px():.3f} um/px), '
+              f'about {gb:.1f} GB; ' + ' and '.join(where))
+
+    def start_acquisition(self):
+        """Start: take the images set up in the left column (the colours
+        marked P, the Z-STACK panel's planes, the TILE SCAN panel's tiles,
+        the timepoints) with each colour's settings, here; the stage and
+        the light go back to how they were. STOP while it runs."""
+        if self.worker_busy:
+            self.cancel_job()
+            return
+        if not self.camera_connected:
+            self._set_status('Start needs the camera')
+            return
+        self.apply_channel_fields()
+        plan, why = self._acq_setup(here=self._stage_here())
+        if plan is None:
+            self._set_status('Start: ' + why)
+            return
+        moves = len(plan['tiles']) > 1 or len(plan['planes']) > 1 or \
+            any(plan['planes_for'](ch, 0)[0] != plan['start'][2]
+                for ch in plan['channels'])
+        if moves and not self.stage_connected:
+            self._set_status('Start: z planes and tiles need the stage')
+            return
+        steps = plan['steps']
+        each = self._acq_bytes_each()
+        keep = len(steps) * each <= multi_acquire.memory_budget()
+        autosave = bool(self.acq_autosave_on)
+        if not keep and not autosave:
+            self._set_status(f'Start: about {len(steps) * each / 2 ** 30:.1f} '
+                             f'GB, more than the memory can hold: switch '
+                             f'Autosave on to write the images as they come')
+            return
+        said = multi_acquire.describe(plan['channels'], len(plan['planes']),
+                                      len(plan['tiles']), plan['times'],
+                                      plan['interval'])
+        x0, y0, z0 = plan['start']
+        info = {'started': time.strftime('%Y-%m-%d %H:%M:%S'), 'said': said,
+                'objective': self.objective_name or '',
+                'um_per_px': self.effective_um_per_px(),
+                'colours': plan['channels'], 'z_planes_um': plan['planes'],
+                'tiles_um': [list(t) for t in plan['tiles']],
+                'timepoints': plan['times'], 'interval_s': plan['interval'],
+                'order': plan['order'], 'start_um': [x0, y0, z0],
+                'colour_settings': acq.channel_settings_to_dict(
+                    {ch: self._cs(ch) for ch in plan['channels']}),
+                'shading': self.live_shading,
+                'binning': acq.imaging_binning(self.channel_settings),
+                'focus_surface': bool(self.use_surface_on),
+                'colour_z_offsets': bool(self.use_z_offsets_on)}
+        path = mirror = None
+        if autosave:
+            keep_root = self.acq_autosave_dir or self._out_base()
+            spool = run_mirror.spool_for(keep_root, self.spool_dir,
+                                         self._spool_fallback())
+            folder = acq.timestamp_dir(spool or keep_root, 'acq')
+            if spool:
+                mirror = run_mirror.Mirror(
+                    folder, os.path.join(keep_root, os.path.basename(folder)),
+                    status_cb=self._set_status)
+                self._mirrors.append(mirror)
+            path = os.path.join(folder, 'acquisition.ome.tiff')
+        images = multi_acquire.ImageSet(info, self.effective_um_per_px()) \
+            if keep else None
+        was_live = self.live_channel
+        shading = self._shading_for_jobs()
+        cancel = self.worker.cancel
+        um = self.effective_um_per_px()
+        # Shown while it runs: every tile on the plate view, and the tiles
+        # together in the camera view (first colour, middle plane).
+        self.acq_review_on = False
+        self._mosaic_reset()
+        show_ch = plan['channels'][0]
+        show_zi = len(plan['planes']) // 2
+        many = len(plan['tiles']) > 1
+
+        def _job():
+            state = {'taken': 0, 'missing': 0, 'how': 'finished', 'error': ''}
+            Clock.schedule_once(lambda dt: (
+                setattr(self, 'run_fraction', 0.0),
+                setattr(self, 'run_line', f'Start: {said}'),
+                setattr(self, 'run_active', True)), 0)
+            run_guard.keep_awake(True)
+            writer = None
+            try:
+                if path:
+                    writer = well_file.WellWriter(
+                        path, 'ome-tiff', um_per_px=um,
+                        info=dict(info, kind='acquisition'),
+                        should_stop=cancel.is_set)
+                    if mirror is not None:
+                        mirror.start()
+                cur_ch, at_tile, at_z = None, None, None
+                t_start = time.time()
+                for k, (t, ti, ch, zi, z) in enumerate(steps):
+                    if cancel.is_set():
+                        state['how'] = 'stopped'
+                        break
+                    if k == 0 or steps[k - 1][0] != t:
+                        due = t_start + t * plan['interval']
+                        while time.time() < due and not cancel.is_set():
+                            left = due - time.time()
+                            Clock.schedule_once(lambda dt, left=left: setattr(
+                                self, 'run_line',
+                                f'Start: timepoint {t + 1} in {left:.0f} s'), 0)
+                            self.watchdog.beat('run', 600.0, 'Start: waiting')
+                            time.sleep(min(left, 0.5))
+                        if cancel.is_set():
+                            state['how'] = 'stopped'
+                            break
+                    settle = 0.05
+                    if ti != at_tile:
+                        tx, ty = plan['tiles'][ti]
+                        self.hw.move_xy(tx, ty)
+                        at_tile, settle = ti, 0.2
+                    if at_z is None or abs(z - at_z) > 0.01:
+                        self.hw.move_z(z)
+                        at_z, settle = z, max(settle, 0.1)
+                    if ch != cur_ch:
+                        self.hw.set_channel(ch, self._cs(ch))
+                        cur_ch, settle = ch, max(settle, 0.1)
+                        Clock.schedule_once(lambda dt, ch=ch: setattr(
+                            self, 'live_channel', ch), 0)
+                    frame = self.hw.grab_settled(settle_s=settle)
+                    if frame is None:
+                        state['missing'] += 1
+                        continue
+                    if shading is not None and shading.has_reference(ch):
+                        frame = shading.apply(frame, ch, z)
+                    frame = multi_acquire.storable(frame)
+                    tx, ty = plan['tiles'][ti]
+                    t_s = time.time() - t_start
+                    exp = self._cs(ch).exposure_ms
+                    if images is not None:
+                        images.add(frame, ti, t, ch, zi, x_um=tx, y_um=ty,
+                                   z_um=z, t_s=t_s, exposure_ms=exp)
+                    if writer is not None:
+                        writer.add(frame, tile=f'P{ti + 1}', z=zi, channel=ch,
+                                   timepoint=t, x_um=tx, y_um=ty, z_um=z,
+                                   t_s=t_s, exposure_ms=exp)
+                    state['taken'] += 1
+                    if ch == show_ch and zi == show_zi:
+                        if many:
+                            self._mosaic_add(ch, frame, tx, ty)
+                        else:
+                            self.leave_preview(ch, frame, tx, ty)
+                    self.watchdog.beat('run', 600.0, f'Start: image {k + 1}')
+                    line = (f'Start: image {k + 1} of {len(steps)}   |   {ch}'
+                            + (f'   z {zi + 1}' if len(plan['planes']) > 1 else '')
+                            + (f'   tile {ti + 1} of {len(plan["tiles"])}'
+                               if len(plan['tiles']) > 1 else '')
+                            + (f'   timepoint {t + 1} of {plan["times"]}'
+                               if plan['times'] > 1 else ''))
+                    frac = (k + 1) / len(steps)
+                    Clock.schedule_once(lambda dt, line=line, frac=frac: (
+                        setattr(self, 'run_line', line),
+                        setattr(self, 'run_fraction', frac)), 0)
+            except Exception as e:
+                state['how'] = 'error'
+                state['error'] = f'{type(e).__name__}: {e}'
+                run_guard.log_error(f'Start: {state["error"]}')
+            finally:
+                if writer is not None:
+                    try:
+                        writer.close()
+                        multi_acquire.write_description(path, dict(
+                            info, how=state['how'], taken=state['taken']))
+                    except Exception as e:
+                        state['error'] = state['error'] or f'saving: {e}'
+                if mirror is not None:
+                    mirror.finish()
+                try:
+                    if moves:
+                        self.hw.move_xy(x0, y0)
+                        self.hw.move_z(z0)
+                    # With the images in memory the result is shown, the
+                    # light off, until Live is pressed.
+                    if was_live in LIVE_CHANNELS and not (
+                            images is not None and len(images)):
+                        self.hw.set_channel(was_live, self._cs(was_live))
+                    else:
+                        self.hw.leds_off()
+                except Exception:
+                    pass
+                run_guard.keep_awake(False)
+                self.watchdog.rest('run')
+
+            def _done(dt):
+                self.run_active = False
+                self._mosaic_reset()
+                if images is not None and len(images):
+                    self.acq_images = images
+                    self.acq_in_memory = True
+                    self._acq_gains = {}
+                    self._acq_stitched = {}
+                    self.acq_review_colour = images.channels[0]
+                    self.live_channel = 'OFF'
+                    self._review = None
+                    self.acq_review_on = True
+                    self.acq_review_build()
+                else:
+                    self.live_channel = was_live
+                head = {'finished': 'Start finished', 'stopped': 'Start STOPPED',
+                        'error': 'Start STOPPED by an error'}[state['how']]
+                text = (f'{head}: {state["taken"]} of {len(steps)} images'
+                        + (f' ({state["error"]})' if state['error'] else '')
+                        + (f'; {state["missing"]} not given by the camera'
+                           if state['missing'] else '')
+                        + ('; shown as one image (Live: back to the live '
+                           'image), in memory: View or Save as'
+                           if images is not None and len(images) else '')
+                        + (f'; saved to {path}' if path else '')
+                        + ('; copying to ' + self.acq_autosave_dir
+                           if mirror is not None else ''))
+                self.acq_info = text
+                self._set_status(text)
+                self.acq_refresh()
+            Clock.schedule_once(_done, 0)
+        self._bg(_job, busy_job=True)
+
+    def acq_view(self):
+        import acquire_view
+        acquire_view.open_viewer(self)
+
+    # ---------- the last acquisition as one image, shading corrected or not
+
+    def _acq_origins(self, where):
+        """Where each tile lies in the image of all of them (pixels of the
+        saved images), from the stage positions and the measured image
+        motion (else upright at the nominal scale)."""
+        return multi_acquire.tile_origins(where, self._img_cal_matrix(),
+                                          self.effective_um_per_px())
+
+    def _acq_gain_for(self, ch: str):
+        """(gain, how measured) of colour ``ch`` of the last acquisition,
+        measured from its own tiles (kept once measured); None with the
+        reason on the status line when it cannot be. Blocking."""
+        import quark_stitch
+        import shading_models
+        got = self._acq_gains.get(ch)
+        if got is not None:
+            return got
+        images = self.acq_images
+        _, frames, where = images.tiles_of(ch)
+        if not frames:
+            return None
+        self._set_status(f'Measuring the shading of {ch} from the '
+                         f'{len(frames)} image(s) taken...')
+        origins = self._acq_origins(where)
+        h, w = frames[0].shape[:2]
+        predicted = {}
+        for i in range(len(frames)):
+            for j in range(i + 1, len(frames)):
+                d = (origins[i][0] - origins[j][0], origins[i][1] - origins[j][1])
+                if abs(d[0]) < 0.95 * w and abs(d[1]) < 0.95 * h:
+                    predicted[(i, j)] = d
+        try:
+            got = shading_models.from_tiles(
+                frames, predicted, quark_stitch.flat_field_from_tiles
+                if quark_stitch.available() else None)
+        except Exception as e:
+            self._set_status(
+                f'SHADING NOT CORRECTED: {e}. Shown as taken. For a sample '
+                f'like this, take a reference where the field is evenly '
+                f'filled ("Measure here" or "Take reference") and switch '
+                f'the live correction to Reference image before START.')
+            return None
+        self._acq_gains[ch] = got
+        return got
+
+    def _acq_stitch(self, ch: str, shade: bool):
+        """(image, pixel -> stage, how in words) of colour ``ch`` of the
+        last acquisition as ONE image at the resolution it was taken at:
+        Quark's stitching (the shading measured from the tiles and divided
+        out first when ``shade``; the tiles set at their stage positions,
+        refined from their overlaps, and blended), or without Quark the
+        tiles blended at their stage positions. Kept once made. Blocking."""
+        import shutil
+        import tempfile
+        import quark_stitch
+        import shading_models
+        key = (ch, bool(shade))
+        if key in self._acq_stitched:
+            return self._acq_stitched[key]
+        images = self.acq_images
+        _, frames, where = images.tiles_of(ch)
+        if not frames:
+            return None
+        um = float(images.um_per_px or self.effective_um_per_px())
+        h, w = frames[0].shape[:2]
+        A = self._img_cal_matrix()
+        result = None
+        shaded = ''
+        if shade:
+            # The shading first: measured from the tiles that have light,
+            # and only used when it can be the light over a field.
+            got = self._acq_gain_for(ch)
+            if got is None:
+                return None
+            frames = [shading_models.divide(f, got[0]) for f in frames]
+            shaded = f', shading divided out first ({got[1]})'
+        if len(frames) > 1 and quark_stitch.available():
+            self._set_status(f'Stitching {len(frames)} tiles of {ch}'
+                             + (', shading corrected first' if shade else '')
+                             + ' (Quark)...')
+            folder = tempfile.mkdtemp(prefix='lvp_stitch_')
+            try:
+                multi_acquire.write_tile_scan(folder, frames, where, ch, um)
+                span_x = max(p[0] for p in where) - min(p[0] for p in where)
+                span_y = max(p[1] for p in where) - min(p[1] for p in where)
+                pixels = (span_x / um + w) * (span_y / um + h)
+                reduce = max(int(np.ceil(np.sqrt(
+                    pixels / multi_acquire.MAX_STITCH_PIXELS))), 1)
+                mos, info = quark_stitch.stitch_well(
+                    folder, 'scan', channels=[0], reduce=reduce, shading=False)
+                img = mos[0]
+                if frames[0].dtype == np.uint8:     # as the tiles are stored
+                    img = np.clip(img, 0, 255).astype(np.uint8)
+                px_um = float(info.get('pixel_um_of_result') or um * reduce)
+                mirrored = list(info.get('mirrored') or [False, False])
+                x_min = min(p[0] for p in where)
+                y_min = min(p[1] for p in where)
+                H, W = img.shape
+
+                def to_stage(X, Y, px_um=px_um, W=W, H=H):
+                    # A tile taken at p lies at (p - least p) / pixel size;
+                    # its middle is where the stage was.
+                    if mirrored[0]:
+                        X = W - X
+                    if mirrored[1]:
+                        Y = H - Y
+                    return (x_min + (X - w / reduce / 2.0) * px_um,
+                            y_min + (Y - h / reduce / 2.0) * px_um)
+                how = ('stitched by Quark at '
+                       + ('the resolution taken' if reduce == 1 else
+                          f'1/{reduce} of the resolution taken (too large '
+                          f'otherwise)')
+                       + ', tiles set from their overlaps and blended'
+                       + (shaded or ', shading as taken'))
+                result = (img, to_stage, how)
+            except Exception as e:
+                self._set_status(f'Quark could not stitch this ({e}): the '
+                                 f'tiles are blended at their stage positions')
+            finally:
+                shutil.rmtree(folder, ignore_errors=True)
+        if result is None:
+            how = shaded
+            origins = self._acq_origins(where)
+            img, k = multi_acquire.mosaic(frames, origins)
+            lo = (min(o[0] for o in origins), min(o[1] for o in origins))
+            p0 = where[0]
+
+            def to_stage(X, Y):
+                v = np.array([X * k + lo[0] - w / 2.0, Y * k + lo[1] - h / 2.0])
+                d = -np.linalg.solve(A, v) if A is not None else v * um
+                return p0[0] + float(d[0]), p0[1] + float(d[1])
+            result = (img, to_stage,
+                      (f'{len(frames)} tiles blended at their stage positions'
+                       if len(frames) > 1 else 'one image') + how)
+        self._acq_stitched[key] = result
+        return result
+
+    def acq_review_build(self):
+        """Show the last acquisition as ONE image in the camera view (the
+        colour chosen, middle plane, last timepoint), stitched at the
+        resolution it was taken at, with the shading divided out first
+        when that is switched on; and renew its tiles on the plate view.
+        On a thread of its own."""
+        images = self.acq_images
+        if images is None or not len(images):
+            return
+        ch = self.acq_review_colour if self.acq_review_colour in images.channels \
+            else images.channels[0]
+        shade = bool(self.acq_shade_on)
+
+        def work():
+            import shading_models
+            try:
+                got = self._acq_stitch(ch, shade)
+                if got is None and shade:
+                    # No shading could be measured (the reason is on the
+                    # status line): shown as taken.
+                    Clock.schedule_once(lambda dt: setattr(
+                        self, 'acq_shade_on', False), 0)
+                    return
+                if got is None:
+                    return
+                img, to_stage, how = got
+                self._review_to_stage = to_stage
+                self._review = img
+                self._review_dirty = True
+                # The tiles on the plate view, as shown here.
+                _, frames, where = images.tiles_of(ch)
+                gain = self._acq_gain_for(ch) if shade else None
+                for f, (x, y) in zip(frames, where):
+                    if gain is not None:
+                        f = shading_models.divide(f, gain[0])
+                    self.leave_preview(ch, f, x, y)
+                self._set_status(
+                    f'{ch}: {img.shape[1]} x {img.shape[0]} px, {how}. Wheel: '
+                    f'zoom. Double-click: go there. Live: the live image.')
+            except Exception as e:
+                self._set_status(f'The acquired image could not be shown: {e}')
+        threading.Thread(target=work, daemon=True, name='acq-review').start()
+
+    def acq_review_toggle(self):
+        """Show the last acquisition as one image, or the live image."""
+        if self.worker_busy:
+            return
+        if self.acq_review_on:
+            self.toggle_live() if self.live_channel == 'OFF' else None
+            self.acq_review_on = False
+            return
+        if self.acq_images is None or not len(self.acq_images):
+            self._set_status('No acquisition in memory: press START first')
+            return
+        if self.live_channel != 'OFF':
+            self.set_live('OFF')
+        self.acq_review_on = True
+        self._review_zoom, self._review_centre = 1.0, (0.5, 0.5)
+        if self._review is None:
+            self.acq_review_build()
+        else:
+            self._review_dirty = True
+
+    def acq_save_stitched(self):
+        """Save the one image shown (stitched, shading corrected or not, at
+        its full resolution) as a TIFF."""
+        img = self._review
+        if img is None or self.acq_images is None:
+            self._set_status('No acquired image to save: press START first')
+            return
+        try:
+            import tkinter
+            from tkinter import filedialog
+            tk = tkinter.Tk()
+            tk.withdraw()
+            tk.attributes('-topmost', True)
+            start = self.acq_autosave_dir or self._out_base()
+            name = (f'stitched_{self.acq_review_colour}_'
+                    + ('shading_corrected_' if self.acq_shade_on else '')
+                    + time.strftime('%Y%m%d_%H%M%S') + '.tiff')
+            path = filedialog.asksaveasfilename(
+                parent=tk, title='Save the stitched image as',
+                initialdir=start if os.path.isdir(start) else None,
+                initialfile=name, defaultextension='.tiff',
+                filetypes=[('TIFF', '*.tiff *.tif'), ('All files', '*.*')])
+            tk.destroy()
+        except Exception as e:
+            self._set_status(f'Save window not available: {e}')
+            return
+        if not path:
+            return
+        path = os.path.normpath(path)
+        um = float(self.acq_images.um_per_px or 0.0)
+
+        def _job():
+            try:
+                import tifffile
+                kw = {}
+                if um > 0:
+                    kw = {'resolution': (1e4 / um, 1e4 / um),
+                          'resolutionunit': 'CENTIMETER'}
+                tifffile.imwrite(path, img, bigtiff=img.nbytes > 3 * 2 ** 30,
+                                 photometric='minisblack', **kw)
+                self._set_status(f'Stitched image ({img.shape[1]} x '
+                                 f'{img.shape[0]} px) saved to {path}')
+            except Exception as e:
+                self._set_status(f'Saving the stitched image failed: {e}')
+        self._bg(_job)
+
+    def acq_shade_toggle(self):
+        """Shading correction of the acquired image on or off: measured
+        from the tiles that were taken. The images in memory stay as taken;
+        "Save as" writes them as shown."""
+        if self.acq_images is None or not len(self.acq_images):
+            self._set_status('No acquisition in memory: press START first')
+            return
+        self.acq_shade_on = not self.acq_shade_on
+        if not self.acq_review_on:
+            self.acq_review_toggle()
+        self.acq_review_build()       # (the zoom stays: the same place, compared)
+
+    def acq_review_next_colour(self):
+        images = self.acq_images
+        if images is None or not len(images):
+            return
+        chans = images.channels
+        i = chans.index(self.acq_review_colour) \
+            if self.acq_review_colour in chans else -1
+        self.acq_review_colour = chans[(i + 1) % len(chans)]
+        self.acq_review_build()
+
+    def acq_keep_correction(self):
+        """The shading measured from the acquisition's tiles as the
+        reference of that colour (live view, scans, protocol runs)."""
+        ch = self.acq_review_colour
+
+        def _job():
+            got = self._acq_gain_for(ch) if self.acq_images is not None else None
+            if got is None:
+                return
+            Clock.schedule_once(lambda dt: self.keep_shading_reference(
+                ch, got[0], f'{got[1]}, acquisition of '
+                            f'{self.acq_images.info.get("started", "")}'), 0)
+        self._bg(_job)
+
+    def _review_zoom_by(self, factor: float, frac=(0.5, 0.5)):
+        """Zoom the acquired image about the point under the mouse
+        (fractions of what is shown)."""
+        img, rect = self._review, self._review_rect
+        if img is None or rect is None:
+            return
+        H, W = img.shape[:2]
+        x0, y0, vw, vh = rect
+        px, py = x0 + frac[0] * vw, y0 + frac[1] * vh     # stays under the mouse
+        least = max(W, H) / 64.0                           # no closer than this
+        zoom = min(max(self._review_zoom * factor, 1.0), max(W, H) / least)
+        nvw, nvh = W / zoom, H / zoom
+        cx = (px - frac[0] * nvw + nvw / 2.0) / W
+        cy = (py - frac[1] * nvh + nvh / 2.0) / H
+        self._review_zoom = zoom
+        self._review_centre = (min(max(cx, 0.0), 1.0), min(max(cy, 0.0), 1.0))
+        self._review_dirty = True
+
+    def _review_goto(self, dx_px: float, dy_px: float):
+        """Double-click on the acquired image: the stage goes to that
+        place."""
+        shown, rect, to_stage = (self._review_shown, self._review_rect,
+                                 self._review_to_stage)
+        if shown is None or rect is None or to_stage is None \
+                or not self.stage_connected or self.worker_busy:
+            return
+        x0, y0, vw, vh = rect
+        X = x0 + (0.5 + dx_px / shown.shape[1]) * vw
+        Y = y0 + (0.5 + dy_px / shown.shape[0]) * vh
+        try:
+            x, y = to_stage(X, Y)
+        except Exception:
+            return
+        if not acq.in_stage_bounds(x, y):
+            self._set_status('That place is outside the stage travel')
+            return
+        self._set_status(f'Going to x {x / 1000:.3f}, y {y / 1000:.3f} mm '
+                         f'(press Live to see it)')
+        self._bg(self.hw.move_xy, x, y)
+
+    def acq_save_as(self):
+        """Save the images of the last Start (held in memory) to a file
+        chosen in the Windows "Save as" window (OME-TIFF)."""
+        images = self.acq_images
+        if images is None or not len(images):
+            self._set_status('Nothing in memory to save: press Start first')
+            return
+        try:
+            import tkinter
+            from tkinter import filedialog
+            tk = tkinter.Tk()
+            tk.withdraw()
+            tk.attributes('-topmost', True)
+            start = self.acq_autosave_dir or self._out_base()
+            path = filedialog.asksaveasfilename(
+                parent=tk, title='Save the images as',
+                initialdir=start if os.path.isdir(start) else None,
+                initialfile=f'acq_{time.strftime("%Y%m%d_%H%M%S")}.ome.tiff',
+                defaultextension='.ome.tiff',
+                filetypes=[('OME-TIFF', '*.ome.tiff'), ('All files', '*.*')])
+            tk.destroy()
+        except Exception as e:
+            self._set_status(f'Save window not available: {e}')
+            return
+        if not path:
+            return
+        path = os.path.normpath(path)
+        if not path.lower().endswith(('.ome.tiff', '.ome.tif')):
+            path = os.path.splitext(path)[0] + '.ome.tiff'
+
+        shade = bool(self.acq_shade_on)
+
+        def _job():
+            try:
+                gains, how = {}, {}
+                if shade:
+                    for ch in images.channels:
+                        got = self._acq_gain_for(ch)
+                        if got is not None:
+                            gains[ch], how[ch] = got
+                    images.info['shading_corrected'] = how
+                else:
+                    images.info.pop('shading_corrected', None)
+                images.save(path, status_cb=self._set_status, gains=gains)
+                self._set_status(
+                    f'{len(images)} images saved to {path}'
+                    + (' with the shading divided out (' + ', '.join(gains)
+                       + ')' if gains else ' as taken'))
+            except Exception as e:
+                self._set_status(f'Saving failed: {e}')
+        self._bg(_job)
 
     def cycle_channel(self):
         """Single-toggle channel skip: advance live view to the next channel
@@ -2741,6 +3657,12 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
         # A measured pixel-to-stage mapping belongs to the previous lens.
         self.img_cal = None
         self._img_cal_ok = False
+        # ... and so do the shading references: those of this lens now.
+        self.shading.set_library(name, self.shading_set)
+        if self.live_flat is not None:
+            self.live_flat.forget()
+        self._refresh_shading_sets()
+        self._refresh_shading_info()
         self.zplan['na'] = None
         ids = self.root.ids if self.root else {}
         if ids:
@@ -2853,13 +3775,16 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
         z = self.lens_work_z.get(name)
         step = self._lens_af_step()
         near = step * self.COARSE_AF_STEPS_EACH_WAY
+        load = self.lens_load_z.get(name, 0.0)
         self.lens_pos_info = (
-            f'{name}: work position '
-            + (f'z = {z:.0f} um' if z is not None else
-               'NOT SET (focus, then press "Work position = here")')
-            + f'. Coarse autofocus steps {step:g} um; "near here" searches '
-              f'{near:g} um each way. Load position: objective fully down, '
-              f'stage centered.')
+            f'{name}: work z = '
+            + (f'{z:.0f} um' if z is not None else
+               'NOT SET (focus, then press "Work = here")')
+            + f', load z = {load:.0f} um'
+            + ('' if name in self.lens_load_z else ' (objective fully down)')
+            + '. Both only raise or lower the objective: X, Y, the light and '
+              f'the camera stay as they are. Coarse autofocus steps {step:g} '
+              f'um; "near here" searches {near:g} um each way.')
 
     def lens_set_work_here(self):
         """Remember the present Z as the work position of this lens."""
@@ -2891,23 +3816,33 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                              f'(z = {z:.0f} um)')
         self._bg(_job)
 
+    def lens_set_load_here(self):
+        """Remember the present Z as the load position of this lens."""
+        name = self.objective_name
+        if not name:
+            self._set_status('Select the objective first')
+            return
+        self.lens_load_z[name] = round(float(self.stage_z_um), 1)
+        self._persist()
+        self._refresh_lens_info()
+        self._set_status(f'{name}: load position = z '
+                         f'{self.lens_load_z[name]:.0f} um (saved for '
+                         f'{self.user_name})')
+
     def lens_goto_load(self):
-        """Objective fully down (confirmed), then the stage to the center:
-        for changing the lens or the plate."""
+        """The objective to the load Z of this lens (fully down when none
+        is saved). Only Z moves: X, Y, the light and the camera stay as
+        they are."""
         if not self.stage_connected or self.worker_busy:
             return
-        self._set_status('Going to the load position: lowering the '
-                         'objective...')
+        name = self.objective_name or 'this lens'
+        z = float(self.lens_load_z.get(self.objective_name, 0.0))
+        self._set_status(f'{name}: lowering to the load position '
+                         f'(z = {z:.0f} um)...')
 
         def _job():
-            ok = self.hw.park()
-            Clock.schedule_once(lambda dt: setattr(self, 'live_channel',
-                                                   'OFF'), 0)
-            self.hw.leds_off()
-            self._set_status(
-                'Load position: objective down, stage centered' if ok else
-                'LOAD POSITION NOT REACHED: the objective could not be '
-                'confirmed down, so the stage was not moved')
+            self.hw.move_z(z)
+            self._set_status(f'{name} at its load position (z = {z:.0f} um)')
         self._bg(_job)
 
     def coarse_af(self, whole: bool = False):
@@ -2956,6 +3891,12 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
     def on_focus_scroll(self, direction: int):
         """Mouse wheel over the live image: focus jog. Default 10 um per
         notch; Shift = 2 um (fine), Ctrl = 100 um (coarse)."""
+        if self.acq_review_on:
+            # The acquired image is shown: the wheel zooms it.
+            viewport = self.root.ids.get('main_camera_viewport')
+            frac = getattr(viewport, 'scroll_frac', (0.5, 0.5))
+            self._review_zoom_by(1.25 if direction > 0 else 0.8, frac)
+            return
         if getattr(self, '_shift_down', False):
             step = 2.0
         elif getattr(self, '_ctrl_down', False):
@@ -3196,7 +4137,8 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
         ('protocol') folder in the Windows folder window."""
         current = {'output': self.output_dir,
                    'spool': self.spool_dir or self.spool_default(),
-                   'zstack': self.zstack_dir or self.output_dir
+                   'zstack': self.zstack_dir or self.output_dir,
+                   'acq': self.acq_autosave_dir or self.output_dir
                    }.get(which, self.protocol_dir)
         try:
             import tkinter
@@ -3209,7 +4151,8 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                 initialdir=current if os.path.isdir(current) else None,
                 title={'output': 'Final destination of the image data',
                        'spool': 'Local folder runs are written to first',
-                       'zstack': 'Folder for z-stacks taken by hand'
+                       'zstack': 'Folder for z-stacks taken by hand',
+                       'acq': 'Folder the images of Start are saved to'
                        }.get(which, 'Folder for autosaved and saved protocols'))
             root.destroy()
         except Exception as e:
@@ -3225,6 +4168,8 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
             self.set_spool_dir(path)
         elif which == 'zstack':
             self.set_zstack_dir(path)
+        elif which == 'acq':
+            self.set_acq_dir(path)
         else:
             self.set_protocol_dir(path)
 
@@ -4672,8 +5617,21 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
         self._refresh_shading_info()
 
     def _refresh_shading_info(self):
+        if self.shading.active_set != self.shading_set or \
+                not self.shading_where:
+            self._refresh_shading_sets()   # (a set was made by a first save)
         ch = self.selected_channel
         info = 'Stored: ' + self.shading.describe(ch)
+        mode = self.live_shading
+        if mode == 'off':
+            live = 'Live: off (raw images)'
+        elif mode == 'auto' and ch in acq.TRANSMITTED_CHANNELS:
+            live = f'Live: {ch} measured from each field by Quark'
+        elif self.shading.has_reference(ch):
+            live = f'Live: {ch} reference divided out'
+        else:
+            live = f'Live: {ch} has no reference, shown raw'
+        info = live + '\n' + info
         zs = None
         try:
             zs = self._shading_planes(ch)
@@ -4689,8 +5647,332 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
         self.shading_info = f'{plan}\n{info}'
 
     def toggle_shading(self, active: bool):
-        self.shading_on = active
-        self.shading.enabled = active
+        self.set_live_shading('reference' if active else 'off')
+
+    LIVE_SHADING_MODES = ('off', 'reference', 'auto')
+    LIVE_SHADING_LABELS = {'off': 'Off (raw images)',
+                           'reference': 'Reference image',
+                           'auto': 'Automatic (Quark, each field)'}
+
+    def live_shading_label(self, mode: str) -> str:
+        return self.LIVE_SHADING_LABELS.get(mode, 'Off (raw images)')
+
+    def set_live_shading(self, label_or_mode: str, quiet: bool = False):
+        """Shading correction of the live image: an option, off unless it
+        is chosen. 'reference' divides each colour's stored reference out;
+        'auto' has Quark measure each transmitted-light field from itself
+        (fluorescence colours: their reference, if they have one)."""
+        mode = {v: k for k, v in self.LIVE_SHADING_LABELS.items()}.get(
+            label_or_mode, label_or_mode)
+        if mode not in self.LIVE_SHADING_MODES:
+            return
+        changed = mode != self.live_shading
+        self.live_shading = mode
+        self.shading_on = mode == 'reference'
+        self.shading.enabled = self.shading_on
+        if mode == 'auto':
+            import quark_stitch
+            if not quark_stitch.available():
+                self.live_shading = 'off'
+                self.shading_on = self.shading.enabled = False
+                if not quiet:
+                    self._set_status('Automatic shading needs Quark: '
+                                     + quark_stitch.why_unavailable())
+                return
+            if self.live_flat is None:
+                self.live_flat = live_shading.LiveFlatField()
+        elif self.live_flat is not None:
+            self.live_flat.forget()
+        if changed and not quiet:
+            self._persist()
+            self._set_status({
+                'off': 'Live shading correction off: images as the camera '
+                       'gives them',
+                'reference': 'Live shading correction: each colour\'s '
+                             'reference image is divided out',
+                'auto': 'Live shading correction: Quark measures each '
+                        'transmitted-light field (BF, PC, DF) from itself; '
+                        'fluorescence colours use their reference image'}[mode])
+        self._refresh_shading_info()
+
+    def _live_correct(self, frame, ch: str):
+        """The live frame with the live shading correction chosen (none by
+        default)."""
+        mode = self.live_shading
+        if mode == 'off' or frame is None:
+            return frame
+        if mode == 'auto' and ch in acq.TRANSMITTED_CHANNELS \
+                and self.live_flat is not None:
+            if not self.worker_busy:
+                fov = max(self._fov_um())
+                self.live_flat.offer(frame, ch, (self.stage_x_um,
+                                                 self.stage_y_um,
+                                                 self.stage_z_um, fov))
+            return self.live_flat.apply(frame, ch)
+        if self.shading.has_reference(ch):
+            return self.shading.apply(frame, ch, self.stage_z_um)
+        return frame
+
+    def _shading_for_jobs(self):
+        """What a tile scan, live z-stack or the map's spiral divides out of
+        its frames: the stored references when the live correction is on
+        (in 'auto', Quark's stitch measures the shading of a tile scan from
+        the tiles themselves)."""
+        return self.shading if self.live_shading != 'off' else None
+
+    def open_shading_tool(self):
+        """The shading corrector window (shading_tool.py)."""
+        import shading_tool
+        shading_tool.open_shading_tool(self)
+
+    def shading_reference_colours(self):
+        return list(CHANNELS)
+
+    def keep_shading_reference(self, ch: str, gain, note: str):
+        """A gain map from the shading corrector as ``ch``'s reference,
+        divided out of everything from now on (the live correction is set
+        to Reference image if it was off; protocol runs use it with
+        "Reference image")."""
+        self.shading.set_measured(ch, gain, note)
+        if self.live_flat is not None:
+            self.live_flat.forget(ch)
+        if self.live_shading == 'off':
+            self.set_live_shading('reference', quiet=True)
+        self._persist()
+        self._refresh_shading_info()
+        self._set_status(f'Shading reference of {ch}: {note}')
+
+    def correct_folder_with_model(self, folder: str, kind: str, marks,
+                                  fixed_gain, centre_first: bool = False):
+        """Corrected copies of a folder's images with a shading model
+        (shading_models.correct_folder), in the background."""
+        import shading_models
+
+        def _job():
+            try:
+                rec = shading_models.correct_folder(
+                    folder, kind, marks, fixed_gain,
+                    centre_from_first_mark=centre_first,
+                    status_cb=self._set_status,
+                    should_stop=self.worker.cancel.is_set)
+                files = rec['files']
+                if files:
+                    b = sorted(v['uneven_before'] for v in files.values())
+                    a = sorted(v['uneven_after'] for v in files.values())
+                    said = (f'background unevenness {b[len(b) // 2] * 100:.1f} % '
+                            f'-> {a[len(a) // 2] * 100:.1f} % (typical)')
+                else:
+                    said = 'no images corrected'
+                self._set_status(
+                    f'Shading-corrected copies of {len(files)} images in '
+                    f"{rec['out_dir']}: {said}"
+                    + (f"; {len(rec['skipped'])} skipped (see shading.json)"
+                       if rec['skipped'] else '')
+                    + ('; STOPPED' if rec.get('stopped') else ''))
+            except Exception as e:
+                self._set_status(f'Correcting the folder failed: {e}')
+        self._bg(_job, busy_job=True)
+
+    GENERAL_SET_LABEL = 'General (all users)'
+
+    def _refresh_shading_sets(self):
+        """The list of reference sets for the lens in use, and where a new
+        reference will be saved."""
+        sh = self.shading
+        self.shading_set = sh.active_set
+        self.shading_set_labels = [self.GENERAL_SET_LABEL] + sh.user_sets()
+        lens = self.objective_name or 'no lens selected'
+        if sh.active_set:
+            where = (f'New references are saved to your set '
+                     f'"{sh.active_set}" ({lens}). Colours without one in '
+                     f'it use the general reference.')
+        elif sh.can_write_general():
+            where = (f'New references are saved as the GENERAL ones of '
+                     f'{lens}, for all users. For a sample of your own, make '
+                     f'a set below.')
+        else:
+            where = (f'The general references of {lens} are set by the '
+                     f'administrator. Yours go to a set of your own: make '
+                     f'one below (else "my references" is used).')
+        self.shading_where = where
+
+    def shading_set_label(self, name: str) -> str:
+        return name or self.GENERAL_SET_LABEL
+
+    def set_shading_set(self, label: str):
+        """Choose the user's own reference set, or the general references
+        only."""
+        name = '' if label == self.GENERAL_SET_LABEL else label
+        if name == self.shading.active_set:
+            return
+        self.shading.set_library(active_set=name)
+        if self.live_flat is not None:
+            self.live_flat.forget()
+        self._refresh_shading_sets()
+        self._refresh_shading_info()
+        self._persist()
+        self._set_status('Shading references: ' + (
+            f'your set "{name}" over the general ones' if name
+            else 'the general ones of this lens'))
+
+    def new_shading_set(self, name: str):
+        name = (name or '').strip()
+        if not name:
+            self._set_status('Type a name for the set first (the sample, '
+                             'the dish, ...)')
+            return
+        made = self.shading.new_set(name)
+        self._refresh_shading_sets()
+        self._refresh_shading_info()
+        self._persist()
+        self._set_status(f'Your reference set "{made}" for '
+                         f'{self.objective_name or "this lens"}: references '
+                         f'you take now are saved in it')
+
+    def delete_shading_set(self):
+        name = self.shading.active_set
+        if not name:
+            self._set_status('Choose one of your own sets to delete (the '
+                             'general references are not a set)')
+            return
+        self.shading.delete_set(name)
+        self._refresh_shading_sets()
+        self._refresh_shading_info()
+        self._persist()
+        self._set_status(f'Your reference set "{name}" deleted; the general '
+                         f'references are in use')
+
+    def shading_clear(self):
+        """Forget the selected colour's shading reference (the one in use:
+        your own, or the general one for the account that sets those)."""
+        ch = self.selected_channel
+        if not self.shading.has_reference(ch):
+            self._set_status(f'{ch} has no shading reference for this lens')
+            return
+        src = self.shading.origin.get(ch, 'general')
+        if src == 'general' and not self.shading.can_write_general():
+            self._set_status(f'The general reference of {ch} is set by the '
+                             f'administrator. Take your own in a set of '
+                             f'yours: it is used instead.')
+            return
+        self.shading.clear(ch)
+        self._refresh_shading_sets()
+        self._refresh_shading_info()
+        self._set_status(
+            f'Shading reference of {ch} removed ('
+            + ('general' if src == 'general' else f'your set "{src}"') + ')'
+            + ('; the general one is in use again'
+               if src != 'general' and self.shading.has_reference(ch) else ''))
+
+    SHADING_HERE_GRID = 3          # fields a side around the stage
+    SHADING_HERE_STEP = 0.6        # apart, as a part of the field of view
+
+    def shading_measure_here(self):
+        """Measure the selected colour's shading with no empty field: the
+        stage visits a 3 x 3 pattern of fields around where it is (0.6 of a
+        field apart, so neighbours overlap by 40 %) and goes back. Where two
+        fields overlap, the same place of the sample is seen at two places
+        in the field: the ratio of its brightness is the ratio of the light
+        there, and all the overlaps together give the light over the whole
+        field (shading_models.from_overlaps). When the overlaps cannot be
+        matched, Quark finds the illumination the fields share instead
+        (flat_field_from_tiles). The map is kept as the colour's reference.
+        Works for every colour, fluorescence too."""
+        import quark_stitch
+        import shading_models
+        ch = self.selected_channel
+        if ch not in CHANNELS:
+            self._set_status('Shading is measured for the imaged colours: '
+                             'select one in Channel settings')
+            return
+        if not (self.stage_connected and self.camera_connected):
+            self._set_status('Measuring the shading needs stage + camera')
+            return
+        if self.worker_busy:
+            self._set_status('Busy: another acquisition is running')
+            return
+        n = int(self.SHADING_HERE_GRID)
+        A = self._img_cal_matrix(True)
+        fx, fy = (self.SHADING_HERE_STEP * v for v in self._fov_um())
+        x0, y0, _ = self._stage_here()
+        offsets = [((i - (n - 1) / 2.0) * fx, (j - (n - 1) / 2.0) * fy)
+                   for j in range(n) for i in range(n)]
+        was_lit = self.live_channel in LIVE_CHANNELS
+        cancel = self.worker.cancel
+
+        def _job():
+            tiles, where = [], []
+            try:
+                self.hw.set_channel(ch, self._cs(ch))
+                for k, (dx, dy) in enumerate(offsets):
+                    if cancel.is_set():
+                        break
+                    self._set_status(f'Measuring the shading of {ch}: field '
+                                     f'{k + 1} of {len(offsets)}...')
+                    self.hw.move_xy(x0 + dx, y0 + dy)
+                    f = self.hw.grab_settled(settle_s=0.2)
+                    if f is not None and f.ndim == 2:
+                        tiles.append(f)
+                        where.append((dx, dy))
+            finally:
+                self.hw.move_xy(x0, y0)
+                if not was_lit:
+                    self.hw.leds_off()
+            if cancel.is_set():
+                self._set_status(f'Measuring the shading of {ch}: stopped')
+                return
+            if len(tiles) < 4:
+                self._set_status(f'Measuring the shading of {ch} FAILED: '
+                                 f'only {len(tiles)} fields from the camera')
+                return
+            self._set_status(f'Measuring the shading of {ch}: matching the '
+                             f'overlaps of {len(tiles)} fields...')
+            gain, said, why_not = None, '', ''
+            try:
+                shifts = {}
+                for i in range(len(tiles)):
+                    for j in range(i + 1, len(tiles)):
+                        d_um = np.subtract(where[j], where[i])
+                        pred = None if A is None else tuple(A @ d_um)
+                        got = shading_models.pair_shift(tiles[i], tiles[j], pred)
+                        if got is not None:
+                            shifts[(i, j)] = got[:2]
+                model = shading_models.from_overlaps(tiles, shifts)
+                gain = shading_models.gain(model,
+                                           shading_models.reduce(tiles[0]).shape)
+                said = (f'measured from the overlaps of {len(tiles)} fields '
+                        f"({model['pairs']} pairs, fit to "
+                        f"{model['residual'] * 100:.1f} %)")
+            except Exception as e:
+                why_not = f'overlaps not usable ({e})'
+            if gain is None and quark_stitch.available():
+                try:
+                    gain, info = quark_stitch.flat_field_from_tiles(tiles)
+                    said = (quark_stitch.describe_shading(info)
+                            + f' ({why_not})')
+                except Exception as e:
+                    why_not += f'; Quark: {e}'
+            if gain is None:
+                self._set_status(f'Shading of {ch} could not be measured '
+                                 f'here: {why_not}. Try a place with more '
+                                 f'to see in the field.')
+                return
+            note = (said + f', {len(tiles)} fields around x {x0 / 1000:.2f}, '
+                    f'y {y0 / 1000:.2f} mm ({self.objective_name or "lens?"})')
+            self.shading.set_measured(ch, gain, note)
+            if self.live_flat is not None:
+                self.live_flat.forget(ch)
+
+            def _done(dt):
+                if self.live_shading == 'off':
+                    self.set_live_shading('reference', quiet=True)
+                    self._persist()
+                self._refresh_shading_info()
+            Clock.schedule_once(_done, 0)
+            self._set_status(f'Shading of {ch} {note}; now divided out of the '
+                             f'live image (Shading correction: '
+                             f'{self.live_shading_label("reference")})')
+        self._bg(_job, busy_job=True)
 
     # ------------------------------------------------------- acquisitions
 
@@ -4726,7 +6008,7 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
             return
         rows, cols, overlap = self._tile_params()
         fov_x, fov_y = self._fov_um()
-        cx, cy = self.stage_x_um, self.stage_y_um
+        cx, cy, _ = self._stage_here()
         stitch = True
         total = None
         if pattern == 'spiral':
@@ -4745,7 +6027,7 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
         def _job():
             acq.run_tile_scan(self.hw, positions, self.channel_settings,
                               self.surface if use_surface else None,
-                              self.shading if self.shading_on else None,
+                              self._shading_for_jobs(),
                               self.effective_um_per_px(), out_dir,
                               self.worker.cancel, status_cb=self._set_status,
                               use_channel_z_offsets=self.use_z_offsets_on,
@@ -4786,12 +6068,12 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                              'colours to scan (top of the left column)')
             return
         fov_x, fov_y = self._fov_um()
-        cx, cy, z0 = self.stage_x_um, self.stage_y_um, self.stage_z_um
+        cx, cy, z0 = self._stage_here()
         positions = acq.spiral_positions_unbounded(
             cx, cy, fov_x, fov_y, overlap_pct=self.OVERVIEW_OVERLAP_PCT)
         surface = (self.surface if self.use_surface_on
                    and self.surface.current_z is not None else None)
-        shading = self.shading if self.shading_on else None
+        shading = self._shading_for_jobs()
         offsets = self.use_z_offsets_on
         settings = self.channel_settings
         limit = int(plate.MAX_SNAPSHOTS)
@@ -4953,7 +6235,8 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                     said.append(f'{ch}: {note}')
                 Clock.schedule_once(lambda dt: self._refresh_shading_info(), 0)
                 self._set_status('Shading ' + '; '.join(said)
-                                 + ('' if self.shading_on else ' | switch Shading ON to use it'))
+                                 + ('' if self.live_shading != 'off' else
+                                    ' | choose Shading correction: Reference image to see it live'))
             except Exception as e:
                 self._set_status(f'Shading from folder failed: {e}')
         self._bg(_job)
@@ -5407,7 +6690,7 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
         def _job():
             self._set_status(said)
             acq.run_z_planes(self.hw, self.channel_settings, channels,
-                             planes, self.shading if self.shading_on else None,
+                             planes, self._shading_for_jobs(),
                              out_dir, self.worker.cancel,
                              status_cb=self._set_status, return_z_um=back,
                              order=order, save_format=self.save_format,
@@ -6295,6 +7578,15 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
             'zman_step': self.zman_step_text,
             'map_mirror': bool(self.map_flip_x),
             'lens_work_z': self.lens_work_z,
+            'lens_load_z': self.lens_load_z,
+            'live_shading': self.live_shading,
+            'shading_set': self.shading_set,
+            'acq': {'z_on': bool(self.acq_use_z),
+                    'tiles_on': bool(self.acq_use_tiles),
+                    'times': self.acq_times_text,
+                    'interval': self.acq_interval_text,
+                    'autosave': bool(self.acq_autosave_on),
+                    'dir': self.acq_autosave_dir},
             'work_at_start_on': bool(self.work_at_start_on),
             'protocol_optin_v2': True,
             'no_plate_on': self.no_plate_on,
@@ -6372,6 +7664,24 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                 for k, v in (d.get('lens_work_z') or {}).items()}
         except (TypeError, ValueError):
             self.lens_work_z = {}
+        try:
+            self.lens_load_z = {
+                str(k): min(max(float(v), 0.0), self.Z_TRAVEL_UM)
+                for k, v in (d.get('lens_load_z') or {}).items()}
+        except (TypeError, ValueError):
+            self.lens_load_z = {}
+        self.shading_set = str(d.get('shading_set', '') or '')
+        if d.get('live_shading') in self.LIVE_SHADING_MODES:
+            self.set_live_shading(d['live_shading'], quiet=True)
+        a = d.get('acq') or {}
+        if isinstance(a, dict):
+            # (A new key: the switches saved before 2026-12-10 started off.)
+            self.acq_use_z = bool(a.get('z_on', True))
+            self.acq_use_tiles = bool(a.get('tiles_on', True))
+            self.acq_times_text = str(a.get('times', '1'))
+            self.acq_interval_text = str(a.get('interval', '0'))
+            self.acq_autosave_on = bool(a.get('autosave', False))
+            self.acq_autosave_dir = str(a.get('dir', '') or '')
         try:
             self.channel_settings = acq.channel_settings_from_dict(
                 d.get('channel_settings', {}))
@@ -6470,7 +7780,10 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
             except Exception:
                 pass
         self._keep_last_session()
-        self.shading.load_all()
+        # The shading references of the lens that is selected, with the
+        # user's own set over the general ones.
+        self.shading.set_library(self.objective_name, self.shading_set)
+        self._refresh_shading_sets()
         self.af_config.channel = AF_CHANNEL
         self.surface.anchor_channel = AF_CHANNEL
         self._refresh_channel_marks()   # the Autofocus channel's spinners
@@ -6520,14 +7833,15 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
             self.hw.leds_off()
         except Exception:
             pass
-        parked = False
+        parked = bool(getattr(self, '_parked_early', False))
         if self.stage_connected:
-            print('[LumaViewPro] Parking: lowering the objective and '
-                  'centering the stage...', flush=True)
-            try:
-                parked = self.hw.park()
-            except Exception:
-                pass
+            if not parked:      # (else done while the closing notice showed)
+                print('[LumaViewPro] Parking: lowering the objective and '
+                      'centering the stage...', flush=True)
+                try:
+                    parked = self.hw.park()
+                except Exception:
+                    pass
             if parked:
                 # Tell the park guard there is nothing left for it to do.
                 try:

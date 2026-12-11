@@ -88,8 +88,14 @@ def dir_writable(path: str) -> bool:
 # place (the simulator points it at its own copy of the data folder).
 SETTINGS_PATH = os.environ.get('LUMAVIEW_SETTINGS') or \
     os.path.join(user_data_dir(), 'settings.json')
+# The GENERAL shading references of the microscope, one folder per lens:
+# set by the account that may write to the program folder (the
+# administrator of the microscope), read by everyone.
 SHADING_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                            'data', 'shading')
+# Every account's OWN reference sets (for a sample, a dish, ...), per lens:
+# <this>/<lens>/<set name>/. They come before the general ones.
+USER_SHADING_DIR = os.path.join(user_data_dir(), 'shading')
 
 
 def _pixel_format_bits(pixel_format: str) -> int:
@@ -1530,6 +1536,11 @@ class ShadingCorrector:
         self._cache: dict[str, tuple[tuple, np.ndarray]] = {}
         # Where a channel's map came from when it was measured from images.
         self.notes: dict[str, str] = {}
+        # The library: the general references of the lens in use, and on
+        # top of them the user's own set that is chosen ('' = none).
+        self.lens = ''
+        self.active_set = ''
+        self.origin: dict[str, str] = {}    # channel -> 'general' or the set
 
     # ------------------------------------------------------------ capture
 
@@ -1639,6 +1650,24 @@ class ShadingCorrector:
                                  max(int(round(h / f)), 1)),
                           interpolation=cv2.INTER_AREA)
 
+    def clear(self, channel: str) -> bool:
+        """Forget ``channel``'s reference (single map, stack and note), on
+        disk too: the one in use, the user's own or the general one. A
+        general reference can only be removed by the account that may
+        write there (False when it could not be). The general one comes
+        back into use when the user's own is removed."""
+        where = self._dir_of(self.origin.get(channel, 'general'))
+        removed = True
+        for path in self._paths(channel, where) + (
+                os.path.join(where, f'{channel}.txt'),):
+            try:
+                if os.path.exists(path):
+                    os.remove(path)
+            except OSError:
+                removed = False
+        self.load_all()
+        return removed
+
     # -------------------------------------------------------------- query
 
     def has_reference(self, channel: str) -> bool:
@@ -1648,14 +1677,18 @@ class ShadingCorrector:
         return channel in self.stacks
 
     def describe(self, channel: str) -> str:
+        src = self.origin.get(channel, 'general')
+        tag = ('general reference' if src == 'general'
+               else f'your set "{src}"')
         if channel in self.stacks:
             zs = self.stacks[channel][0]
-            return (f'{channel}: Z-stack, {len(zs)} planes '
+            return (f'{channel} ({tag}): Z-stack, {len(zs)} planes '
                     f'{zs[0]:.0f}-{zs[-1]:.0f} um')
         if channel in self.references:
             note = self.notes.get(channel)
-            return f'{channel}: {note}' if note else f'{channel}: single plane'
-        return f'{channel}: none'
+            return (f'{channel} ({tag}): {note}' if note
+                    else f'{channel} ({tag}): single plane')
+        return f'{channel}: none for this lens'
 
     def gain_at(self, channel: str, z_um: float | None = None
                 ) -> np.ndarray | None:
@@ -1711,17 +1744,120 @@ class ShadingCorrector:
 
     # -------------------------------------------------------- persistence
 
-    def _paths(self, channel: str) -> tuple[str, str]:
-        return (os.path.join(SHADING_DIR, f'{channel}.npy'),
-                os.path.join(SHADING_DIR, f'{channel}_zstack.npz'))
+    # ---- where references are kept: general (per lens) and the user's sets
+
+    @staticmethod
+    def folder_name(name: str) -> str:
+        """A lens or set name as a folder name."""
+        import re
+        text = re.sub(r'[^A-Za-z0-9._ +-]+', '_', str(name or '')).strip(' .')
+        return text or 'no lens'
+
+    def general_dir(self) -> str:
+        return os.path.join(SHADING_DIR, self.folder_name(self.lens))
+
+    def user_dir(self, set_name: str | None = None) -> str:
+        base = os.path.join(USER_SHADING_DIR, self.folder_name(self.lens))
+        name = self.active_set if set_name is None else set_name
+        return os.path.join(base, self.folder_name(name)) if name else base
+
+    def _dir_of(self, origin: str) -> str:
+        return self.general_dir() if origin == 'general' \
+            else self.user_dir(origin)
+
+    def can_write_general(self) -> bool:
+        """Whether this account sets the general references (it may write
+        to the program's data folder)."""
+        return dir_writable(SHADING_DIR)
+
+    def save_target(self) -> str:
+        """Where a new reference goes: the user's own set when one is
+        chosen, else 'general' for the account that may set those, else a
+        set of the user's own named 'my references' (made and chosen)."""
+        if self.active_set:
+            return self.active_set
+        if self.can_write_general():
+            return 'general'
+        self.active_set = 'my references'
+        return self.active_set
+
+    def user_sets(self) -> list[str]:
+        """The user's own sets for the lens in use."""
+        base = self.user_dir('')
+        try:
+            return sorted(d for d in os.listdir(base)
+                          if os.path.isdir(os.path.join(base, d)))
+        except OSError:
+            return []
+
+    def set_library(self, lens: str | None = None,
+                    active_set: str | None = None) -> None:
+        """Change the lens in use and / or the user's set that is chosen
+        ('' = the general references only), and load what belongs to them."""
+        if lens is not None:
+            self.lens = str(lens or '')
+        if active_set is not None:
+            self.active_set = self.folder_name(active_set) if active_set else ''
+        self._adopt_old_files()
+        self.load_all()
+
+    def new_set(self, name: str) -> str:
+        """Make (and choose) a set of the user's own; returns its name."""
+        name = self.folder_name(name)
+        os.makedirs(self.user_dir(name), exist_ok=True)
+        self.set_library(active_set=name)
+        return name
+
+    def delete_set(self, name: str) -> bool:
+        import shutil
+        path = self.user_dir(self.folder_name(name))
+        if not name or not os.path.isdir(path):
+            return False
+        shutil.rmtree(path, ignore_errors=True)
+        if self.active_set == self.folder_name(name):
+            self.active_set = ''
+        self.load_all()
+        return True
+
+    def _adopt_old_files(self) -> None:
+        """References from before there was a folder per lens lay directly
+        in data/shading: they become the general references of the lens
+        in use when they are first met (by the account that may write
+        there)."""
+        if not self.lens:
+            return
+        try:
+            old = [f for f in os.listdir(SHADING_DIR)
+                   if os.path.isfile(os.path.join(SHADING_DIR, f))
+                   and f.lower().endswith(('.npy', '.npz', '.txt'))]
+            if not old:
+                return
+            os.makedirs(self.general_dir(), exist_ok=True)
+            for f in old:
+                target = os.path.join(self.general_dir(), f)
+                if not os.path.exists(target):
+                    os.replace(os.path.join(SHADING_DIR, f), target)
+        except OSError:
+            pass
+
+    def _paths(self, channel: str, where: str | None = None
+               ) -> tuple[str, str]:
+        where = where or self._dir_of(self.origin.get(channel, 'general'))
+        return (os.path.join(where, f'{channel}.npy'),
+                os.path.join(where, f'{channel}_zstack.npz'))
 
     def _drop_stack(self, channel: str) -> None:
         self.stacks.pop(channel, None)
 
     def _save(self, channel: str) -> None:
-        single, stack = self._paths(channel)
+        """Write ``channel``'s reference (just captured or measured) to
+        where new references go (``save_target``)."""
+        target = self.save_target()
+        self.origin[channel] = target
+        where = self._dir_of(target)
+        single, stack = self._paths(channel, where)
         try:
-            os.makedirs(SHADING_DIR, exist_ok=True)
+            os.makedirs(where, exist_ok=True)
             if channel in self.stacks:
                 zs, maps = self.stacks[channel]
                 np.savez_compressed(stack, zs=zs, maps=maps)
@@ -1731,7 +1867,7 @@ class ShadingCorrector:
                 np.save(single, self.references[channel])
                 if os.path.exists(stack):
                     os.remove(stack)
-            note_path = os.path.join(SHADING_DIR, f'{channel}.txt')
+            note_path = os.path.join(where, f'{channel}.txt')
             if self.notes.get(channel):
                 with open(note_path, 'w', encoding='utf-8') as f:
                     f.write(self.notes[channel])
@@ -1740,22 +1876,39 @@ class ShadingCorrector:
         except Exception:
             pass
 
-    def load_all(self) -> None:
+    def _load_from(self, where: str, origin: str) -> None:
         for ch in CHANNELS:
-            single, stack = self._paths(ch)
+            single, stack = self._paths(ch, where)
             try:
                 if os.path.exists(stack):
                     with np.load(stack) as d:
                         self.stacks[ch] = (d['zs'].astype(np.float64),
                                            d['maps'].astype(np.float32))
+                    self.references.pop(ch, None)
                 elif os.path.exists(single):
                     self.references[ch] = np.load(single)
-                    note_path = os.path.join(SHADING_DIR, f'{ch}.txt')
-                    if os.path.exists(note_path):
-                        with open(note_path, encoding='utf-8') as f:
-                            self.notes[ch] = f.read().strip()
+                    self.stacks.pop(ch, None)
+                else:
+                    continue
+                self.origin[ch] = origin
+                self.notes.pop(ch, None)
+                note_path = os.path.join(where, f'{ch}.txt')
+                if os.path.exists(note_path):
+                    with open(note_path, encoding='utf-8') as f:
+                        self.notes[ch] = f.read().strip()
             except Exception:
                 pass
+
+    def load_all(self) -> None:
+        """The references of the lens in use: the general ones, and over
+        them those of the user's set that is chosen."""
+        self.references.clear()
+        self.stacks.clear()
+        self.notes.clear()
+        self.origin.clear()
+        self._load_from(self.general_dir(), 'general')
+        if self.active_set:
+            self._load_from(self.user_dir(), self.active_set)
         self._cache.clear()
 
 
@@ -1817,27 +1970,30 @@ def spiral_positions_unbounded(center_x: float, center_y: float,
     """
     sx = fov_x_um * (1.0 - overlap_pct / 100.0)
     sy = fov_y_um * (1.0 - overlap_pct / 100.0)
+    # The first field is where the stage is, and every field after it is
+    # the neighbour of the one before (right 1, down 1, left 2, up 2,
+    # right 3, ...): no jump at the start or between rings.
     if in_stage_bounds(center_x, center_y):
         yield (center_x, center_y)
-    ring = 1
+    gx = gy = 0
+    turns = ((1, 0), (0, 1), (-1, 0), (0, -1))
+    run, turn, quiet = 1, 0, 0
     while True:
-        pts = []
-        for c in range(-ring, ring + 1):                       # top edge
-            pts.append((center_x + c * sx, center_y - ring * sy))
-        for r in range(-ring + 1, ring):                        # right edge
-            pts.append((center_x + ring * sx, center_y + r * sy))
-        for c in range(ring, -ring - 1, -1):                    # bottom edge
-            pts.append((center_x + c * sx, center_y + ring * sy))
-        for r in range(ring - 1, -ring, -1):                    # left edge
-            pts.append((center_x - ring * sx, center_y + r * sy))
-        emitted = 0
-        for p in pts:
-            if in_stage_bounds(*p):
-                emitted += 1
-                yield p
-        if emitted == 0:
-            return   # whole ring out of bounds: physical edge reached
-        ring += 1
+        for _ in range(2):
+            dx, dy = turns[turn % 4]
+            emitted = 0
+            for _ in range(run):
+                gx += dx
+                gy += dy
+                p = (center_x + gx * sx, center_y + gy * sy)
+                if in_stage_bounds(*p):
+                    emitted += 1
+                    yield p
+            turn += 1
+            quiet = 0 if emitted else quiet + 1
+            if quiet >= 4:
+                return   # a whole turn out of bounds: physical edge reached
+        run += 1
 
 
 TRANSMITTED_CHANNELS = ('BF', 'PC', 'DF')

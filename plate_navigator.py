@@ -317,13 +317,19 @@ class ZoomPanCameraWidget(Image):
         self.canvas.after.clear()
         x, y, w, h = self._display_rect()
         if self.show_crosshair:
-            cx, cy = x + w / 2.0, y + h / 2.0
+            # The middle of the whole frame (the optical axis), also when
+            # only a region of it is shown; circles of 5 and 15 % of it.
+            cx, cy = self._frac_to_widget(0.5, 0.5)
+            vx0, vy0, vx1, vy1 = self.roi_view
+            full = min(w / max(vx1 - vx0, 1e-9), h / max(vy1 - vy0, 1e-9))
             with self.canvas.after:
                 Color(0.1, 1.0, 0.3, 0.9)
-                Line(points=[x, cy, x + w, cy], width=1.0)
-                Line(points=[cx, y, cx, y + h], width=1.0)
-                Line(circle=(cx, cy, min(w, h) * 0.05), width=1.0)
-                Line(circle=(cx, cy, min(w, h) * 0.15), width=1.0)
+                if y <= cy <= y + h:
+                    Line(points=[x, cy, x + w, cy], width=1.0)
+                if x <= cx <= x + w:
+                    Line(points=[cx, y, cx, y + h], width=1.0)
+                Line(circle=(cx, cy, full * 0.05), width=1.0)
+                Line(circle=(cx, cy, full * 0.15), width=1.0)
         # The region of interest: its outline, and its rectangle (what is
         # kept) when the outline is not that rectangle itself.
         region = self.roi_region
@@ -476,6 +482,12 @@ class ZoomPanCameraWidget(Image):
         if self.collide_point(*touch.pos):
             # Mouse wheel over the image = fine focus (Z).
             if getattr(touch, 'button', '') in ('scrollup', 'scrolldown'):
+                # Where in the picture the mouse is (fractions, y down):
+                # for a view that zooms about it.
+                x, y, w, h = self._display_rect()
+                self.scroll_frac = (
+                    min(max((touch.x - x) / max(w, 1e-9), 0.0), 1.0),
+                    min(max(1.0 - (touch.y - y) / max(h, 1e-9), 0.0), 1.0))
                 if self.on_focus_scroll:
                     self.on_focus_scroll(1 if touch.button == 'scrolldown' else -1)
                 return True
@@ -530,6 +542,9 @@ class WellPlateMapWidget(Widget):
     # wells, positions and the live image all go through the same
     # mapping, so every click still lands on what is drawn there.
     flip_x = BooleanProperty(False)
+    # The crosshair of the camera view, drawn on the field of view
+    # outline: through its middle, along its own sides.
+    show_crosshair = BooleanProperty(False)
     captures_scroll = True
     MAX_ZOOM = 400.0
     ZOOM_STEP = 1.25
@@ -571,6 +586,7 @@ class WellPlateMapWidget(Widget):
         self.view_center_mm: tuple[float, float] | None = None
         self.live_texture = None
         self.live_corners_mm: list[tuple[float, float]] | None = None
+        self.field_corners_mm: list[tuple[float, float]] | None = None
         self.snapshots: list[dict] = []
         self.on_point_double_click = None  # callable(x_mm, y_mm, well|None)
         # A double-click on the live image drawn on the map, at any zoom:
@@ -591,7 +607,7 @@ class WellPlateMapWidget(Widget):
         self._pending_point = None
         self._pan: dict | None = None
         self.bind(pos=self.redraw, size=self.redraw, zoom=self.redraw,
-                  flip_x=self.redraw)
+                  flip_x=self.redraw, show_crosshair=self.redraw)
 
     @property
     def captures_drag(self) -> bool:
@@ -763,6 +779,34 @@ class WellPlateMapWidget(Widget):
         self.live_texture = texture
         self.live_corners_mm = [(lw.a1_offset_x + x, lw.a1_offset_y + y)
                                 for x, y in corners_rel_mm]
+
+    def set_field_corners(self, corners_rel_mm):
+        """The corners of the whole field of view (top-left, top-right,
+        bottom-right, bottom-left, relative to the A1 center), for the
+        crosshair; None when there is no image. Does not redraw."""
+        if not corners_rel_mm:
+            self.field_corners_mm = None
+            return
+        lw = self._lw()
+        self.field_corners_mm = [(lw.a1_offset_x + x, lw.a1_offset_y + y)
+                                 for x, y in corners_rel_mm]
+
+    @staticmethod
+    def crosshair_lines(corners):
+        """The crosshair of a field drawn with these screen corners (TL, TR,
+        BR, BL): (horizontal line, vertical line, centre, side) - the lines
+        join the middles of opposite sides, so they follow the image's own
+        axes and cross at its centre."""
+        tl, tr, br, bl = corners
+
+        def mid(a, b):
+            return ((a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0)
+        left, right, top, bottom = mid(tl, bl), mid(tr, br), mid(tl, tr), mid(bl, br)
+        cx = (tl[0] + tr[0] + br[0] + bl[0]) / 4.0
+        cy = (tl[1] + tr[1] + br[1] + bl[1]) / 4.0
+        side = min(math.hypot(tr[0] - tl[0], tr[1] - tl[1]),
+                   math.hypot(bl[0] - tl[0], bl[1] - tl[1]))
+        return [*left, *right], [*top, *bottom], (cx, cy), side
 
     @staticmethod
     def selected_line_width(well_radius_px: float) -> float:
@@ -1082,6 +1126,21 @@ class WellPlateMapWidget(Widget):
                 else:
                     Line(points=[sx - 5, sy, sx + 5, sy], width=1.0)
                     Line(points=[sx, sy - 5, sx, sy + 5], width=1.0)
+            if self.show_crosshair:
+                # As on the camera view: two lines through the middle of
+                # the field and circles of 5 and 15 % of it.
+                Color(0.1, 1.0, 0.3, 0.9)
+                if self.field_corners_mm:
+                    h_line, v_line, (cx, cy), side = self.crosshair_lines(
+                        [self._mm_to_screen(*p) for p in self.field_corners_mm])
+                    Line(points=h_line, width=1.0)
+                    Line(points=v_line, width=1.0)
+                    Line(circle=(cx, cy, side * 0.05), width=1.0)
+                    Line(circle=(cx, cy, side * 0.15), width=1.0)
+                elif self.marker_plate_mm is not None:
+                    sx, sy = self._mm_to_screen(*self.marker_plate_mm)
+                    Line(points=[sx - 20, sy, sx + 20, sy], width=1.0)
+                    Line(points=[sx, sy - 20, sx, sy + 20], width=1.0)
             # Calibration target marker
             # (never out of sight: outside the view it is drawn at the rim
             # with an arrow toward where it is; a dark edge keeps it

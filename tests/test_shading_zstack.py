@@ -112,10 +112,12 @@ def test_mean_brightness_is_preserved(shading):
 def test_stack_persists_and_replaces_a_single_reference(shading, tmp_path):
     scope = _FlatFieldScope()
     assert shading.capture_reference(scope, 'PC', n_frames=1)
-    assert (tmp_path / 'PC.npy').exists()
+    # (references lie in a folder per lens: 'no lens' when none is set)
+    where = tmp_path / 'no lens'
+    assert (where / 'PC.npy').exists()
     assert _capture(shading, scope)
-    assert not (tmp_path / 'PC.npy').exists()
-    assert (tmp_path / 'PC_zstack.npz').exists()
+    assert not (where / 'PC.npy').exists()
+    assert (where / 'PC_zstack.npz').exists()
 
     fresh = acq.ShadingCorrector()
     fresh.load_all()
@@ -126,7 +128,7 @@ def test_stack_persists_and_replaces_a_single_reference(shading, tmp_path):
     # ...and a single capture replaces the stack again.
     assert fresh.capture_reference(scope, 'PC', n_frames=1)
     assert not fresh.has_stack('PC')
-    assert not (tmp_path / 'PC_zstack.npz').exists()
+    assert not (where / 'PC_zstack.npz').exists()
 
 
 def test_a_canceled_capture_keeps_the_old_reference(shading):
