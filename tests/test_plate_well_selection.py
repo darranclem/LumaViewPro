@@ -164,13 +164,17 @@ def test_ctrl_wheel_zooms_and_never_toggles_a_well():
     assert p.w.zoom > 1.0 and p.calls == []
 
 
-def test_the_wheel_alone_is_left_to_the_panel_on_the_small_map():
+def test_the_wheel_alone_zooms_the_small_map():
+    # It is not left to the panel: scrolling the panel under the mouse
+    # slid the map out of sight (owner, 2026-12-11).
     p = Plate()
     focus = []
     p.w.on_focus_scroll = focus.append
     t = FakeTouch(*p.xy(0, 0), button='scrolldown')
-    assert p.w.on_touch_down(t) is False        # the panel scrolls
-    assert p.w.zoom == 1.0 and focus == [] and p.calls == []
+    assert p.w.on_touch_down(t) is True
+    assert p.w.zoom > 1.0 and focus == [] and p.calls == []
+    assert p.w.on_touch_down(FakeTouch(*p.xy(0, 0), button='scrollup'))
+    assert p.w.zoom == pytest.approx(1.0)
 
 
 def test_the_wheel_alone_focuses_when_the_map_is_the_main_view():

@@ -1,12 +1,13 @@
 from __future__ import annotations
 import math
 import numpy as np
-from kivy.graphics import (Color, Line, Rectangle, Mesh,
+from kivy.graphics import (Color, Ellipse, Line, Rectangle, Mesh,
                            StencilPush, StencilUse, StencilUnUse, StencilPop)
 from kivy.graphics.texture import Texture
 from kivy.properties import BooleanProperty, NumericProperty, StringProperty
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.image import Image
+from kivy.effects.scroll import ScrollEffect
 from kivy.uix.scrollview import ScrollView
 from kivy.uix.widget import Widget
 
@@ -14,7 +15,13 @@ from kivy.uix.widget import Widget
 class DragAwareScrollView(ScrollView):
     """ScrollView that hands a press straight to a child marked
     ``captures_drag`` instead of treating the drag as a scroll (a quick
-    drag on the plate map would otherwise scroll the panel)."""
+    drag on the plate map would otherwise scroll the panel). Scrolled past
+    an end it stops there: Kivy's default effect let the panel swing past
+    the end and spring back at every wheel notch."""
+
+    def __init__(self, **kwargs):
+        kwargs.setdefault('effect_cls', ScrollEffect)
+        super().__init__(**kwargs)
 
     def on_touch_down(self, touch):
         button = getattr(touch, 'button', None) or ''
@@ -569,6 +576,9 @@ class WellPlateMapWidget(Widget):
         # Where focus will be set for the focus map: (x_mm, y_mm, moved).
         self.focus_markers: list[tuple[float, float, bool]] = []
         self.highlight_focus: int | None = None
+        # The centre point a well's positions are generated around, where
+        # it was set by hand (plate mm): a ring with a dot.
+        self.centre_markers: list[tuple[float, float]] = []
         self.on_well_double_click = None  # callable(row, col, x_mm, y_mm)
         self.on_well_selected = None      # callable(row, col, x_mm, y_mm)
         self.active_wells: set[tuple[int, int]] = set()
@@ -978,6 +988,14 @@ class WellPlateMapWidget(Widget):
         self.highlight_focus = highlight
         self.redraw()
 
+    def set_centre_markers(self, marks):
+        """Wells' own centre points (plate mm, top-left origin)."""
+        marks = [tuple(m) for m in marks]
+        if marks == self.centre_markers:
+            return
+        self.centre_markers = marks
+        self.redraw()
+
     # ------------------------------------------------------------- drawing
 
     def redraw(self, *args):
@@ -1109,6 +1127,17 @@ class WellPlateMapWidget(Widget):
                 Line(rectangle=(sx - r, sy - r, 2 * r, 2 * r), width=1.3)
                 Line(points=[sx - r, sy, sx + r, sy], width=1.1)
                 Line(points=[sx, sy - r, sx, sy + r], width=1.1)
+            # Centre points set by hand: a magenta ring with a dot.
+            for fx, fy in self.centre_markers:
+                sx, sy = self._mm_to_screen(fx, fy)
+                if sx < left - 12 or sx > right + 12 or \
+                        sy < bottom - 12 or sy > top + 12:
+                    continue
+                Color(0, 0, 0, 0.75)
+                Line(circle=(sx, sy, 7), width=2.6)
+                Color(1.0, 0.35, 0.9, 1)
+                Line(circle=(sx, sy, 7), width=1.3)
+                Ellipse(pos=(sx - 2, sy - 2), size=(4, 4))
             # Stage position marker: the field-of-view outline, plus the
             # cross and circle while the outline is too small to see.
             if box is not None:
@@ -1235,7 +1264,13 @@ class WellPlateMapWidget(Widget):
                 # Same direction as on the camera view.
                 self.on_focus_scroll(1 if button == 'scrolldown' else -1)
                 return True
-            return False
+            # The small map zooms. The wheel is never passed on to the
+            # panel the map sits in: scrolling that panel slid the map
+            # (and the camera view beside it) out of sight under the
+            # mouse.
+            self.zoom_by(self.ZOOM_STEP if button == 'scrolldown'
+                         else 1.0 / self.ZOOM_STEP, anchor=touch.pos)
+            return True
         if button in ('right', 'middle'):
             if self.zoom > 1.0 and self.view_center_mm is not None:
                 self._pan = {'start': touch.pos,

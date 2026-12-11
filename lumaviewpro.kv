@@ -508,9 +508,15 @@ LumaViewProMainLayout:
             max_size: '900dp'
             strip_size: '10dp'
             ScrollView:
+                # While the wizard is open this sits under the plate map,
+                # every section folded (wizard_layout.py).
+                id: left_scroll
+                # Stops at its ends (no swing past them and back).
+                effect_cls: 'ScrollEffect'
                 do_scroll_x: False
                 bar_width: '4dp'
                 BoxLayout:
+                    id: left_sections
                     orientation: 'vertical'
                     size_hint_y: None
                     height: self.minimum_height
@@ -546,6 +552,7 @@ LumaViewProMainLayout:
                                 on_press: app.load_layout(layout_spinner.text)
 
                     Collapsible:
+                        id: live_panel
                         title: 'LIVE CHANNEL'
                         open: True
                         FlatButton:
@@ -2091,6 +2098,21 @@ LumaViewProMainLayout:
                                     WrapLabel:
                                         text: app.wiz_info
                                         color: (1.0, 0.85, 0.1, 1)
+                                    # The way through the steps, also at the
+                                    # top so it is always at hand.
+                                    FieldRow:
+                                        height: '28dp'
+                                        FlatButton:
+                                            text: '< Previous step'
+                                            disabled: app.wiz_step == 0 or app.cal_active
+                                            on_press: app.wiz_prev()
+                                        AccentButton:
+                                            text: 'Next step >'
+                                            disabled: app.wiz_key == 'save' or app.cal_active
+                                            on_press: app.wiz_next()
+                                        FlatButton:
+                                            text: 'Close'
+                                            on_press: app.wiz_close()
 
                                     # ---- 1 plate
                                     Collapsible:
@@ -2330,6 +2352,26 @@ LumaViewProMainLayout:
                                             SmallInput:
                                                 id: wiz_coverage
                                                 text: '100'
+                                        # A well's own centre point: its field or tile scan is
+                                        # generated around it, named after the well.
+                                        WrapLabel:
+                                            text: 'Centre point of a well (one field or a tile grid): by default the well centre. Set your own: drive there and press "Centre = stage position", or switch "Map click sets centre" on and click in the well (magenta ring). The positions keep the well name.'
+                                            color: TXT_DIM
+                                            font_size: '10sp'
+                                        FieldRow:
+                                            height: '28dp'
+                                            disabled: app.wiz_sampling not in ('single', 'tiles')
+                                            opacity: 1 if app.wiz_sampling in ('single', 'tiles') else 0.35
+                                            FlatButton:
+                                                text: 'Centre = stage position'
+                                                on_press: app.wiz_centre_here()
+                                            FlatButton:
+                                                text: 'Map click sets centre: ' + ('ON' if app.pos_edit_mode == 'centre' else 'off')
+                                                background_color: ACCENT if app.pos_edit_mode == 'centre' else PANEL2
+                                                on_press: app.set_pos_edit('centre')
+                                            FlatButton:
+                                                text: 'Centres back'
+                                                on_press: app.wiz_centres_reset()
                                         AccentButton:
                                             text: 'Generate positions'
                                             on_press: app.wiz_generate()
@@ -2735,6 +2777,16 @@ LumaViewProMainLayout:
                                         FlatButton:
                                             text: 'Close'
                                             on_press: app.wiz_close()
+                                    # LIVE CHANNEL and CHANNEL SETTINGS come in
+                                    # here from the left while the wizard is
+                                    # open (wizard_layout.py), so every step
+                                    # can be done from this panel.
+                                    BoxLayout:
+                                        id: wiz_tools_holder
+                                        orientation: 'vertical'
+                                        size_hint_y: None
+                                        height: self.minimum_height
+                                        spacing: '4dp'
 
                             Collapsible:
                                 title: 'PLATE NAVIGATOR'

@@ -152,15 +152,16 @@ class ExperimentWizardMixin:
             self.set_view_mode('plate')
         self.wiz_active = True
         self._wiz_goto(0)
-        # The plate map becomes the main view for the setup (the live
-        # image is drawn on it); "camera view" under it switches back.
-        if not self.no_plate_on:
-            self.set_map_big(True)
+        # The window arranged for the wizard: the plate map on the left,
+        # the camera in the middle, the wizard (with the colour controls)
+        # on the right (wizard_layout.py).
+        self.wiz_layout(True)
 
     def wiz_open_tool(self, key: str):
         """Open one wizard step by itself, for manual work: its tools
         appear in the wizard panel without going through the steps before
-        it, and the view stays as it is. Close ends it as usual."""
+        it, in the wizard's layout (wizard_layout.py: plate map on the
+        left, the other panels folded). Close ends it as usual."""
         index = next((i for i, s in enumerate(WIZARD_STEPS) if s[0] == key),
                      None)
         if index is None:
@@ -173,12 +174,14 @@ class ExperimentWizardMixin:
             self._wiz_leave()
         self.wiz_active = True
         self._wiz_goto(index)
+        self.wiz_layout(True)
         self._set_status(f'{WIZARD_STEPS[index][1]}: tools opened in the '
                          f'EXPERIMENT SETUP WIZARD panel (right)')
 
     def wiz_close(self):
         self._wiz_leave()
         self.wiz_active = False
+        self.wiz_layout(False)
         self.fmap_marks_refresh()
         # Plate mode keeps the plate map in the image area.
         self.set_map_big(getattr(self, 'view_mode', '') == 'plate'
@@ -238,8 +241,8 @@ class ExperimentWizardMixin:
             self.wiz_apply_acquire()
         if self.fmap_active:
             self.wiz_fmap_cancel()
-        if self.pos_edit_mode == 'focus':
-            self.set_pos_edit('focus')        # map clicks back to normal
+        if self.pos_edit_mode in ('focus', 'centre'):
+            self.set_pos_edit(self.pos_edit_mode)   # map clicks back to normal
 
     def _wiz_goto(self, index: int):
         key, title, text = WIZARD_STEPS[index]
@@ -370,9 +373,13 @@ class ExperimentWizardMixin:
                          f'to {self.af_config.z_top_um:.0f} um, step '
                          f'{self.af_config.step_um:g} um')
 
-    def _wiz_sweep(self, cfg: AutofocusConfig, check: bool = True):
+    def _wiz_sweep(self, cfg: AutofocusConfig, check: bool = True,
+                   back_to: str | None = None):
         """Autofocus over ``cfg``. ``check``: a focus at the edge of the
-        range is not accepted (acq.autofocus_checked)."""
+        range is not accepted (acq.autofocus_checked). ``back_to``: an
+        imaged colour to light again afterwards (with its own exposure,
+        gain, LED and binning), so the autofocus conditions are used for
+        the autofocus only; otherwise the autofocus channel stays lit."""
         def _pos(z):
             Clock.schedule_once(lambda dt: setattr(self, 'stage_z_um', z), 0)
         ch = cfg.channel
@@ -381,8 +388,49 @@ class ExperimentWizardMixin:
             status_cb=self._set_status, pos_cb=_pos,
             template=self.af_template,
             high_stability=self.high_stability_on, method=self.af_method)
-        Clock.schedule_once(lambda dt: setattr(self, 'live_channel', ch), 0)
+        if back_to in CHANNELS:
+            self._light_imaging(back_to)
+        else:
+            Clock.schedule_once(lambda dt: setattr(self, 'live_channel', ch), 0)
         return best, ok
+
+    # ------------------------------------- imaging conditions of the walk
+
+    def _imaging_channel(self) -> str:
+        """The colour the focus points are looked at in: the colour shown
+        when it is one that is imaged, else the first colour switched on
+        for the protocol, else the colour shown, else BF."""
+        on = [ch for ch in CHANNELS if self.channel_settings[ch].enabled]
+        shown = self.selected_channel
+        if shown in on:
+            return shown
+        if on:
+            return on[0]
+        return shown if shown in CHANNELS else 'BF'
+
+    def _imaging_offset(self, ch: str) -> float:
+        """The colour's focus offset from the autofocus focus, as the run
+        applies it (0 with the offsets switched off)."""
+        if ch not in CHANNELS or not getattr(self, 'use_z_offsets_on', True):
+            return 0.0
+        return float(self.channel_settings[ch].z_offset_um or 0.0)
+
+    def _light_imaging(self, ch: str):
+        """Light ``ch`` with its own settings (from a worker thread) and
+        show it as the live colour."""
+        try:
+            self.hw.set_channel(ch, self._cs(ch))
+        except Exception as e:
+            self._set_status(f'{ch} could not be lit: {e}')
+            return
+
+        def _show(dt):
+            self.acq_review_on = False
+            self.af_source = acq.led_channel(acq.AF_CHANNEL, self._af_cs())
+            self.live_channel = ch
+            self.selected_channel = ch
+            self._sync_channel_fields()
+        Clock.schedule_once(_show, 0)
 
     def wiz_find_focus(self):
         """Coarse sweep over the whole range at the current position, then
@@ -423,21 +471,30 @@ class ExperimentWizardMixin:
         if not (self.stage_connected and self.camera_connected):
             self._set_status('Autofocus needs stage + camera')
             return
+        # During the focus map walk the point is looked at in the imaging
+        # colour: lit again afterwards, and focused for that colour (the
+        # search is centred where the autofocus channel's focus is).
+        back = (getattr(self, '_fmap_channel', None)
+                if self.fmap_active else None)
+        off = self._imaging_offset(back) if back else 0.0
         half = abs(self.af_config.z_top_um - self.af_config.z_bottom_um) / 2.0
         z = self.stage_z_um
-        cfg = AutofocusConfig(z_bottom_um=max(z - half, 0.0),
-                              z_top_um=z + half,
+        zc = z - off
+        cfg = AutofocusConfig(z_bottom_um=max(zc - half, 0.0),
+                              z_top_um=zc + half,
                               step_um=self.af_config.step_um,
                               channel=self.af_channel)
 
         def _job():
-            best, ok = self._wiz_sweep(cfg)
+            best, ok = self._wiz_sweep(cfg, back_to=back)
             if best is None:
                 self._set_status('Autofocus canceled')
             elif ok:
-                self.hw.move_z(best)
-                self._set_status(f'Focus found at z = {best:.1f} um - adjust '
-                                 f'if needed, then Set focus')
+                self.hw.move_z(max(best + off, 0.0))
+                self._set_status(f'Focus found at z = {best:.1f} um'
+                                 + (f' ({back} at {best + off:.1f} um)'
+                                    if back and off else '')
+                                 + ' - adjust if needed, then Set focus')
             else:
                 self.hw.move_z(z)
                 self._set_status('No clear focus here - focus by eye')
@@ -448,11 +505,135 @@ class ExperimentWizardMixin:
     def _wiz_wells(self) -> list[tuple[int, int]]:
         """Selected wells, in the order they first appear in the positions."""
         seen: dict[tuple[int, int], None] = {}
+        index = self._well_index()
         for p in self.protocol_positions:
-            w = self._pos_well(p['x_um'], p['y_um'])
+            # The well the position belongs to (a tile scan around a
+            # centre point near the rim can reach into the next well).
+            w = index.get(p.get('well') or '')
+            if w is None:
+                w = self._pos_well(p['x_um'], p['y_um'])
             if w is not None:
                 seen.setdefault(w)
         return list(seen)
+
+    def _well_index(self) -> dict[str, tuple[int, int]]:
+        """{well name: (row, col)} of the labware in use."""
+        lw = self.current_labware
+        return {lw.get_well_name(r, c): (r, c)
+                for r in range(lw.rows) for c in range(lw.cols)}
+
+    # ---------------------------------------------- wells' centre points
+
+    # Sampling modes generated around a well's centre point; random fields
+    # and coverage fill the well's outline, so they ignore it.
+    CENTRED_MODES = ('single', 'tiles')
+
+    def _well_centre(self, well: str | None) -> tuple[float, float]:
+        """(dx, dy) mm of a well's own centre point from its centre;
+        (0, 0) when none is set or it lies outside this plate's well."""
+        v = self.well_centres.get(well or '') if well else None
+        if not v:
+            return 0.0, 0.0
+        wx, wy = self.well_size_mm()
+        if abs(v[0]) > wx * 0.55 or abs(v[1]) > wy * 0.55:
+            return 0.0, 0.0
+        return float(v[0]), float(v[1])
+
+    def well_centres_refresh(self):
+        """Show the centre points set by hand on the plate map."""
+        plate = self.root.ids.get('plate_map') if self.root else None
+        if plate is None:
+            return
+        lw = self.current_labware
+        index = self._well_index()
+        marks = []
+        for well in self.well_centres:
+            rc = index.get(well)
+            dx, dy = self._well_centre(well)
+            if rc is None or (dx, dy) == (0.0, 0.0):
+                continue
+            marks.append((lw.a1_offset_x_mm + rc[1] * (lw.spacing_x_mm or 0.0)
+                           + dx,
+                           lw.a1_offset_y_mm + rc[0] * (lw.spacing_y_mm or 0.0)
+                           + dy))
+        plate.set_centre_markers(marks)
+
+    def _shift_well(self, well: str, dx_mm: float, dy_mm: float) -> int:
+        """Move the positions generated for ``well`` by (dx, dy) mm when
+        they are one field or a tile scan (around the centre point);
+        returns how many moved."""
+        if self.wiz_sampling not in self.CENTRED_MODES or \
+                (dx_mm, dy_mm) == (0.0, 0.0):
+            return 0
+        a = self.plate_rel_to_stage(0.0, 0.0)
+        b = self.plate_rel_to_stage(dx_mm, dy_mm)
+        if a is None or b is None:
+            return 0
+        ux, uy = b[0] - a[0], b[1] - a[1]
+        new, n = [], 0
+        for p in self.protocol_positions:
+            p = dict(p)
+            if p.get('well') == well:
+                p['x_um'] += ux
+                p['y_um'] += uy
+                p['z_um'] = self._wiz_site_z(p['x_um'], p['y_um'])
+                n += 1
+            new.append(p)
+        if n:
+            self.protocol_positions = new
+            self._refresh_positions()
+        return n
+
+    def well_centre_set(self, x_um: float, y_um: float):
+        """The centre point of the well at (x_um, y_um) is there: its
+        single field or tile scan is generated around it (and what is
+        already generated there moves now). The well keeps its name."""
+        ok, well = self._edit_target_well(x_um, y_um)
+        if not ok:
+            return
+        if well is None:
+            self._set_status('Centre points are for plates with wells')
+            return
+        rc = self._well_index().get(well)
+        rel = self.stage_to_plate_rel(x_um, y_um)
+        if rc is None or rel is None:
+            return
+        lw = self.current_labware
+        dx = rel[0] - rc[1] * (lw.spacing_x_mm or 0.0)
+        dy = rel[1] - rc[0] * (lw.spacing_y_mm or 0.0)
+        ox, oy = self._well_centre(well)
+        self.well_centres[well] = [round(dx, 4), round(dy, 4)]
+        moved = self._shift_well(well, dx - ox, dy - oy)
+        self._persist()
+        self.well_centres_refresh()
+        self._wiz_refresh_info()
+        self._set_status(
+            f'{well}: centre point set ({dx:+.2f}, {dy:+.2f} mm from the '
+            f'well centre); ' + (f'its {moved} position'
+                                 f'{"s" if moved != 1 else ""} moved there'
+                                 if moved else
+                                 'positions generated for it (one field or '
+                                 'a tile grid) are centred there'))
+
+    def wiz_centre_here(self):
+        """The centre point of the well the stage is in = the stage
+        position."""
+        self.well_centre_set(self.stage_x_um, self.stage_y_um)
+
+    def wiz_centres_reset(self):
+        """Every well back to its own centre (positions move back)."""
+        n = 0
+        for well in list(self.well_centres):
+            dx, dy = self._well_centre(well)
+            self._shift_well(well, -dx, -dy)
+            n += 1
+        self.well_centres = {}
+        self._persist()
+        self.well_centres_refresh()
+        self._wiz_refresh_info()
+        self._set_status(f'{n} centre point{"" if n == 1 else "s"} put back '
+                         f'to the well centre' if n else
+                         'No centre point had been set')
 
     def wiz_select_all_wells(self):
         lw = self.current_labware
@@ -582,12 +763,15 @@ class ExperimentWizardMixin:
                 return
             named = self._use_wells()
             sites = experiment.plan_sites(mode, wells, **params)
+            centred = mode in self.CENTRED_MODES
             for row, col in wells:
                 well = lw.get_well_name(row, col)
+                # Around the well's own centre point, where one is set.
+                cx, cy = self._well_centre(well) if centred else (0.0, 0.0)
                 for label, dx, dy in sites[(row, col)]:
                     x, y = self.plate_rel_to_stage(
-                        col * (lw.spacing_x_mm or 0.0) + dx,
-                        row * (lw.spacing_y_mm or 0.0) + dy)
+                        col * (lw.spacing_x_mm or 0.0) + cx + dx,
+                        row * (lw.spacing_y_mm or 0.0) + cy + dy)
                     if not acq.in_stage_bounds(x, y):
                         skipped += 1
                         continue
@@ -670,7 +854,10 @@ class ExperimentWizardMixin:
                 self.wiz_active and self.wiz_key == 'focusmap'):
             for p in self._focus_plan():
                 marks.append((*self._focus_point_place(p)[2], p['moved']))
+            # The first point (where Start goes after the autofocus).
+            highlight = 0 if marks else None
         plate.set_focus_markers(marks, highlight)
+        self.well_centres_refresh()
 
     def focus_point_move_to(self, x_um: float, y_um: float,
                             drive: bool = True):
@@ -826,25 +1013,41 @@ class ExperimentWizardMixin:
         self._fmap_index = 0
         cfg = self._anchor_af_cfg()
 
+        ch = self._imaging_channel()
+
         def _job():
             ax, ay = self.surface.anchor_xy
             self._set_status('Focus map: autofocus at the AF point...')
             self._safe_goto(ax, ay, None)
-            best, ok = self._wiz_sweep(cfg)
+            # The autofocus in its own conditions (light, exposure,
+            # binning); the points are then looked at in the imaging
+            # colour's.
+            best, ok = self._wiz_sweep(cfg, back_to=ch)
             if best is None:
                 self._set_status('Focus mapping canceled')
                 return
-            if not ok:
-                self._set_status('Autofocus at the AF point found no clear '
-                                 'focus inside its range - focus map not '
-                                 'started. Focus there by eye, press "Set AF '
-                                 'point here" in step 3 and try again.')
-                return
-            if self.surface.ref_z is None:
-                self.surface.set_reference_z(best)
+            note = ''
+            if ok:
+                if self.surface.ref_z is None:
+                    self.surface.set_reference_z(best)
+                else:
+                    self.surface.update_cycle(best)
+                self._af_window_follow()
             else:
-                self.surface.update_cycle(best)
-            self._af_window_follow()
+                # The points are focused by eye anyway: they are walked
+                # from the focus kept with the AF point, nothing shifted.
+                z0 = self.surface.anchor_z
+                if z0 is None:
+                    self._set_status('Autofocus at the AF point found no '
+                                     'clear focus and the point has no Z: '
+                                     'focus there by eye, press "Set AF '
+                                     'point here" in step 3 and try again.')
+                    return
+                if self.surface.ref_z is None:
+                    self.surface.set_reference_z(z0)
+                note = (' (autofocus at the AF point found no clear focus: '
+                        f'started from the AF point\'s Z, {z0:.1f} um)')
+            self._fmap_note = note
 
             def _begin(dt):
                 self._refresh_surface_info()
@@ -862,6 +1065,7 @@ class ExperimentWizardMixin:
                                      'not walked because the wizard was '
                                      'closed')
                     return
+                self._fmap_channel = ch
                 self.fmap_active = True
                 self._fmap_goto()
             Clock.schedule_once(_begin, 0)
@@ -872,11 +1076,13 @@ class ExperimentWizardMixin:
         p = self._fmap_points[i]
         n = len(self._fmap_points)
         mark = ' (set)' if i in self._fmap_done else ''
-        self.fmap_label = f'[{i + 1}/{n}] {p["label"]}{mark}'
+        ch = getattr(self, '_fmap_channel', None) or self._imaging_channel()
+        self.fmap_label = f'[{i + 1}/{n}] {p["label"]}{mark}  ({ch})'
         plate = self.root.ids.get('plate_map') if self.root else None
         if plate is not None:
             plate.set_target_plate_mm(p['plate_mm'])
         self.fmap_marks_refresh()
+        off = self._imaging_offset(ch)
         if i in self._fmap_done:
             x, y, z = self._fmap_done[i]
         else:
@@ -889,15 +1095,32 @@ class ExperimentWizardMixin:
                     list(self._fmap_done.values()), x, y)
             if z is None:
                 z = self.surface.current_z
-        self._set_status(f'Focus point {p["label"]}: focus, then Set focus')
-        self._bg(self._safe_goto, x, y, z)
+        # Stored focus is the autofocus channel's; the colour looked in
+        # is focused that much higher or lower.
+        if z is not None:
+            z = z + off
+        note = getattr(self, '_fmap_note', '') if i == 0 else ''
+        self._set_status(f'Focus point {p["label"]} in {ch}: focus, then '
+                         f'Set focus{note}')
+
+        def _go():
+            self._safe_goto(x, y, z)
+            # Lit in the imaging colour's own settings (also after an
+            # "AF here", which uses the autofocus channel's).
+            if self.live_channel != ch:
+                self._light_imaging(ch)
+        self._bg(_go)
 
     def wiz_fmap_set(self):
         """Store the current XY and focus for the shown point, move on."""
         if not self.fmap_active:
             return
+        # Kept as the autofocus channel's focus: the colour looked in has
+        # its offset taken off (the run adds it back for that colour).
+        ch = getattr(self, '_fmap_channel', None) or self._imaging_channel()
         self._fmap_done[self._fmap_index] = (
-            self.stage_x_um, self.stage_y_um, self.stage_z_um)
+            self.stage_x_um, self.stage_y_um,
+            self.stage_z_um - self._imaging_offset(ch))
         # Focus set somewhere else in the well than planned: that is where
         # this well's focus point is from now on.
         p = self._fmap_points[self._fmap_index]

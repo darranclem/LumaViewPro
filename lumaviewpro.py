@@ -113,6 +113,7 @@ import well_file
 from experiment_wizard import ExperimentWizardMixin
 from live_experiment_ui import LiveExperimentMixin
 from shading_tools_ui import ShadingToolsMixin
+from wizard_layout import WizardLayoutMixin
 
 # LED current ceiling for the sliders/fields (mA).
 LED_MAX_MA = 600
@@ -286,7 +287,7 @@ class ColumnSplitter(Splitter):
 
 
 class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
-                     ShadingToolsMixin, App):
+                     ShadingToolsMixin, WizardLayoutMixin, App):
     title = 'LumaViewPro Navigator'
 
     status_msg = StringProperty('Starting...')
@@ -368,7 +369,8 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
     _roi_box = None               # the cut of the frame shown last, px
     _cam_rows = (0.0, 1.0)        # part of the frame's height the camera reads
     map_big = BooleanProperty(False)      # plate map fills the image area
-    pos_edit_mode = StringProperty('')    # map clicks: '', 'move' or 'add'
+    pos_edit_mode = StringProperty('')    # map clicks: '', 'move', 'add',
+    #                                       'focus' or 'centre'
     zman_info = StringProperty('')        # manual z-stack: what will be run
     zman_mode = StringProperty('ends')    # set by 'ends' or 'centre' +/-
     zman_order = StringProperty('slice')  # 'slice' by slice, or by 'channel'
@@ -507,6 +509,10 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
         # Focus map points the user has put somewhere else in their well:
         # {label: [dx_mm, dy_mm] from the well center}.
         self.focus_moves: dict = {}
+        # A well's own centre point, set by hand: {well name: [dx_mm,
+        # dy_mm] from the well center}. Its positions (one field or a
+        # tile scan) are generated around it; they keep the well's name.
+        self.well_centres: dict = {}
 
         # Global z-stack plan (setup wizard): lens data for the suggested
         # step, and the opt-outs. zstack_optout maps a well name to the
@@ -549,7 +555,9 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
             plate.on_live_double_click = self.on_live_double_click
             plate.on_well_selected = self.on_well_selected
             plate.on_wells_toggle = self.on_wells_toggled
-            plate.on_focus_scroll = self.on_focus_scroll
+            # Over the plate map the wheel always focuses (Ctrl zooms the
+            # map): the acquired image is zoomed only over the camera view.
+            plate.on_focus_scroll = self.focus_jog_scroll
             plate.on_point_click = self.on_plate_point_click
             plate.set_labware(self.current_labware)
         self.labware_options = self.labware_lib.names()
@@ -1005,6 +1013,12 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                 cam.grab()   # non-blocking: refresh cam.array from the grab loop
             except Exception as e:
                 self.last_cam_err = f'grab err: {e}'
+        # Live off: the last image taken with the light on stays on screen
+        # (the camera keeps running, but its dark frames are not shown).
+        # A job's frames and the acquisition review are shown as before.
+        if self.live_channel == 'OFF' and not self.worker_busy \
+                and not self.acq_review_on and self.latest_frame is not None:
+            return
         arr = getattr(cam, 'array', None)
         if not isinstance(arr, np.ndarray) or arr.size == 0:
             return
@@ -1269,6 +1283,10 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
         if None in (plate, home, holder, viewport) or \
                 bool(big) == self.map_big:
             return
+        if getattr(self, 'wiz_layout_on', False):
+            # The wizard has the plate map on the left, the camera in the
+            # middle (wizard_layout.py).
+            return
         plate = getattr(plate, '__self__', plate)   # keep it alive unparented
         if plate.parent is not None:
             plate.parent.remove_widget(plate)
@@ -1319,10 +1337,18 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
     def _default_a1_stage(self) -> tuple[float, float]:
         """Approximate A1 position assuming the plate is centered on the
         stage (X 120 mm, Y 80 mm travel) - used for the FOV marker before
-        any calibration has been done."""
+        any calibration has been done.
+
+        A1 is on the side of the center the plate axes point away from:
+        with an axis inverted (stage +X toward column 1, as on the
+        Lumascope) it is on the other side. Assuming the uninverted side
+        drew the plate turned 180 degrees (A1 where D6 is on a 24-well
+        plate) although every move went the right way."""
         lw = self.current_labware
-        return (60000.0 - (lw.plate_length_mm / 2.0 - lw.a1_offset_x_mm) * 1000.0,
-                40000.0 - (lw.plate_width_mm / 2.0 - lw.a1_offset_y_mm) * 1000.0)
+        return (60000.0 - self.plate_sign_x
+                * (lw.plate_length_mm / 2.0 - lw.a1_offset_x_mm) * 1000.0,
+                40000.0 - self.plate_sign_y
+                * (lw.plate_width_mm / 2.0 - lw.a1_offset_y_mm) * 1000.0)
 
     def plate_rel_to_stage(self, rel_x_mm: float,
                            rel_y_mm: float) -> tuple[float, float] | None:
@@ -2643,8 +2669,18 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
             self._set_status('Busy: acquisition running')
             return
         if channel == 'OFF':
+            # The last lit image stays: on the camera view as it is, and on
+            # the plate map where it was taken (the field there no longer
+            # goes black).
+            was = self.live_channel
+            if was in CHANNELS and self.latest_frame is not None:
+                self.leave_preview(was, self.latest_frame,
+                                   self.stage_x_um, self.stage_y_um)
             self.live_channel = 'OFF'
             self._bg(self.hw.set_channel, None)
+            if self.latest_frame is not None:
+                self.frame_stats = ('Live off: the last image is shown '
+                                    '(press Live for the live image)')
             self._set_status('All channels off')
             return
         self.acq_review_on = False      # the live image again
@@ -3892,12 +3928,18 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
     def on_focus_scroll(self, direction: int):
         """Mouse wheel over the live image: focus jog. Default 10 um per
         notch; Shift = 2 um (fine), Ctrl = 100 um (coarse)."""
-        if self.acq_review_on:
-            # The acquired image is shown: the wheel zooms it.
+        if self.acq_review_on and not self.map_big:
+            # The acquired image is shown in the camera view: the wheel
+            # zooms it. (With the plate map in front the camera view is
+            # hidden: zooming it there did nothing that could be seen.)
             viewport = self.root.ids.get('main_camera_viewport')
             frac = getattr(viewport, 'scroll_frac', (0.5, 0.5))
             self._review_zoom_by(1.25 if direction > 0 else 0.8, frac)
             return
+        self.focus_jog_scroll(direction)
+
+    def focus_jog_scroll(self, direction: int):
+        """A wheel notch = a focus jog: 10 um, Shift 2 um, Ctrl 100 um."""
         if getattr(self, '_shift_down', False):
             step = 2.0
         elif getattr(self, '_ctrl_down', False):
@@ -4436,6 +4478,10 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
             'add': 'Click in a well: a point is added there, named after '
                    'the well. Zoom in first (Ctrl + wheel). A double-click '
                    'still drives the stage.',
+            'centre': 'Click in a well: that is its centre point (magenta '
+                      'ring); its field or tile scan is generated around '
+                      'it and keeps the well\'s name. Zoom in first (Ctrl + '
+                      'wheel). A double-click still drives the stage.',
         }.get(self.pos_edit_mode, 'Map clicks switch wells on and off again'))
 
     def on_plate_point_click(self, rel_x_mm: float, rel_y_mm: float,
@@ -4452,6 +4498,8 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
             self.pos_add_at(float(target[0]), float(target[1]))
         elif self.pos_edit_mode == 'focus':
             self.focus_point_move_to(float(target[0]), float(target[1]))
+        elif self.pos_edit_mode == 'centre':
+            self.well_centre_set(float(target[0]), float(target[1]))
 
     def position_add_here(self):
         """Add the current stage position (and focus) as a protocol
@@ -4596,6 +4644,7 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
             'no_plate': self.no_plate_on,
             'focus_mode': self.wiz_focus_mode,
             'focus_moves': self.focus_moves,
+            'well_centres': self.well_centres,
             'af_every_n': int(self.af_every_n),
             'zplan': self.zplan,
             'zstack_optout': self.zstack_optout,
@@ -4707,6 +4756,8 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                 self.wiz_focus_mode = d['focus_mode']
             if 'focus_moves' in d:
                 self.focus_moves = dict(d.get('focus_moves') or {})
+            if 'well_centres' in d:
+                self.well_centres = dict(d.get('well_centres') or {})
             self.af_every_n = max(int(d.get('af_every_n', 1)), 1)
             self.zplan.update(d.get('zplan') or {})
             self.zstack_optout = dict(d.get('zstack_optout') or {})
@@ -7593,6 +7644,7 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
             'no_plate_on': self.no_plate_on,
             'focus_mode': self.wiz_focus_mode,
             'focus_moves': self.focus_moves,
+            'well_centres': self.well_centres,
             'af_every_n': int(self.af_every_n),
             'zplan': self.zplan,
             'zstack_optout': self.zstack_optout,
@@ -7735,6 +7787,7 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
             if d.get('focus_mode') in experiment.FOCUS_MODES:
                 self.wiz_focus_mode = d['focus_mode']
             self.focus_moves = dict(d.get('focus_moves') or {})
+            self.well_centres = dict(d.get('well_centres') or {})
             self.af_every_n = max(int(d.get('af_every_n', 1)), 1)
             self.zplan.update(d.get('zplan') or {})
             self.af_each_cycle_on = self._af_cs().enabled
