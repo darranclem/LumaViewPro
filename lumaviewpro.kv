@@ -2775,6 +2775,7 @@ LumaViewProMainLayout:
                                     WellPlateMapWidget:
                                         id: plate_map
                                         flip_x: app.map_flip_x
+                                        show_crosshair: app.crosshair_on
                                 FieldRow:
                                     FlatButton:
                                         text: 'Mirror left-right: ' + ('ON' if app.map_flip_x else 'off')
@@ -2923,106 +2924,8 @@ LumaViewProMainLayout:
 
                         # Single view: timed experiments at one place
                         Collapsible:
-<<<<<<< Updated upstream
                             show_header: False
                             open: app.view_mode == 'single'
-=======
-                            title: 'PLATE NAVIGATOR'
-                            open: True
-                            FieldRow:
-                                height: '28dp'
-                                PanelLabel:
-                                    text: 'Labware'
-                                    size_hint_x: None
-                                    width: '52dp'
-                                    height: '28dp'
-                                DarkSpinner:
-                                    id: labware_spinner
-                                    text: app.labware_name
-                                    values: app.labware_options
-                                    on_text: app.select_labware(self.text)
-                            FieldRow:
-                                FlatButton:
-                                    text: 'New...'
-                                    on_press: app.new_labware()
-                                FlatButton:
-                                    text: 'Edit...'
-                                    on_press: app.open_labware_editor()
-                                FlatButton:
-                                    text: 'Duplicate'
-                                    on_press: app.duplicate_labware()
-                                FlatButton:
-                                    text: 'Delete'
-                                    disabled: app.labware_name in app.builtin_labware_names
-                                    on_press: app.delete_labware()
-                            BoxLayout:
-                                id: plate_map_home
-                                size_hint_y: None
-                                height: 0 if app.map_big else self.width * 0.68
-                                WellPlateMapWidget:
-                                    id: plate_map
-                                    flip_x: app.map_flip_x
-                                    show_crosshair: app.crosshair_on
-                            FieldRow:
-                                FlatButton:
-                                    text: 'Map in the image area: ' + ('ON' if app.map_big else 'off')
-                                    background_color: ACCENT if app.map_big else PANEL2
-                                    on_press: app.set_map_big(not app.map_big)
-                                FlatButton:
-                                    text: 'Mirror left-right: ' + ('ON' if app.map_flip_x else 'off')
-                                    background_color: ACCENT if app.map_flip_x else PANEL2
-                                    on_press: app.toggle_map_flip()
-                            FieldRow:
-                                FlatButton:
-                                    text: '-'
-                                    size_hint_x: 0.12
-                                    on_press: app.plate_zoom('out')
-                                FlatButton:
-                                    text: '+'
-                                    size_hint_x: 0.12
-                                    on_press: app.plate_zoom('in')
-                                FlatButton:
-                                    text: 'Whole plate'
-                                    size_hint_x: 0.26
-                                    on_press: app.plate_zoom('fit')
-                                FlatButton:
-                                    text: 'Zoom to stage'
-                                    size_hint_x: 0.28
-                                    on_press: app.plate_zoom('stage')
-                                FlatButton:
-                                    text: 'Follow: ON' if plate_map.follow_stage else 'Follow: off'
-                                    size_hint_x: 0.22
-                                    on_press: plate_map.follow_stage = not plate_map.follow_stage
-                            PanelLabel:
-                                text: 'Zoom %.0fx. Ctrl + mouse wheel zooms, right-drag pans. In the image area the wheel alone focuses. The live image is drawn on the plate at its real size. Zoomed in, a double-click goes to the exact point.' % plate_map.zoom
-                                height: '44dp'
-                                valign: 'top'
-                            FieldRow:
-                                PanelLabel:
-                                    text: 'Selected well: ' + app.selected_well_str
-                                    size_hint_x: 0.6
-                                FlatButton:
-                                    text: 'Set A1 = here'
-                                    on_press: app.set_a1_here()
-                            PanelLabel:
-                                text: 'Click a well to turn it on/off as a protocol position. Drag a box to switch a group (start on an on well to turn the group off; Shift = on, Ctrl = off). Double-click moves the stage there.'
-                                height: '58dp'
-                                valign: 'top'
-
-                        Collapsible:
-                            title: 'PLATE CALIBRATION'
-                            PanelLabel:
-                                text: app.cal_info
-                                height: '30dp'
-                                text_size: self.width, None
-                            AccentButton:
-                                text: 'Calibrate plate...'
-                                disabled: app.cal_active
-                                opacity: 0 if app.cal_active else 1
-                                size_hint_y: None
-                                height: '0dp' if app.cal_active else '28dp'
-                                on_press: app.cal_start()
->>>>>>> Stashed changes
                             Collapsible:
                                 title: 'LIVE EXPERIMENT (FRAP, activation, optogenetics)'
                                 open: True

@@ -1017,20 +1017,19 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
         live_bin = self.hw.soft_bin
         if live_bin > 1:
             frame = acq.bin_sum(frame, live_bin, self.hw.soft_bin_top)
-<<<<<<< Updated upstream
         # As the camera gave it: what saturation is judged on, whatever
         # correction is shown (a correction pulls a saturated bright spot
         # below full scale).
         raw = frame
+        self.latest_raw = frame            # before any live correction
         self.flat_keep_raw(frame, ch)
-        if self.shading_on and self.shading.has_reference(ch):
-            frame = self.shading.apply(frame, ch, self.stage_z_um)
-        # Each frame flattened from itself (Quark), when that is on.
-        frame = self.flat_live_frame(frame, ch)
-=======
-        self.latest_raw = frame            # before the live shading correction
-        frame = self._live_correct(frame, ch)
->>>>>>> Stashed changes
+        # The live shading correction chosen in SHADING CORRECTION (off,
+        # reference or automatic); where that does nothing, each frame
+        # flattened from itself when that is on (SHADING / FIELD
+        # FLATTENING). Never both.
+        corrected = self._live_correct(frame, ch)
+        frame = corrected if corrected is not frame \
+            else self.flat_live_frame(frame, ch)
         self._live_bin = live_bin
         self.latest_frame = frame
         self.frame_count += 1
@@ -3249,6 +3248,8 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
             return
         if self.live_channel != 'OFF':
             self.set_live('OFF')
+        if self.map_big:
+            self.set_map_big(False)     # it is shown in the camera view
         self.acq_review_on = True
         self._review_zoom, self._review_centre = 1.0, (0.5, 0.5)
         if self._review is None:
