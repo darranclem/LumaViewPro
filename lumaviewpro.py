@@ -1269,6 +1269,13 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
             rest['done'] = True
             self.leave_preview(ch, frame, self.stage_x_um, self.stage_y_um)
 
+    def open_data_viewer(self, folder=None):
+        """The data viewer (data_viewer_ui): runs, tile scans and
+        recordings, wells stitched and laid out on the plate,
+        post-processing. Without a folder it asks for one."""
+        import data_viewer_ui
+        data_viewer_ui.open_data_viewer(self, folder)
+
     def _plate_map(self):
         return self.root.ids.get('plate_map') if self.root else None
 

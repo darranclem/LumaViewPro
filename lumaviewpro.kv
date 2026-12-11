@@ -436,6 +436,11 @@ LumaViewProMainLayout:
             bold: app.view_mode == 'single'
             background_color: ACCENT if app.view_mode == 'single' else PANEL2
             on_press: app.set_view_mode('single')
+        FlatButton:
+            text: 'DATA VIEWER'
+            size_hint_x: None
+            width: '96dp'
+            on_press: app.open_data_viewer()
         Label:
             text: 'Objective:'
             color: TXT_DIM
