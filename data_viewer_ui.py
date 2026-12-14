@@ -832,6 +832,9 @@ class DataViewer:
             padding=(dp(6), dp(7), dp(6), dp(4)))
         self.path_box.bind(on_text_validate=lambda w: self.open_path(w.text))
         top.add_widget(self.path_box)
+        # Processing starts from here too: this bar is always on screen.
+        top.add_widget(_button('START processing...', self.process_all, accent=True,
+                               size_hint_x=None, width=dp(150)))
         top.add_widget(_button('Close', lambda: self.popup.dismiss(),
                                size_hint_x=None, width=dp(80)))
         root.add_widget(top)
@@ -1051,9 +1054,10 @@ class DataViewer:
                                  state='down')
         act.add_widget(self.shade_btn)
         act.add_widget(_row(_button('Preview (this well, this timepoint)', self.preview)))
-        act.add_widget(_row(_button('START processing (all wells, all timepoints)...',
-                                    self.process_all, accent=True, height=dp(36)),
-                            height=36))
+        go = _button('START processing\n(all wells, all timepoints)...', self.process_all,
+                     accent=True, height=dp(44), halign='center', valign='middle')
+        go.bind(size=lambda w, v: setattr(w, 'text_size', v))
+        act.add_widget(_row(go, height=44))
         box = act
 
         box.add_widget(_label('VIDEO (one per well, the timepoints kept)', dim=False))
