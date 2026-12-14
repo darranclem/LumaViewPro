@@ -1,0 +1,290 @@
+"""Processing a run into a NEW folder (data_viewer.process_run): every kept
+well at every kept timepoint, shading-corrected with one flat field per
+colour and stitched as one picture, the colours with their look-up tables;
+videos of wells; and that nothing is ever written into the run."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import threading
+
+import numpy as np
+import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+tifffile = pytest.importorskip('tifffile')
+
+import data_viewer as dv  # noqa: E402
+import video_tools as vt  # noqa: E402
+from tests.test_data_viewer import STEP_X, STEP_Y, TH, TW, make_run, snapshot  # noqa: E402
+
+
+def run_and_cat(tmp_path, **kw):
+    folder = make_run(tmp_path / 'data' / 'protocol_20261211_120000', 'position', **kw)
+    return folder, dv.open_folder(folder)
+
+
+def read_doc(folder):
+    with open(os.path.join(folder, dv.PROCESSED_FILE), encoding='utf-8') as f:
+        return json.load(f)
+
+
+def files_in(folder):
+    return sorted(os.path.relpath(os.path.join(r, n), folder).replace('\\', '/')
+                  for r, _d, names in os.walk(folder) for n in names)
+
+
+def test_a_run_is_processed_into_a_new_folder(tmp_path):
+    folder, cat = run_and_cat(tmp_path, timepoints=3, planes=2)
+    before = snapshot(folder)
+    dest = tmp_path / 'out'
+    said = []
+    out = dv.process_run(cat, str(dest), stamp='20261214_0900', status_cb=said.append)
+    assert out == str(dest / 'protocol_20261211_120000_processed_20261214_0900')
+    names = files_in(out)
+    assert [n for n in names if n.endswith('.tiff')] == [
+        f'{w}/{w}_t{t:04d}.tiff' for w in ('B2', 'C3') for t in (1, 2, 3)]
+    assert dv.PROCESSED_FILE in names and not [n for n in names if n.endswith('.part')]
+    # One file: every colour and plane of the well, each colour with its LUT.
+    with tifffile.TiffFile(os.path.join(out, 'B2', 'B2_t0002.tiff')) as tf:
+        data = tf.asarray()
+        meta = tf.imagej_metadata
+        assert tf.series[0].axes == 'ZCYX'
+    assert data.shape[:2] == (2, 2) and data.dtype == np.uint16
+    assert abs(data.shape[2] - (TH + STEP_Y)) <= 2 and abs(data.shape[3] - (TW + STEP_X)) <= 2
+    luts = meta['LUTs']
+    assert luts[0][:, 255].tolist() == [255, 255, 255]          # BF: grey
+    assert luts[1][:, 255].tolist() == [0, 255, 0]              # GREEN: green
+    assert meta['mode'] == 'composite'
+    doc = read_doc(out)
+    assert doc['format'] == dv.PROCESSED_FORMAT and doc['complete'] is True
+    assert os.path.normcase(doc['source']) == os.path.normcase(folder)
+    assert doc['channels'] == ['BF', 'GREEN'] and doc['shading'] is True
+    assert set(doc['gains']) == {'BF', 'GREEN'} and doc['started'] and doc['ended']
+    assert doc['rejected'] == {'tiles': {}, 'wells': [], 'z_planes': [], 'timepoints': [],
+                               'colours': []}
+    assert len(doc['files']) == 6
+    rec = doc['files'][1]
+    assert rec['file'] == 'B2/B2_t0002.tiff' and rec['timepoint'] == 2 and rec['well'] == 'B2'
+    assert rec['colours'] == ['BF', 'GREEN'] and rec['z_planes'] == [1, 2]
+    assert rec['tiles_used'] == ['TA1', 'TA2', 'TB1', 'TB2'] and rec['time_s'] == 120.0
+    # A flat field that was accepted is kept beside the files.
+    for c, how in doc['gains'].items():
+        kept = os.path.exists(os.path.join(out, 'shading', f'gain_{c}.npy'))
+        assert kept == (not how.startswith(('not corrected', 'no '))), (c, how)
+    assert any('of 3' in s and 'files)' in s for s in said)
+    assert any('left' in s for s in said)                       # the time left
+    # The run itself: byte for byte as it was, and nothing new in it.
+    assert snapshot(folder) == before
+
+
+def test_shading_off_and_a_subset_of_channels_and_rejections(tmp_path):
+    folder, cat = run_and_cat(tmp_path, timepoints=3, planes=2)
+    before = snapshot(folder)
+    sel = dv.Selection()
+    sel.set_well('C3')
+    sel.set_tile('B2', 'TB2')
+    sel.set_timepoint(1)
+    sel.set_z(0)
+    sel.set_colour('BF')
+    out = dv.process_run(cat, str(tmp_path / 'out'), shading=False, selection=sel)
+    assert [n for n in files_in(out) if n.endswith('.tiff')] == ['B2/B2_t0001.tiff',
+                                                                 'B2/B2_t0003.tiff']
+    assert not os.path.exists(os.path.join(out, 'shading'))
+    doc = read_doc(out)
+    assert doc['channels'] == ['GREEN'] and doc['shading'] is False and doc['gains'] == {}
+    assert doc['rejected']['tiles'] == {'B2': ['TB2']} and doc['rejected']['wells'] == ['C3']
+    assert doc['rejected']['timepoints'] == [2] and doc['rejected']['z_planes'] == [1]
+    rec = doc['files'][0]
+    assert rec['colours'] == ['GREEN'] and rec['z_planes'] == [2]
+    assert rec['tiles_used'] == ['TA1', 'TA2', 'TB1']
+    with tifffile.TiffFile(os.path.join(out, 'B2', 'B2_t0001.tiff')) as tf:
+        data = tf.asarray()
+        lut = np.asarray(tf.imagej_metadata['LUTs']).reshape(-1, 3, 256)[0]
+        assert lut[:, 255].tolist() == [0, 255, 0]
+    assert data.ndim == 2                                       # one plane of one colour
+    assert not data[TH + 4:, TW + 4:].any()                     # where the rejected tile was
+    # Channels named by the caller, and timepoints.
+    out2 = dv.process_run(cat, str(tmp_path / 'out'), ['BF'], False, timepoints=[2],
+                          groups=['C3'], stamp='x')
+    assert [n for n in files_in(out2) if n.endswith('.tiff')] == ['C3/C3_t0003.tiff']
+    assert snapshot(folder) == before
+
+
+def test_the_processing_is_the_same_as_its_preview(tmp_path):
+    folder, cat = run_and_cat(tmp_path, timepoints=2, planes=1)
+    sel = dv.Selection()
+    sel.set_tile('B2', 'TA2')
+    gains = {c: dv.process_gain(cat, c, sel)[0] for c in cat.colours}
+    got = dv.process_planes(cat, 'B2', 1, cat.colours, gains, sel, anchor_t=0)
+    assert got['colours'] == ['BF', 'GREEN'] and got['tiles'] == ['TA1', 'TB1', 'TB2']
+    out = dv.process_run(cat, str(tmp_path / 'out'), selection=sel)
+    data = tifffile.imread(os.path.join(out, 'B2', 'B2_t0002.tiff'))
+    assert np.array_equal(data[0], got['planes'][(0, 'BF')])
+    assert np.array_equal(data[1], got['planes'][(0, 'GREEN')])
+    # One flat field for the run: measured once, the same whatever is asked next.
+    again = dv.process_gain(cat, 'BF', sel)[0]
+    assert (again is None and gains['BF'] is None) or np.array_equal(again, gains['BF'])
+
+
+def test_a_flat_field_that_is_refused_leaves_the_colour_as_stored(tmp_path, monkeypatch):
+    folder, cat = run_and_cat(tmp_path, timepoints=1, planes=1)
+
+    def refuse(*a, **k):
+        import shading_models
+        raise shading_models.FitError('it would make the light vary 0.5 to 418 times')
+    monkeypatch.setattr(dv, 'measure_gain', refuse)
+    gain, why = dv.process_gain(cat, 'BF')
+    assert gain is None and 'not corrected' in why and '418' in why
+    out = dv.process_run(cat, str(tmp_path / 'out'))
+    doc = read_doc(out)
+    assert doc['gains']['BF'].startswith('not corrected') and len(doc['files']) == 2
+    assert not os.path.exists(os.path.join(out, 'shading', 'gain_BF.npy'))
+    plain = dv.process_planes(cat, 'B2', 0, ['BF'])
+    assert np.array_equal(tifffile.imread(os.path.join(out, 'B2', 'B2_t0001.tiff'))[0],
+                          plain['planes'][(0, 'BF')])
+
+
+def test_nothing_is_written_into_the_run(tmp_path):
+    folder, cat = run_and_cat(tmp_path, timepoints=1, planes=1)
+    before = snapshot(folder)
+    inside = [folder, os.path.join(folder, 'B2'), os.path.join(folder, 'B2', 'new'),
+              os.path.join(folder, 'viewer_export'), os.path.join(folder, 'anything', 'deep')]
+    for dest in inside:
+        with pytest.raises(ValueError, match='inside the original data'):
+            dv.check_destination(cat, dest)
+        with pytest.raises(ValueError):
+            dv.process_run(cat, dest)
+        with pytest.raises(ValueError):
+            dv.make_videos(cat, dest, ['B2'])
+    with pytest.raises(ValueError):
+        dv.check_destination(cat, '')
+    # Beside the run, and above it, is fine.
+    assert dv.check_destination(cat, os.path.dirname(folder)) == os.path.dirname(folder)
+    assert dv.check_destination(cat, folder + '_processed')
+    assert snapshot(folder) == before and not os.path.exists(os.path.join(folder, 'B2', 'new'))
+    # Several runs opened together: none of them takes new files, their parent does.
+    make_run(tmp_path / 'data' / 'protocol_2', 'position', timepoints=1, planes=1)
+    both = dv.open_folder(str(tmp_path / 'data'))
+    assert len(both.runs) == 2
+    with pytest.raises(ValueError):
+        dv.check_destination(both, os.path.join(str(tmp_path / 'data'), 'protocol_2', 'x'))
+    out = dv.process_run(both, str(tmp_path / 'data'), run='protocol_2',
+                         groups=[k for k, g in both.groups.items() if g.run == 'protocol_2'])
+    assert os.path.basename(out).startswith('protocol_2_processed_')
+    assert snapshot(folder) == before
+
+
+def test_a_job_cut_short_is_carried_on(tmp_path):
+    folder, cat = run_and_cat(tmp_path, timepoints=3, planes=1)
+    before = snapshot(folder)
+    stop = threading.Event()
+    said = []
+
+    def status(text):
+        said.append(text)
+        if text.startswith('B2 t03'):
+            stop.set()
+    with pytest.raises(dv.Cancelled):
+        dv.process_run(cat, str(tmp_path / 'out'), stamp='s', status_cb=status, cancel=stop)
+    out = str(tmp_path / 'out' / 'protocol_20261211_120000_processed_s')
+    doc = read_doc(out)
+    assert doc['complete'] is False and [f['file'] for f in doc['files']] == [
+        'B2/B2_t0001.tiff', 'B2/B2_t0002.tiff']
+    assert not [n for n in files_in(out) if n.endswith('.part')]
+    assert dv.processed_info(out, cat) is not None
+    assert dv.processed_info(str(tmp_path / 'out'), cat) is None
+    times = {n: os.path.getmtime(os.path.join(out, n)) for n in files_in(out)
+             if n.endswith('.tiff')}
+    # Carried on: what is there is left, the rest is made.
+    assert dv.process_run(cat, out, carry_on=True) == out
+    doc = read_doc(out)
+    assert doc['complete'] is True and len(doc['files']) == 6
+    for n, when in times.items():
+        assert os.path.getmtime(os.path.join(out, n)) == when, n
+    # Other settings are not mixed into it.
+    with pytest.raises(ValueError, match='other settings'):
+        dv.process_run(cat, out, shading=False, carry_on=True)
+    sel = dv.Selection()
+    sel.set_tile('B2', 'TA1')
+    with pytest.raises(ValueError, match='other settings'):
+        dv.process_run(cat, out, selection=sel, carry_on=True)
+    with pytest.raises(ValueError, match='not a processed folder'):
+        dv.process_run(cat, str(tmp_path / 'out'), carry_on=True)
+    # A new job in the same place gets a folder of its own.
+    other = dv.process_run(cat, str(tmp_path / 'out'), stamp='s', timepoints=[0])
+    assert other == out + '_2'
+    # A file that this processing did not make is never written over.
+    os.remove(os.path.join(other, 'C3', 'C3_t0001.tiff'))
+    doc = read_doc(other)
+    doc['files'] = [f for f in doc['files'] if f['well'] != 'C3']
+    with open(os.path.join(other, dv.PROCESSED_FILE), 'w', encoding='utf-8') as f:
+        json.dump(doc, f)
+    with open(os.path.join(other, 'C3', 'C3_t0001.tiff'), 'wb') as f:
+        f.write(b'somebody else\'s file')
+    with pytest.raises(ValueError, match='not written over'):
+        dv.process_run(cat, other, timepoints=[0], carry_on=True)
+    with open(os.path.join(other, 'C3', 'C3_t0001.tiff'), 'rb') as f:
+        assert f.read() == b'somebody else\'s file'
+    assert snapshot(folder) == before
+
+
+def test_videos_of_wells_from_a_processed_folder_and_stitched_on_the_way(tmp_path):
+    if not vt.available()['avi']['ok']:
+        pytest.skip('no OpenCV')
+    folder, cat = run_and_cat(tmp_path, timepoints=4, planes=2)
+    before = snapshot(folder)
+    sel = dv.Selection()
+    sel.set_timepoint(2)
+    out = dv.process_run(cat, str(tmp_path / 'out'), selection=sel)
+    # The frames of a well, one at a time, from the processed files.
+    frames = list(dv.processed_frames(out, 'B2', ['GREEN']))
+    assert [f[0] for f in frames] == [0, 1, 3] and list(frames[0][1]) == ['GREEN']
+    assert frames[0][3] == 60.0 and frames[0][2] == 2.0
+    data = tifffile.imread(os.path.join(out, 'B2', 'B2_t0001.tiff'))
+    assert np.array_equal(frames[0][1]['GREEN'], data[1, 1])    # the middle plane kept
+    small = next(dv.processed_frames(out, 'B2', side=100))
+    assert max(small[1]['BF'].shape) <= 150 and small[2] == 4.0
+    said = []
+    done = dv.make_videos(cat, out, ['B2', 'C3'], 'avi', 5, selection=sel,
+                          status_cb=said.append)
+    assert [os.path.relpath(d['path'], out).replace('\\', '/') for d in done] == [
+        'videos/B2_5fps.avi', 'videos/C3_5fps.avi']
+    assert all(d['from'] == 'the processed files' and d['frames'] == 3 for d in done)
+    got = vt.read_info(done[0]['path'])
+    assert got['frames'] == 3 and got['size'][0] % 2 == 0 and got['size'][1] % 2 == 0
+    # Again: beside the first, never over it.
+    again = dv.make_videos(cat, out, ['B2'], 'avi', 5, selection=sel)
+    assert os.path.basename(again[0]['path']) == 'B2_5fps_2.avi'
+    # Any other folder: stitched for the video, with the Process settings.
+    else_ = dv.make_videos(cat, str(tmp_path / 'elsewhere'), ['B2'], 'avi', 2, selection=sel,
+                           channels=['BF'], shading=False,
+                           ranges={'BF': (900.0, 2600.0)})
+    assert else_[0]['from'] == 'stitched for the video' and else_[0]['frames'] == 3
+    assert os.path.exists(str(tmp_path / 'elsewhere' / 'videos' / 'B2_2fps.avi'))
+    if vt.available()['gif']['ok']:
+        gif = dv.make_videos(cat, out, ['B2'], 'gif', 10, selection=sel)
+        assert vt.read_info(gif[0]['path'])['frames'] == 3
+    # A rejected well gets no video; no well, no video.
+    sel.set_well('C3')
+    with pytest.raises(ValueError):
+        dv.make_videos(cat, out, ['C3'], 'avi', 5, selection=sel)
+    assert snapshot(folder) == before
+
+
+def test_the_display_tables_give_the_same_numbers():
+    rng = np.random.default_rng(1)
+    img = rng.integers(0, 4096, (300, 300)).astype(np.uint16)
+    slow = np.clip((img.astype(np.float32) - 100.0) / 2900.0, 0, 1)
+    assert np.array_equal(dv.to_8bit(img, 100, 3000), (slow * 255.0 + 0.5).astype(np.uint8))
+    g = dv.to_8bit(img, 100, 3000).astype(np.float32)
+    tint = (0.2, 0.45, 1.0)
+    want = np.clip(np.stack([g * c for c in tint], axis=-1) + 0.5, 0, 255).astype(np.uint8)
+    assert np.array_equal(dv.colourize(img, 100, 3000, tint), want)
+    small = img[:50, :50]
+    assert np.array_equal(dv.to_8bit(small, 100, 3000), dv.to_8bit(img, 100, 3000)[:50, :50])
+    assert dv.eta_text(40) == 'about 40 s left' and dv.eta_text(1380) == 'about 23 min left'
+    assert dv.eta_text(9000) == 'about 2.5 h left'

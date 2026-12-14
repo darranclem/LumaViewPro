@@ -1,0 +1,173 @@
+"""Tiles put together as one picture (seamless.py): positions from the
+overlaps, each tile's own brightness correction, blending."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+import seamless
+
+TH = TW = 256
+STEP = 208                      # 48 px overlap (19 %)
+
+
+def scene(h, w, seed=3):
+    """A picture with fine structure everywhere and slow changes."""
+    rng = np.random.default_rng(seed)
+    import cv2
+    fine = cv2.GaussianBlur(rng.random((h, w)).astype(np.float32), (0, 0), 1.5)
+    slow = cv2.GaussianBlur(rng.random((h, w)).astype(np.float32), (0, 0), 40)
+    fine = (fine - fine.min()) / (fine.max() - fine.min())
+    slow = (slow - slow.min()) / (slow.max() - slow.min())
+    return 600.0 + 1500.0 * slow + 700.0 * fine
+
+
+def cut(img, rows=3, cols=3, jitter=None, gains=None, pattern=None):
+    """Tiles of ``img``; ``jitter``: (n, 2) px the stage was off by;
+    ``gains``: per-tile factor or field; ``pattern``: shared shading."""
+    tiles, xy = [], []
+    n = 0
+    for r in range(rows):
+        for c in range(cols):
+            x, y = c * STEP + 16, r * STEP + 16
+            jx, jy = (jitter[n] if jitter is not None else (0, 0))
+            t = img[y + jy:y + jy + TH, x + jx:x + jx + TW].copy()
+            if pattern is not None:
+                t = t * pattern
+            if gains is not None:
+                t = t * gains[n]
+            tiles.append(np.clip(t, 0, 4095).astype(np.uint16))
+            xy.append((x, y))          # what the stage says
+            n += 1
+    return tiles, np.array(xy, float)
+
+
+@pytest.fixture(scope='module')
+def picture():
+    return scene(3 * STEP + TH + 64, 3 * STEP + TH + 64)
+
+
+def seam_step(img, model):
+    """Largest jump of the row / column means across the tile borders,
+    relative to the picture's mean (coarse structure only)."""
+    import cv2
+    low = cv2.GaussianBlur(img.astype(np.float32), (0, 0), 6)
+    worst = 0.0
+    for k in (1, 2):
+        x = k * STEP + (TW - STEP) // 2
+        for a in (low[:, x - 3] - low[:, x + 3], low[x - 3, :] - low[x + 3, :]):
+            worst = max(worst, float(np.abs(np.median(a))))
+    return worst / float(low.mean())
+
+
+def test_the_stage_being_off_is_found_from_the_overlaps(picture):
+    jitter = np.array([(0, 0), (5, -3), (-4, 2), (3, 6), (0, 0), (-6, -5),
+                       (2, 2), (-3, 4), (6, -1)])
+    tiles, xy = cut(picture, jitter=jitter)
+    pos, matched, pairs = seamless.register(tiles, xy)
+    assert matched >= 10 and pairs >= 12
+    true = xy + jitter
+    err = (pos - pos.mean(0)) - (true - true.mean(0))
+    assert np.abs(err).max() < 0.6
+
+
+def test_tiles_with_their_own_brightness_come_out_as_one_picture(picture):
+    gains = [1.0, 0.45, 1.0, 1.45, 0.7, 1.45, 1.0, 0.45, 1.0]   # no trend, none saturates
+    tiles, xy = cut(picture, gains=gains)
+    pasted, m0 = seamless.stitch(tiles, xy, do_level=False)
+    img, m = seamless.stitch(tiles, xy)
+    assert m.levelled and m.before > 0.4 and m.residual < 0.04
+    assert seam_step(img, m) < 0.01
+    # The truth, up to one factor for the whole picture.
+    ref = picture[16:16 + img.shape[0], 16:16 + img.shape[1]]
+    ratio = img[40:-40:8, 40:-40:8] / ref[40:-40:8, 40:-40:8]
+    assert np.std(ratio) / np.mean(ratio) < 0.08    # as taken: 0.4
+    # And the whole keeps its brightness (the corrections average to 1).
+    assert 0.6 < np.mean(ratio) < 1.7
+
+
+def test_a_shading_all_tiles_share_and_a_slope_per_tile(picture):
+    v, u = np.mgrid[-1:1:TH * 1j, -1:1:TW * 1j]
+    pattern = 1.0 - 0.25 * (u * u + v * v) + 0.12 * u
+    rng = np.random.default_rng(5)
+    fields = [np.exp(rng.normal(0, 0.25) + rng.normal(0, 0.15) * u
+                     + rng.normal(0, 0.15) * v) for _ in range(9)]
+    tiles, xy = cut(picture, gains=fields, pattern=pattern)
+    img, m = seamless.stitch(tiles, xy)
+    assert m.residual < 0.05 < m.before
+    assert seam_step(img, m) < 0.015
+    assert m.shared_pattern().shape == (TH, TW)
+
+
+def test_all_colours_lie_on_one_another(picture):
+    jitter = np.array([(0, 0), (4, -2), (-3, 3), (2, 5), (0, 0), (-5, -4),
+                       (1, 2), (-2, 3), (5, -1)])
+    a, xy = cut(picture, jitter=jitter)
+    b, _ = cut(picture * 0.3 + 100, jitter=jitter)
+    pos, matched, pairs = seamless.register([a, b], xy)
+    base = seamless.Model(shape=(TH, TW), xy=pos, matched=matched, pairs=pairs)
+    ia, ma = seamless.stitch(a, xy, positions_from=base)
+    ib, mb = seamless.stitch(b, xy, positions_from=base)
+    assert ia.shape == ib.shape
+    assert np.allclose(ma.xy, mb.xy)
+
+
+def test_saturated_and_dark_overlaps_are_not_compared(picture):
+    tiles, xy = cut(picture)
+    tiles[4][:] = 4095                     # one tile burnt out
+    img, m = seamless.stitch(tiles, xy)
+    assert np.isfinite(m.coeffs).all()
+    assert abs(m.coeffs[4]).max() < 0.2    # nothing to level it by
+    dark = [np.full((TH, TW), 3, np.uint16) for _ in range(4)]
+    img, m = seamless.stitch(dark, xy[[0, 1, 3, 4]])
+    assert not m.levelled and img.shape[0] > TH
+
+
+def test_tiles_that_do_not_overlap_are_placed_by_the_stage():
+    tiles = [np.full((64, 64), v, np.uint16) for v in (100, 200)]
+    img, m = seamless.stitch(tiles, [(0, 0), (80, 0)])
+    assert img.shape == (64, 144) and not m.levelled
+    assert img[10, 10] == 100 and img[10, 100] == 200 and img[10, 70] == 0
+
+
+def test_a_set_canvas_for_a_time_series(picture):
+    jitter = np.array([(0, 0), (5, -3), (-4, 2), (3, 6), (0, 0), (-6, -5),
+                       (2, 2), (-3, 4), (6, -1)])
+    tiles, xy = cut(picture, jitter=jitter)
+    img, m = seamless.stitch(tiles, xy - xy.min(0))
+    out = seamless.on_canvas(img, m, 2 * STEP + TW, 2 * STEP + TH)
+    assert out.shape == (2 * STEP + TH, 2 * STEP + TW)
+    assert out[300:400, 300:400].std() > 0
+
+
+def test_the_model_can_be_written_down(picture):
+    import json
+    tiles, xy = cut(picture, gains=[1, 2, 1, 2, 1, 2, 1, 2, 1])
+    _, m = seamless.stitch(tiles, xy)
+    d = json.loads(json.dumps(m.to_json()))
+    assert d['levelled'] and len(d['positions_px']) == 9
+    assert 'overlaps matched' in m.summary()
+
+
+# ------------------------------------------------ colours in the files
+
+def test_a_single_plane_is_written_with_its_colours_look_up_table(tmp_path):
+    import tifffile
+    import well_file
+    img = (np.arange(64 * 48, dtype=np.uint16).reshape(64, 48) * 3)
+    want = {'GREEN': (0, 255, 0), 'RED': (255, 0, 0), 'BLUE': (0, 0, 255),
+            'BF': (255, 255, 255), 'PC': (255, 255, 255), 'DF': (255, 255, 255)}
+    for ch, top in want.items():
+        path = str(tmp_path / f'snap_{ch}_20261214.tiff')
+        well_file.write_plane(path, img, um_per_px=1.5)     # colour from the name
+        with tifffile.TiffFile(path) as t:
+            lut = np.asarray(t.imagej_metadata['LUTs']).reshape(-1, 3, 256)[0]
+            assert tuple(int(v) for v in lut[:, -1]) == top
+            assert np.array_equal(t.asarray(), img)          # values untouched
+    assert well_file.channel_of_name('C4_TA1_Z001_GREEN_t0001.tiff') == 'GREEN'
+    assert well_file.channel_of_name('stitched_BF_RED.tiff') is None
+    rgb = np.zeros((8, 8, 3), np.uint8)
+    well_file.write_plane(str(tmp_path / 'view.tiff'), rgb)  # colour picture: plain
+    assert tifffile.imread(str(tmp_path / 'view.tiff')).shape == (8, 8, 3)
+    assert well_file.ome_color('GREEN') == 16711935 and well_file.ome_color('BF') == -1

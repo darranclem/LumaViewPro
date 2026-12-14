@@ -279,6 +279,67 @@ def tile_grid(rows: int, cols: int, fov_x_mm: float, fov_y_mm: float,
     return out
 
 
+def clamp_to_well(dx_mm: float, dy_mm: float, well_x_mm: float,
+                  well_y_mm: float, shape: str) -> tuple[float, float]:
+    """The point (dx, dy) mm from a well's centre, brought inside the
+    well's outline: a square well keeps each coordinate within half its
+    size; a round one pulls the point straight toward the centre onto
+    the rim (an ellipse when the two sizes differ). A point inside is
+    returned as it is. This is the one rule for where a well's centre
+    point may lie (dragging it on the map, setting it, reading it back)."""
+    a, b = max(well_x_mm, 0.0) / 2.0, max(well_y_mm, 0.0) / 2.0
+    dx, dy = float(dx_mm), float(dy_mm)
+    if shape == 'square':
+        return min(max(dx, -a), a), min(max(dy, -b), b)
+    if a <= 0 or b <= 0:
+        return 0.0, 0.0
+    r = math.hypot(dx / a, dy / b)
+    if r <= 1.0:
+        return dx, dy
+    return dx / r, dy / r
+
+
+def in_well(dx_mm: float, dy_mm: float, well_x_mm: float, well_y_mm: float,
+            shape: str, tol_mm: float = 1e-3) -> bool:
+    """Is (dx, dy) mm from a well's centre inside the well's outline
+    (the rim counts)? The same rule as :func:`clamp_to_well`."""
+    cx, cy = clamp_to_well(dx_mm, dy_mm, well_x_mm, well_y_mm, shape)
+    return abs(cx - dx_mm) <= tol_mm and abs(cy - dy_mm) <= tol_mm
+
+
+def centred_sites(rows: int, cols: int, fov_x_mm: float, fov_y_mm: float,
+                  overlap_pct: float,
+                  centre_mm: tuple[float, float] = (0.0, 0.0)
+                  ) -> list[Offset]:
+    """The fields of one well around its centre point: a rows x cols tile
+    array (see :func:`tile_grid`) whose middle is ``centre_mm`` (mm from
+    the well's centre). 1 x 1 is the single field, P1."""
+    cx, cy = centre_mm
+    if max(int(rows), 1) * max(int(cols), 1) == 1:
+        return [(point_label(0), cx, cy)]
+    return [(label, cx + dx, cy + dy) for label, dx, dy in
+            tile_grid(rows, cols, fov_x_mm, fov_y_mm, overlap_pct)]
+
+
+_PLAIN_TILE = re.compile(r'^T([A-Z]+)(\d+)$')
+
+
+def array_of_sites(sites) -> tuple[int, int] | None:
+    """(rows, columns) of the tile array the site labels come from (TA1
+    .. the highest row letters and column number among them); None when
+    none of them is a tile label."""
+    rows = cols = 0
+    for site in sites:
+        m = _PLAIN_TILE.match(str(site or ''))
+        if not m:
+            continue
+        r = 0
+        for ch in m.group(1):
+            r = r * 26 + (ord(ch) - 64)
+        rows, cols = max(rows, r), max(cols, int(m.group(2)))
+    return (rows, cols) if rows and cols else None
+
+
 def _tiles_to_span(length_mm: float, fov_mm: float, step_mm: float) -> int:
     """Fewest tiles whose union is at least ``length_mm`` long."""
     if length_mm <= fov_mm or step_mm <= 0:

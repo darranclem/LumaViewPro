@@ -15,7 +15,7 @@ from kivy.uix.popup import Popup
 from kivy.uix.slider import Slider
 from kivy.uix.spinner import Spinner
 
-TINTS = {'BLUE': (0.3, 0.95, 1.0), 'GREEN': (0.35, 1.0, 0.35),
+TINTS = {'BLUE': (0.3, 0.55, 1.0), 'GREEN': (0.35, 1.0, 0.35),
          'RED': (1.0, 0.35, 0.3)}
 
 

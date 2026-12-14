@@ -25,6 +25,18 @@ Shading correction (``shading``):
 
 The work runs on its own thread and reads the saved raw files back from
 disk, so it never delays the acquisition and never changes the raw data.
+
+The planes it reads (with the multi-page formats, working copies below
+``_processing_planes``) are handed back as soon as nothing needs them any
+more (``release_cb``: the position's composite written, its well's stitch
+for that timepoint written, and with automatic shading the corrected copy
+made and the measurement through): they are deleted at once and never
+pile up on the local disk (a run of 2026-12-11 stopped after 16 of 72
+timepoints because they did). Videos are made from the preview PNGs, not
+from the planes. ``switch_off(reason)`` ends the processing for the rest
+of a run (it fell behind, or the disk is low: ``run_space.decide``): what
+is waiting is dropped and handed back, the videos are made from what was
+done.
 Everything is written below the run folder: ``composites/``,
 ``stitched/``, ``previews/``, ``videos/``, ``shading/`` and
 ``shading_corrected/``, with ``processing.log``.
@@ -57,11 +69,11 @@ except Exception:                                   # pragma: no cover
 
 TRANSMITTED = ('BF', 'PC', 'DF')
 # Display colours, the same as the live view.
-CHANNEL_RGB = {
-    'BF': (1.0, 1.0, 1.0), 'PC': (1.0, 1.0, 1.0), 'DF': (1.0, 1.0, 1.0),
-    'BLUE': (0.0, 1.0, 1.0), 'GREEN': (0.0, 1.0, 0.0),
-    'RED': (1.0, 0.0, 0.0),
-}
+# In the files' look-up tables: grey, pure green, red, blue
+# (well_file.CHANNEL_RGB). In rendered pictures and videos blue is drawn a
+# little lighter so it shows on black.
+from well_file import CHANNEL_RGB as FILE_RGB, DISPLAY_RGB as CHANNEL_RGB, \
+    ome_color
 
 # A stitched plane larger than this is made at reduced resolution (the
 # raw tiles keep full resolution).
@@ -347,7 +359,9 @@ def write_hyperstack(path: str, planes, n_z: int, channels: list[str],
     if um_per_px > 0:
         kwargs['resolution'] = (1.0 / um_per_px, 1.0 / um_per_px)
     if big:
-        meta = {'axes': 'ZCYX', 'Channel': {'Name': list(channels)}}
+        meta = {'axes': 'ZCYX',
+                'Channel': {'Name': list(channels),
+                            'Color': [ome_color(ch) for ch in channels]}}
         if um_per_px > 0:
             meta.update(PhysicalSizeX=um_per_px, PhysicalSizeXUnit='µm',
                         PhysicalSizeY=um_per_px, PhysicalSizeYUnit='µm')
@@ -358,7 +372,7 @@ def write_hyperstack(path: str, planes, n_z: int, channels: list[str],
     else:
         meta = {'axes': 'ZCYX', 'unit': 'um',
                 'mode': 'composite' if n_c > 1 else 'grayscale',
-                'LUTs': [_lut(CHANNEL_RGB.get(ch, (1.0, 1.0, 1.0)))
+                'LUTs': [_lut(FILE_RGB.get(ch, (1.0, 1.0, 1.0)))
                          for ch in channels],
                 'Labels': [f'{ch} Z{z + 1:03d}' for z in range(n_z)
                            for ch in channels]}
@@ -404,7 +418,8 @@ class OnlineProcessor:
                  cycles: int = 1, status_cb=None, done_cb=None,
                  max_stitch_pixels: float = MAX_STITCH_PIXELS,
                  shading: str = 'off', flat_field=None, apply_gain=None,
-                 corrected_saver=None, no_well_folder: str = 'positions'):
+                 corrected_saver=None, no_well_folder: str = 'positions',
+                 seamless: bool = True, release_cb=None):
         if shading not in SHADING_MODES:
             raise ValueError(f'shading must be one of {SHADING_MODES}')
         self.base_dir = base_dir
@@ -424,6 +439,10 @@ class OnlineProcessor:
         self.done_cb = done_cb
         self.videos: list[str] = []
         self.max_stitch_pixels = float(max_stitch_pixels)
+        # Stitches as one picture (seamless.py: tiles matched on their
+        # overlaps, each tile's brightness levelled to its neighbours',
+        # blended); off: tiles pasted at their stage positions.
+        self.seamless = bool(seamless)
         self.groups = stitch_groups(self.positions) if self.stitch else {}
         self._group_of = {i: k for k, idx in self.groups.items() for i in idx}
         self._pending: dict[tuple, dict[int, dict]] = {}
@@ -452,9 +471,50 @@ class OnlineProcessor:
         self._first_done: set[int] = set()
         self._held: list[tuple] = []
         self._measured = not self.auto
+        # Planes still needed: (position index, timepoint) -> [uses, paths];
+        # release_cb(paths) is called once a position's uses are through.
+        self._release_cb = release_cb
+        self._uses: dict[tuple[int, int], list] = {}
+        self._sampled: list[tuple[int, int]] = []
+        self.released = 0
+        # Switched off for the rest of the run (switch_off).
+        self.off = False
+        self.off_reason = ''
+        self._load_earlier()
         self._thread = threading.Thread(target=self._run, daemon=True,
                                         name='online-processing')
         self._thread.start()
+
+    def _load_earlier(self) -> None:
+        """A run carried on in its folder (run_guard.resume_offer): the
+        previews of the timepoints taken before stay in the movies, and the
+        shading measured then is used (nothing is measured again)."""
+        root = os.path.join(self.base_dir, 'previews')
+        try:
+            for name in sorted(os.listdir(root)):
+                folder = os.path.join(root, name)
+                if os.path.isdir(folder):
+                    frames = sorted(os.path.join(folder, f)
+                                    for f in os.listdir(folder)
+                                    if f.lower().endswith('.png'))
+                    if frames:
+                        self._frames[name] = frames
+        except OSError:
+            pass
+        if not self.auto:
+            return
+        gains = {}
+        for ch in self.channels:
+            path = os.path.join(self.base_dir, 'shading', f'gain_{ch}.npy')
+            try:
+                gains[ch] = np.asarray(np.load(path), dtype=np.float32)
+            except Exception:
+                return
+        if gains:
+            self.gains = gains
+            self.shading_text = {ch: 'measured earlier in this run'
+                                 for ch in gains}
+            self._measured = True
 
     # --- called by the acquisition
 
@@ -468,10 +528,97 @@ class OnlineProcessor:
         files = {ch: list(v) for ch, v in files.items() if v}
         if not files:
             return
+        here = (index, timepoint)
+        if self.off:
+            self._give_back([p for v in files.values() for p in v])
+            return
+        # Held while it is handed out; each task that reads the planes
+        # holds them too, until it is through.
+        with self._lock:
+            self._uses[here] = [1, [p for v in files.values() for p in v]]
+        try:
+            self._handout(index, timepoint, files, elapsed_s)
+        finally:
+            self._unpin([here])
+
+    def _hold(self, key: tuple[int, int]) -> None:
+        with self._lock:
+            entry = self._uses.get(key)
+            if entry is not None:
+                entry[0] += 1
+
+    def _unpin(self, keys) -> None:
+        """One use of each of ``keys`` is through: planes nothing needs
+        any more are handed back (deleted by the run)."""
+        free: list[str] = []
+        with self._lock:
+            for key in keys:
+                entry = self._uses.get(key)
+                if entry is None:
+                    continue
+                entry[0] -= 1
+                if entry[0] <= 0:
+                    del self._uses[key]
+                    free.extend(entry[1])
+        self._give_back(free)
+
+    def _give_back(self, paths: list[str]) -> None:
+        if not paths or self._release_cb is None:
+            return
+        try:
+            self._release_cb(list(paths))
+            self.released += len(paths)
+        except Exception:
+            pass
+
+    def backlog_timepoints(self) -> float:
+        """How far behind the processing is: the positions whose planes
+        are still waiting to be used, in timepoints."""
+        with self._lock:
+            n = len(self._uses)
+        return n / max(len(self.positions), 1)
+
+    @staticmethod
+    def _keys_of(task: tuple) -> list[tuple[int, int]]:
+        kind = task[0]
+        if kind in ('correct', 'composite'):
+            return [(task[1], task[2])]
+        if kind == 'stitch':
+            return [(i, task[2]) for i in task[3]]
+        return []
+
+    def switch_off(self, reason: str) -> None:
+        """No more processing in this run: what waits is dropped and its
+        planes handed back; the videos are still made (from the previews
+        so far) when the run finishes."""
+        with self._lock:
+            if self.off:
+                return
+            self.off = True
+            self.off_reason = reason
+            held, self._held = self._held, []
+            pending, self._pending = dict(self._pending), {}
+            sampled, self._sampled = self._sampled, []
+            self._measured = True
+        self.notes.append(f'online processing switched off: {reason}')
+        self._log(f'SWITCHED OFF for the rest of the run: {reason}')
+        keys: list = list(sampled)
+        for task in held:
+            keys.extend(self._keys_of(task))
+        for (gkey, tp), got in pending.items():
+            keys.extend((i, tp) for i in got)
+        self._unpin(keys)
+
+    def _handout(self, index: int, timepoint: int, files: dict,
+                 elapsed_s: float) -> None:
+        here = (index, timepoint)
         if self.auto:
+            self._hold(here)
             self._put(('correct', index, timepoint, files))
         key = self._group_of.get(index)
         if key is not None:
+            # Held until the well's stitch of this timepoint is made.
+            self._hold(here)
             with self._lock:
                 got = self._pending.setdefault((key, timepoint), {})
                 got[index] = files
@@ -481,6 +628,7 @@ class OnlineProcessor:
             if ready:
                 self._put(('stitch', key, timepoint, got, elapsed_s))
         elif self.compose:
+            self._hold(here)
             self._put(('composite', index, timepoint, files, elapsed_s))
         if self.auto:
             # Sampled after the products are queued, so the last position
@@ -489,9 +637,13 @@ class OnlineProcessor:
 
     def _put(self, task: tuple) -> None:
         with self._lock:
-            if not self._measured:
+            off = self.off
+            if not off and not self._measured:
                 self._held.append(task)
                 return
+        if off:
+            self._unpin(self._keys_of(task))
+            return
         self._q.put(task)
 
     def _shading_sample(self, index: int, timepoint: int,
@@ -505,6 +657,11 @@ class OnlineProcessor:
                     self._samples.setdefault(ch, []).append(
                         paths[len(paths) // 2])
                 self._first_done.add(index)
+                if not self._measured and not self.off and \
+                        (index, timepoint) in self._uses:
+                    # Held until the shading is measured.
+                    self._uses[(index, timepoint)][0] += 1
+                    self._sampled.append((index, timepoint))
             complete = (timepoint > 1 or
                         len(self._first_done) >= len(self.positions))
         if complete:
@@ -526,7 +683,10 @@ class OnlineProcessor:
         from what is complete, then end. Does not wait."""
         with self._lock:
             left = sorted(self._pending)
+            got_left = dict(self._pending)
             self._pending.clear()
+        self._unpin([(i, tp) for (key, tp), got in got_left.items()
+                     for i in got])
         for key, tp in left:
             self.notes.append(f'{group_name(key) or "tiles"} t{tp:04d} not '
                               f'stitched: not all of its tiles were acquired')
@@ -567,12 +727,22 @@ class OnlineProcessor:
             task = self._q.get()
             if task is None:
                 break
+            if task[0] == 'measure':
+                with self._lock:
+                    keys, self._sampled = self._sampled, []
+            else:
+                keys = self._keys_of(task)
             try:
-                getattr(self, '_do_' + task[0])(*task[1:])
+                if not (self.off and task[0] != 'videos'):
+                    getattr(self, '_do_' + task[0])(*task[1:])
             except Exception:
-                self.counts['errors'] += 1
-                self._log(f'ERROR in {task[0]} {task[1:3]}\n'
-                          f'{traceback.format_exc()}')
+                if not self.off:     # its planes may be gone: not an error
+                    self.counts['errors'] += 1
+                    self._log(f'ERROR in {task[0]} {task[1:3]}\n'
+                              f'{traceback.format_exc()}')
+            finally:
+                # Its planes are no longer needed by it.
+                self._unpin(keys)
             if self._finishing:
                 self._status(f'Acquisition done; processing, '
                              f'{self._q.qsize()} tasks left...')
@@ -787,16 +957,56 @@ class OnlineProcessor:
         mids: dict[str, np.ndarray] = {}
         pv = max(max(width, height) // PREVIEW_MAX_SIDE, 1)
 
+        def tiles_of(ch, z):
+            return [shrink(self._read(plane_path(got[i][ch], z), ch), factor)
+                    for i in members]
+
+        # As one picture: the tile positions from the overlaps of all
+        # colours' middle planes, then each colour's own levelling (from
+        # its middle plane, used for all its planes).
+        models: dict = {}
+        how = 'by stage position'
+        if self.seamless and len(members) > 1:
+            try:
+                import seamless as sm
+                mid_tiles = {ch: tiles_of(ch, mid) for ch in chans}
+                pos, matched, pairs = sm.register(
+                    [mid_tiles[ch] for ch in chans],
+                    np.asarray(offsets, dtype=np.float64))
+                for ch in chans:
+                    models[ch] = sm.solve(mid_tiles[ch], pos,
+                                          do_register=False)
+                    models[ch].matched, models[ch].pairs = matched, pairs
+                    # The display range from the whole well, not from its
+                    # first tile (fixed at the first timepoint).
+                    ranges[ch] = self._fixed_range(
+                        name + '/well', ch, np.concatenate(
+                            [t[::8, ::8].ravel()
+                             for t in mid_tiles[ch]]).reshape(1, -1))
+                del mid_tiles
+                how = ('as one picture (tiles matched on their overlaps, '
+                       'each tile levelled to its neighbours, blended): '
+                       + '; '.join(f'{ch}: {models[ch].summary()}'
+                                   for ch in chans))
+            except Exception as e:     # never lose the stitch to it
+                models = {}
+                self._log(f'{name} t{timepoint:04d}: seamless stitching '
+                          f'failed ({e}); tiles pasted by stage position')
+
         def one(ch, z):
-            tiles = (shrink(self._read(plane_path(got[i][ch], z), ch),
-                            factor) for i in members)
-            plane = stitch_plane(tiles, offsets, margins, tw_s, th_s,
-                                 first.dtype)
+            if ch in models:
+                import seamless as sm
+                plane = sm.on_canvas(
+                    sm.blend(tiles_of(ch, z), models[ch], dtype=first.dtype),
+                    models[ch], width, height)
+            else:
+                plane = stitch_plane(tiles_of(ch, z), offsets, margins,
+                                     tw_s, th_s, first.dtype)
             if z == mid:
                 mids[ch] = shrink(plane, pv)
             return plane
 
-        info = (f'Stitched from {len(members)} tiles by stage position; '
+        info = (f'Stitched from {len(members)} tiles {how}; '
                 f'Z001 is the top plane.' + self._shading_info(chans)
                 + (f' Reduced {factor}x to stay under '
                    f'{self.max_stitch_pixels / 1e6:.0f} megapixels; the '
@@ -821,6 +1031,9 @@ class OnlineProcessor:
         if factor > 1 and timepoint == 1:
             self._log(f'{name}: stitched at 1/{factor} resolution '
                       f'({width} x {height} px)')
+        if models:
+            self._log(f'{name} t{timepoint:04d}: ' + '; '.join(
+                f'{ch}: {models[ch].summary()}' for ch in chans))
         self.counts['stitches'] += 1
         if self.cycles > 1:
             self._preview(name, timepoint, mids, ranges, elapsed_s)

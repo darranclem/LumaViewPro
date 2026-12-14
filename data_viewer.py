@@ -63,7 +63,7 @@ CHANNELS = ('BF', 'PC', 'DF', 'BLUE', 'GREEN', 'RED')
 TRANSMITTED = ('BF', 'PC', 'DF')
 TINTS = {
     'BF': (1.0, 1.0, 1.0), 'PC': (1.0, 1.0, 1.0), 'DF': (1.0, 1.0, 1.0),
-    'BLUE': (0.0, 1.0, 1.0), 'GREEN': (0.0, 1.0, 0.0), 'RED': (1.0, 0.0, 0.0),
+    'BLUE': (0.2, 0.45, 1.0), 'GREEN': (0.0, 1.0, 0.0), 'RED': (1.0, 0.0, 0.0),
     'LONG': (1.0, 0.0, 1.0),
 }
 
@@ -71,11 +71,12 @@ TINTS = {
 STITCH_OUT = 'viewer_stitched'
 SHADING_OUT = 'viewer_shading'
 EXPORT_OUT = 'viewer_export'
-VIEWER_DIRS = frozenset({STITCH_OUT, SHADING_OUT, EXPORT_OUT})
+SEAMLESS_OUT = 'stitched_seamless'
+VIEWER_DIRS = frozenset({STITCH_OUT, SHADING_OUT, EXPORT_OUT, SEAMLESS_OUT})
 # Never read as data: what was made from a folder's images.
 SKIP_DIRS = frozenset(quark_stitch.OUTPUT_DIRS) | {'_processing_planes'} | VIEWER_DIRS
 # Folders whose images are listed as products (stitched pictures to look at).
-PRODUCT_DIRS = ('quark', 'stitched', STITCH_OUT)
+PRODUCT_DIRS = ('quark', 'stitched', STITCH_OUT, SEAMLESS_OUT)
 
 # Files that mark the folder of one run / scan / recording.
 _MARKERS = (('timeline.csv', 'live experiment'), ('experiment.json', 'protocol run'),
@@ -95,6 +96,21 @@ _TILE_SITE = re.compile(r'^(?:R\d+-)?T([A-Z]+)(\d+)$')
 _IMAGE_EXT = ('.tif', '.tiff', '.png')
 
 
+
+def _swap(tmp: str, path: str) -> None:
+    """``os.replace`` that tries again for up to 3 s: Windows refuses the
+    swap for a moment while another program (virus scanner, indexer, a
+    window reading the file) has the target open."""
+    import time as _time
+    for attempt in range(30):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if attempt == 29:
+                raise
+            _time.sleep(0.1)
+
 class Cancelled(RuntimeError):
     """The job was stopped."""
 
@@ -102,6 +118,31 @@ class Cancelled(RuntimeError):
 def _check(cancel):
     if cancel is not None and cancel.is_set():
         raise Cancelled('stopped')
+
+
+READ_THREADS = 8            # files read at a time (mostly waiting for the disk)
+_POOL = None
+_POOL_LOCK = threading.Lock()
+
+
+def _many(fn, items, cancel=None) -> list:
+    """``fn`` of every item, in order, several at a time: reading a well's
+    tiles from a network drive is mostly waiting (measured 2026-12-14:
+    35 ms a file, one after the other)."""
+    items = list(items)
+
+    def one(item):
+        _check(cancel)
+        return fn(item)
+    if len(items) < 3 or READ_THREADS < 2:
+        return [one(i) for i in items]
+    global _POOL
+    with _POOL_LOCK:
+        if _POOL is None:
+            from concurrent.futures import ThreadPoolExecutor
+            _POOL = ThreadPoolExecutor(max_workers=READ_THREADS,
+                                       thread_name_prefix='data-viewer-read')
+    return list(_POOL.map(one, items))
 
 
 # ------------------------------------------------------------------ reading
@@ -862,6 +903,267 @@ def open_folder(path: str, status_cb=None, cancel=None) -> Catalogue:
     return cat
 
 
+# --------------------------------------------------------------- selection
+
+SELECTION_FILE = 'viewer_selection.json'
+
+
+def _flip(held: set, item, rejected) -> bool:
+    """``item`` put into / taken out of ``held`` (``rejected`` None: the other
+    way round). Returns whether it is rejected now."""
+    if rejected is None:
+        rejected = item not in held
+    if rejected:
+        held.add(item)
+    else:
+        held.discard(item)
+    return bool(rejected)
+
+
+class Selection:
+    """What of a folder is left out of pictures, re-stitched files and videos:
+    tiles (site names per well / group), whole wells, z planes, timepoints
+    (both counted from 0, as the catalogue counts them) and colours. Nothing
+    rejected is the same as no selection. The data is never touched; the
+    selection is kept in ``<folder>/viewer_selection.json`` (``save`` /
+    ``load``; there planes and timepoints are counted from 1, as they are
+    shown)."""
+
+    def __init__(self):
+        self.tiles: dict = {}       # group key -> set of site names
+        self.wells: set = set()     # group keys
+        self.z: set = set()
+        self.t: set = set()
+        self.colours: set = set()
+
+    # --- what is rejected
+
+    @property
+    def empty(self) -> bool:
+        return not (any(self.tiles.values()) or self.wells or self.z or self.t
+                    or self.colours)
+
+    def __bool__(self) -> bool:
+        return not self.empty
+
+    def __eq__(self, other) -> bool:
+        return isinstance(other, Selection) and self.key() == other.key()
+
+    def key(self) -> tuple:
+        """Hashable: for caches of what was made with this selection."""
+        return (tuple(sorted((g, tuple(sorted(s))) for g, s in self.tiles.items() if s)),
+                tuple(sorted(self.wells)), tuple(sorted(self.z)), tuple(sorted(self.t)),
+                tuple(sorted(self.colours)))
+
+    def tiles_of(self, group: str) -> tuple:
+        """The rejected sites of one well / group."""
+        return tuple(sorted(self.tiles.get(group, ()), key=_natural))
+
+    def tile_rejected(self, group: str, site: str) -> bool:
+        return site in self.tiles.get(group, ())
+
+    def pairs(self) -> frozenset:
+        """Every rejected tile as (group, site)."""
+        return frozenset((g, s) for g, sites in self.tiles.items() for s in sites)
+
+    # --- rejecting and taking back (``rejected`` None: switched over)
+
+    def set_tile(self, group: str, site: str, rejected=None) -> bool:
+        now = _flip(self.tiles.setdefault(group, set()), site, rejected)
+        if not self.tiles[group]:
+            del self.tiles[group]
+        return now
+
+    def set_well(self, group: str, rejected=None) -> bool:
+        return _flip(self.wells, group, rejected)
+
+    def set_z(self, z: int, rejected=None) -> bool:
+        return _flip(self.z, int(z), rejected)
+
+    def set_timepoint(self, t: int, rejected=None) -> bool:
+        return _flip(self.t, int(t), rejected)
+
+    def set_colour(self, colour: str, rejected=None) -> bool:
+        return _flip(self.colours, str(colour), rejected)
+
+    def tiles_back(self, group: str | None = None) -> None:
+        """Every tile of ``group`` (None: of every well) back in."""
+        if group is None:
+            self.tiles.clear()
+        else:
+            self.tiles.pop(group, None)
+
+    def clear(self) -> None:
+        self.tiles.clear()
+        for held in (self.wells, self.z, self.t, self.colours):
+            held.clear()
+
+    # --- what is kept
+
+    def groups(self, groups) -> list:
+        """Of these wells / groups (a catalogue: all of its), those not rejected."""
+        if isinstance(groups, Catalogue):
+            groups = list(groups.groups)
+        return [g for g in groups if g not in self.wells]
+
+    def timepoints(self, timepoints) -> list:
+        """Of these timepoints (a catalogue: all of its), those not rejected."""
+        if isinstance(timepoints, Catalogue):
+            timepoints = timepoints.timepoints
+        return [int(t) for t in timepoints if int(t) not in self.t]
+
+    def z_planes(self, n: int) -> list:
+        """Of ``n`` planes, those not rejected (the middle one when all are)."""
+        n = max(int(n), 1)
+        kept = [z for z in range(n) if z not in self.z]
+        return kept or [n // 2]
+
+    def keep_colours(self, colours) -> list:
+        return [c for c in colours if c not in self.colours]
+
+    def sites(self, cat: Catalogue, group: str) -> list:
+        """The sites of a well that are not rejected."""
+        gone = self.tiles.get(group, ())
+        return [s for s in cat.groups[group].positions if s not in gone]
+
+    def summary(self) -> str:
+        if self.empty:
+            return 'nothing rejected'
+        parts = []
+        n = sum(len(s) for s in self.tiles.values())
+        if n:
+            parts.append(f'{n} tile' + ('' if n == 1 else 's') + ' ('
+                         + ', '.join(f'{g}: {" ".join(self.tiles_of(g))}'
+                                     for g in sorted(self.tiles, key=_natural)
+                                     if self.tiles[g])[:120] + ')')
+        if self.wells:
+            parts.append('wells ' + ' '.join(sorted(self.wells, key=_natural)))
+        if self.z:
+            parts.append('z planes ' + ' '.join(str(z + 1) for z in sorted(self.z)))
+        if self.t:
+            ts = sorted(self.t)
+            parts.append('timepoints ' + ' '.join(str(t + 1) for t in ts[:20])
+                         + (f' ... ({len(ts)})' if len(ts) > 20 else ''))
+        if self.colours:
+            parts.append('colours ' + ' '.join(sorted(self.colours)))
+        return 'rejected: ' + '; '.join(parts)
+
+    # --- kept with the folder
+
+    def to_json(self) -> dict:
+        return {'format': 'lvp-viewer-selection-1',
+                'note': 'What the data viewer leaves out of pictures, re-stitched files '
+                        'and videos. z planes and timepoints are counted from 1. The '
+                        'data itself is not changed.',
+                'rejected': {
+                    'tiles': {g: list(self.tiles_of(g))
+                              for g in sorted(self.tiles, key=_natural) if self.tiles[g]},
+                    'wells': sorted(self.wells, key=_natural),
+                    'z_planes': [z + 1 for z in sorted(self.z)],
+                    'timepoints': [t + 1 for t in sorted(self.t)],
+                    'colours': sorted(self.colours)}}
+
+    @classmethod
+    def from_json(cls, doc) -> 'Selection':
+        sel = cls()
+        r = doc.get('rejected') if isinstance(doc, dict) else None
+        if not isinstance(r, dict):
+            return sel
+        tiles = r.get('tiles')
+        if isinstance(tiles, dict):
+            for g, sites in tiles.items():
+                if isinstance(sites, (list, tuple)) and sites:
+                    sel.tiles[str(g)] = {str(s) for s in sites}
+        sel.wells = {str(w) for w in r.get('wells') or ()}
+        sel.colours = {str(c) for c in r.get('colours') or ()}
+        for name, held in (('z_planes', sel.z), ('timepoints', sel.t)):
+            for v in r.get(name) or ():
+                try:
+                    if int(v) >= 1:
+                        held.add(int(v) - 1)
+                except (TypeError, ValueError):
+                    continue
+        return sel
+
+    @staticmethod
+    def path_in(folder: str) -> str:
+        return os.path.join(folder, SELECTION_FILE)
+
+    @classmethod
+    def load(cls, folder: str) -> 'Selection':
+        """The selection kept with ``folder`` (an empty one when there is none
+        or it cannot be read)."""
+        path = cls.path_in(folder)
+        if not os.path.isfile(path):
+            return cls()
+        return cls.from_json(_load_json(path))
+
+    def save(self, folder: str) -> str | None:
+        """Write ``<folder>/viewer_selection.json``. With nothing rejected a
+        file is only written when there is one already (to say so). Returns
+        the path written (None: nothing to write); OSError when the folder
+        cannot be written to."""
+        path = self.path_in(folder)
+        if self.empty and not os.path.exists(path):
+            return None
+        tmp = path + '.part'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(self.to_json(), f, indent=1)
+        _swap(tmp, path)
+        return path
+
+
+def _rejected(exclude) -> tuple[frozenset, frozenset]:
+    """(tiles as (group, site), whole groups) of what is to be left out: a
+    ``Selection``, or (group, site) pairs and group keys mixed."""
+    if exclude is None:
+        return frozenset(), frozenset()
+    if isinstance(exclude, Selection):
+        return exclude.pairs(), frozenset(exclude.wells)
+    pairs, wells = set(), set()
+    for e in exclude:
+        if isinstance(e, str):
+            wells.add(e)
+        else:
+            pairs.add((e[0], e[1]))
+    return frozenset(pairs), frozenset(wells)
+
+
+def _zkey(z):
+    """``z`` as the readers take it: None (the middle plane), one plane, or a
+    tuple of planes (their maximum projection)."""
+    if z is None or isinstance(z, (int, np.integer)):
+        return z
+    zs = tuple(sorted({int(v) for v in z}))
+    if not zs:
+        return None
+    return zs[0] if len(zs) == 1 else zs
+
+
+def read_plane(p: Position, colour: str, t: int = 0, z=None, level: int = 0):
+    """``Position.read``, or for a tuple of planes their maximum projection
+    (planes the colour does not have are left out)."""
+    if not isinstance(z, tuple):
+        return p.read(colour, t, z, level)
+    n = p.n_z(colour)
+    out = None
+    for zi in z:
+        if zi >= n:
+            continue
+        img = p.read(colour, t, zi, level)
+        if img is not None:
+            out = img if out is None else np.maximum(out, img)
+    if out is None:
+        out = p.read(colour, t, min(z), level)
+    return out
+
+
+def _z_words(z) -> str:
+    if isinstance(z, tuple):
+        return 'maximum of z planes ' + ' '.join(str(v + 1) for v in z)
+    return ''
+
+
 # ------------------------------------------------------------------ layout
 
 @dataclass
@@ -878,6 +1180,7 @@ class TileRect:
     y_um: float
     xy_known: bool = True
     missing: bool = False
+    rejected: bool = False          # left out on purpose (``Selection``)
 
     def contains(self, px: float, py: float) -> bool:
         return self.x <= px < self.x + self.w and self.y <= py < self.y + self.h
@@ -932,6 +1235,7 @@ class WellRect:
     h: float
     outline: tuple | None = None    # (centre x, centre y, width, height, 'round' | 'square')
     key: str = ''                   # the group's key in the catalogue
+    rejected: bool = False          # left out on purpose (``Selection``)
 
     def contains(self, px: float, py: float) -> bool:
         if self.x <= px < self.x + self.w and self.y <= py < self.y + self.h:
@@ -1039,6 +1343,7 @@ def _assemble(positions, read, px_scale: float, level_for, A=None, cancel=None,
     H = max(int(math.ceil((y1 - y0) / px_scale)), 1)
     canvas = _Canvas(H, W)
     rects = []
+    chunk: list = []
     for i, (p, (lx, ly, lw, lh)) in enumerate(zip(positions, lay)):
         _check(cancel)
         if status_cb is not None and i % 16 == 0 and len(positions) > 16:
@@ -1047,7 +1352,10 @@ def _assemble(positions, read, px_scale: float, level_for, A=None, cancel=None,
                      y=(ly - y0) / px_scale, w=lw / px_scale, h=lh / px_scale,
                      x_um=p.x_um, y_um=p.y_um, xy_known=p.xy_known)
         rects.append(r)
-        img = read(p, level_for(p))
+        if i % 32 == 0:
+            # (32 at a time: read together, blended one after the other)
+            chunk = _many(lambda q: read(q, level_for(q)), positions[i:i + 32], cancel)
+        img = chunk[i % 32]
         if img is None:
             r.missing = True
             continue
@@ -1079,10 +1387,12 @@ def _gain_level(p: Position, side: int = GAIN_SIDE) -> int:
 
 
 def _fields(cat: Catalogue, colour: str, groups=None, t: int = 0, z=None,
-            max_tiles: int = 64, cancel=None):
+            max_tiles: int = 64, cancel=None, skip=()):
     """Up to ``max_tiles`` fields of ``colour`` at ``t`` (one size, the size most
-    have), read at most ``GAIN_SIDE`` a side, with their positions."""
-    ps = [p for p in cat.positions(groups) if p.has(colour, t)]
+    have), read at most ``GAIN_SIDE`` a side, with their positions. ``skip``:
+    (group, site) of tiles that are not used."""
+    ps = [p for p in cat.positions(groups) if p.has(colour, t)
+          and (p.group, p.site) not in skip]
     if not ps:
         raise ValueError(f'no {colour} images at timepoint {t + 1}')
     sizes: dict = {}
@@ -1092,9 +1402,7 @@ def _fields(cat: Catalogue, colour: str, groups=None, t: int = 0, z=None,
     ps = _sample([p for p in ps if p.shape == shape], max_tiles)
     level = _gain_level(ps[0])
     frames, used = [], []
-    for p in ps:
-        _check(cancel)
-        img = p.read(colour, t, z, level)
+    for p, img in zip(ps, _many(lambda q: read_plane(q, colour, t, z, level), ps, cancel)):
         if img is not None:
             frames.append(img)
             used.append(p)
@@ -1102,18 +1410,22 @@ def _fields(cat: Catalogue, colour: str, groups=None, t: int = 0, z=None,
 
 
 def measure_gain(cat: Catalogue, colour: str, groups=None, t: int = 0, z=None,
-                 max_tiles: int = 64, cancel=None):
+                 max_tiles: int = 64, cancel=None, skip=()):
     """The shading of ``colour``, measured from the tiles themselves
     (``shading_models.from_tiles``: Quark's shared pattern when it is
     installed, else the overlaps of neighbouring tiles, else a curved surface
     per lit tile). Returns (gain map with mean 1, at a reduced size; how in
-    words). Kept once measured."""
+    words). Kept once measured. ``skip``: (group, site) of tiles not used."""
     import shading_models
+    z = _zkey(z)
+    skip = frozenset(skip or ())
     key = (colour, None if groups is None else tuple(groups), int(t), z, int(max_tiles))
+    if skip:
+        key += (skip,)
     got = cat._gains.get(key)
     if got is not None:
         return got
-    frames, used, level = _fields(cat, colour, groups, t, z, max_tiles, cancel)
+    frames, used, level = _fields(cat, colour, groups, t, z, max_tiles, cancel, skip)
     if not frames:
         raise ValueError(f'no {colour} images could be read')
     lay = _layout(used)
@@ -1132,28 +1444,37 @@ def measure_gain(cat: Catalogue, colour: str, groups=None, t: int = 0, z=None,
 
 
 def measure_basic(cat: Catalogue, colour: str, groups=None, t: int = 0, z=None,
-                  max_tiles: int = 64, cancel=None):
+                  max_tiles: int = 64, cancel=None, skip=()):
     """Quark's BaSiC flat field of ``colour`` from the tiles (needs Quark):
     (flat with mean 1, how in words)."""
-    frames, _used, _level = _fields(cat, colour, groups, t, z, max_tiles, cancel)
+    frames, _used, _level = _fields(cat, colour, groups, t, _zkey(z), max_tiles, cancel,
+                                    frozenset(skip or ()))
     flat, _dark, info = quark_stitch.shading_from_fields(frames)
     return flat, quark_stitch.describe_basic(info)
 
 
+_FLATTEN_LOCK = threading.Lock()
+
+
 def _flatten(img: np.ndarray, model=None, strength: float = 1.0) -> np.ndarray:
     try:
-        return quark_stitch.flatten_field(img, model, strength, fit_range=False)[0]
+        with _FLATTEN_LOCK:         # (tiles are read several at a time)
+            return quark_stitch.flatten_field(img, model, strength, fit_range=False)[0]
     except ValueError:
         return img                  # too dark to measure: as it is
 
 
-def _shader(cat, colour, shading, groups, t, z, cancel, model=None):
-    """(function tile -> corrected tile, words)."""
+def _shader(cat, colour, shading, groups, t, z, cancel, model=None, skip=()):
+    """(function tile -> corrected tile, words). ``shading`` may be a gain
+    map itself (one flat field measured elsewhere, ``process_gain``)."""
+    import shading_models
+    if isinstance(shading, np.ndarray):
+        return ((lambda img: shading_models.divide(img, shading)),
+                'one flat field of the run divided out')
     if shading in (None, '', 'none'):
         return None, ''
     if shading == 'tiles':
-        import shading_models
-        gain, how = measure_gain(cat, colour, groups, t, z, cancel=cancel)
+        gain, how = measure_gain(cat, colour, groups, t, z, cancel=cancel, skip=skip)
         return (lambda img: shading_models.divide(img, gain)), f'shading divided out ({how})'
     if shading == 'flatten':
         if not quark_stitch.available():
@@ -1164,8 +1485,9 @@ def _shader(cat, colour, shading, groups, t, z, cancel, model=None):
 
 # ---------------------------------------------------------------- mosaics
 
-STITCH_METHODS = ('auto', 'stage', 'quark')
-STITCH_LABELS = {'auto': 'Quark when installed, else stage positions',
+STITCH_METHODS = ('auto', 'seamless', 'stage', 'quark')
+STITCH_LABELS = {'auto': 'as one picture (tiles matched and levelled)',
+                 'seamless': 'as one picture (tiles matched and levelled) ',
                  'stage': 'blended at the stage positions',
                  'quark': 'Quark (positions refined from the overlaps)'}
 
@@ -1243,10 +1565,19 @@ def _quark_mosaic(positions, frames, present, colour, level, max_pixels, shade_t
 def well_mosaic(cat: Catalogue, well: str, colour: str, t: int = 0, z=None,
                 level: int | None = None, *, method: str = 'stage',
                 shading: str = 'none', max_pixels: float = VIEW_PIXELS, A=None,
-                cancel=None, status_cb=None) -> Mosaic:
+                cancel=None, status_cb=None, exclude=(), anchor=None) -> Mosaic:
     """The tiles of one well (any group) placed where the stage was and
     blended, at reduced level ``level`` (None: the finest that fits
     ``max_pixels``), with each tile's rectangle in the picture.
+
+    ``exclude``: site names left out (rejected tiles): the picture is made
+    from the others, shading is not measured from them, and their
+    rectangles are given where they would lie, marked ``rejected`` and
+    ``missing`` (outside the picture when nothing else reaches there).
+    ``z``: a plane, None (the middle one) or several planes (their maximum
+    projection). ``anchor``: (t, z) whose tiles are matched instead of this
+    timepoint's and plane's, so that every frame of a video and every plane
+    of a file has its tiles at the same places.
 
     ``method``: 'stage' (blended at the stage positions, as
     ``multi_acquire.mosaic``), 'quark' (Quark's ``stitch_well``: positions
@@ -1255,24 +1586,76 @@ def well_mosaic(cat: Catalogue, well: str, colour: str, t: int = 0, z=None,
     ``shading``: 'none', 'tiles' (measured from the well's tiles; with Quark's
     stitch, Quark measures it itself) or 'flatten' (each tile flattened from
     itself by Quark)."""
-    positions = _group_positions(cat, well)
-    if level is None:
-        level = auto_level(positions, int(math.sqrt(max_pixels)))
-    level = max(int(level), 0)
+    everything = _group_positions(cat, well)
+    gone = set(exclude or ())
+    positions = [p for p in everything if p.site not in gone]
+    if not positions:
+        raise ValueError(f'{well}: every tile is rejected')
     if method not in STITCH_METHODS:
         raise ValueError(f'method must be one of {STITCH_METHODS}')
-    use_quark = method == 'quark' or (method == 'auto' and quark_stitch.available()
-                                      and len(positions) > 1)
+    z = _zkey(z)
+    if level is None:
+        # (from all the tiles: rejecting one does not change the level shown)
+        level = auto_level(everything, int(math.sqrt(max_pixels)))
+    level = max(int(level), 0)
+    skip = frozenset((well, s) for s in gone)
+    m = _well_mosaic(cat, well, positions, colour, t, z, level, method, shading,
+                     max_pixels, A, cancel, status_cb, skip, anchor)
+    if _z_words(z):
+        m.how += '; ' + _z_words(z)
+    if len(positions) == len(everything):
+        return m
+    # The rejected tiles' rectangles, where the stage says they are.
+    p0 = positions[0]
+    by_id = {id(p): r for p, r in zip(positions, m.tiles)}
+    rects = []
+    for p in everything:
+        r = by_id.get(id(p))
+        if r is None:
+            d = np.array([p.x_um - p0.x_um, p.y_um - p0.y_um], dtype=np.float64)
+            c = d / p0.um if A is None else -(np.asarray(A, dtype=np.float64) @ d)
+            s = p.um / p0.um
+            w, h = p.shape[1] * s, p.shape[0] * s
+            r = TileRect(group=p.group, site=p.site,
+                         x=(float(c[0]) - w / 2.0 - m.origin_px[0]) / m.px_scale,
+                         y=(float(c[1]) - h / 2.0 - m.origin_px[1]) / m.px_scale,
+                         w=w / m.px_scale, h=h / m.px_scale, x_um=p.x_um, y_um=p.y_um,
+                         xy_known=p.xy_known, missing=True, rejected=True)
+        rects.append(r)
+    m.tiles = rects
+    n = len(everything) - len(positions)
+    m.how += f'; {n} rejected tile' + ('' if n == 1 else 's') + ' left out'
+    return m
+
+
+def _well_mosaic(cat, well, positions, colour, t, z, level, method, shading, max_pixels,
+                 A, cancel, status_cb, skip=frozenset(), anchor=None) -> Mosaic:
+    """``well_mosaic`` of the positions given."""
+    use_quark = method == 'quark'
+    if method in ('auto', 'seamless') and len(positions) > 1 and A is None:
+        try:
+            m = _seamless_mosaic(cat, well, positions, colour, t, z, level, shading,
+                                 max_pixels, cancel, status_cb, skip, anchor)
+        except Cancelled:
+            raise
+        except Exception as e:
+            if status_cb is not None:
+                status_cb(f'{well} could not be stitched as one picture ({e}): blended '
+                          f'at the stage positions')
+            m = None
+        if m is not None:
+            return m
     if method == 'quark' and not quark_stitch.available():
         raise quark_stitch.QuarkUnavailable(quark_stitch.why_unavailable())
     if use_quark and A is not None:
         use_quark = method == 'quark'
     shade_fn, shade_words = (None, '')
     if not (use_quark and shading == 'tiles'):
-        shade_fn, shade_words = _shader(cat, colour, shading, [well], t, z, cancel)
+        shade_fn, shade_words = _shader(cat, colour, shading, [well], t, z, cancel,
+                                        skip=skip)
 
     def read(p, lvl):
-        img = p.read(colour, t, z, lvl)
+        img = read_plane(p, colour, t, z, lvl)
         if img is not None and shade_fn is not None:
             img = shade_fn(img)
         return img
@@ -1349,12 +1732,266 @@ def well_mosaic(cat: Catalogue, well: str, colour: str, t: int = 0, z=None,
                   origin_px=origin, ref=(p0.x_um, p0.y_um, p0.um), how=how, level=level, A=A)
 
 
+def _seamless_positions(cat: Catalogue, well: str, positions, t, z, level, k, cancel):
+    """The tiles' top-left px (at ``level`` reduced ``k`` x) matched on their
+    overlaps, the same for every colour of the well at this timepoint (kept
+    with the catalogue): (present positions, xy, matched, pairs, shape)."""
+    import seamless
+    # (with the sites matched: rejecting a tile is another set of positions)
+    key = (well, int(t), z, int(level), int(k), tuple(p.site for p in positions))
+    store = cat.__dict__.setdefault('_seamless_xy', {})
+    if key in store:
+        return store[key]
+    f = (2 ** level) * k
+    lay = _layout(positions)
+    # The colours to match on: transmitted light first (most structure).
+    cols = sorted({c for p in positions for c in p.colours},
+                  key=lambda c: (c not in TRANSMITTED, c))
+    sets, present, shape = [], None, None
+    for c in cols[:3]:
+        _check(cancel)
+        tiles, got = [], []
+        imgs = _many(lambda q, c=c: read_plane(q, c, t, z, level) if q.has(c, t) else None,
+                     positions, cancel)
+        for p, img in zip(positions, imgs):
+            if img is not None and k > 1:
+                img = _resize(img, max(img.shape[1] // k, 1), max(img.shape[0] // k, 1))
+            if img is not None and (shape is None or img.shape == shape):
+                shape = img.shape
+                tiles.append(img)
+                got.append(p)
+        if present is None:
+            present = got
+        if [id(p) for p in got] == [id(p) for p in present] and len(got) > 1:
+            sets.append(tiles)
+    if not sets:
+        return None
+    idx = [positions.index(p) for p in present]
+    xy = np.array([[lay[i][0] / f, lay[i][1] / f] for i in idx], dtype=np.float64)
+    pos, matched, pairs = seamless.register(sets, xy, cancel=(
+        (lambda: bool(cancel.is_set())) if hasattr(cancel, 'is_set') else cancel))
+    out = (present, pos, matched, pairs, shape, xy)
+    if len(store) > 64:
+        store.clear()
+    store[key] = out
+    return out
+
+
+def _seamless_mosaic(cat: Catalogue, well: str, positions, colour, t, z, level, shading,
+                     max_pixels, cancel, status_cb, skip=frozenset(), anchor=None):
+    """The well as one picture (seamless.py); None when its tiles do not
+    overlap (the caller blends them at the stage positions)."""
+    import seamless
+    lay = _layout(positions)
+    if len({(round(r[2]), round(r[3])) for r in lay}) != 1:
+        return None                       # tiles of different sizes
+    span = (max(r[0] + r[2] for r in lay) - min(r[0] for r in lay)) * \
+           (max(r[1] + r[3] for r in lay) - min(r[1] for r in lay)) / (4 ** level)
+    k = max(int(math.ceil(math.sqrt(span / float(max_pixels)))), 1)
+    f = (2 ** level) * k
+    if status_cb is not None:
+        status_cb(f'Stitching {well} {colour} as one picture...')
+    at, az = (int(anchor[0]), _zkey(anchor[1])) if anchor is not None else (t, z)
+    found = _seamless_positions(cat, well, positions, at, az, level, k, cancel)
+    if found is not None and (at, az) != (t, z):
+        # Matched at another timepoint: only good when every tile taken now
+        # was taken then as well.
+        then = {id(p) for p in found[0]}
+        if any(id(p) not in then for p in positions if p.has(colour, t)):
+            found = None
+    if found is None and (at, az) != (t, z):
+        found = _seamless_positions(cat, well, positions, t, z, level, k, cancel)
+    if found is None:
+        return None
+    present, pos, matched, pairs, shape, xy0 = found
+    if not pairs:
+        return None
+    shade_fn, shade_words = _shader(cat, colour, shading, [well], t, z, cancel, skip=skip)
+    tiles, keep = [], []
+    imgs = _many(lambda q: read_plane(q, colour, t, z, level) if q.has(colour, t) else None,
+                 present, cancel)
+    for i, (p, img) in enumerate(zip(present, imgs)):
+        _check(cancel)
+        if img is None:
+            continue
+        if shade_fn is not None:
+            img = shade_fn(img)
+        if k > 1:
+            img = _resize(img, max(img.shape[1] // k, 1), max(img.shape[0] // k, 1))
+        if img.shape != shape:
+            continue
+        tiles.append(img)
+        keep.append(i)
+    if len(tiles) < 2:
+        return None
+    stop = (lambda: bool(cancel.is_set())) if hasattr(cancel, 'is_set') else cancel
+    model = seamless.solve(tiles, pos[keep], do_register=False, cancel=stop)
+    model.matched, model.pairs = matched, pairs
+    _check(cancel)
+    img = seamless.blend(tiles, model, cancel=stop)
+    _check(cancel)
+    ox, oy = model.origin()
+    by_pos = {id(present[i]): model.xy[n] for n, i in enumerate(keep)}
+    h, w = shape
+    # Tiles without a picture keep their stage place (moved as the first one).
+    first = keep[0]
+    shift = model.xy[0] - xy0[first]
+    rects = []
+    for p, (lx, ly, lw, lh) in zip(positions, lay):
+        q = by_pos.get(id(p))
+        if q is None:
+            q = (lx / f + shift[0], ly / f + shift[1])
+        rects.append(TileRect(group=p.group, site=p.site, x=float(q[0] - ox),
+                              y=float(q[1] - oy), w=float(w), h=float(h), x_um=p.x_um,
+                              y_um=p.y_um, xy_known=p.xy_known,
+                              missing=id(p) not in by_pos))
+    p0 = positions[0]
+    origin = (lay[0][0] - rects[0].x * f, lay[0][1] - rects[0].y * f)
+    how = (f'as one picture: {model.summary()}' + (f', level {level}' if level else '')
+           + (f', reduced {k}x' if k > 1 else '') + (f'; {shade_words}' if shade_words else ''))
+    m = Mosaic(image=img, tiles=rects, px_scale=f, origin_px=origin,
+               ref=(p0.x_um, p0.y_um, p0.um), how=how, level=level, A=None)
+    m.model = model
+    return m
+
+
+RESTITCH_Z = ('all', 'max')
+
+
+def restitch_name(group: str, t: int, z='all') -> str:
+    """The file name (without extension) of a well stitched as one picture
+    at timepoint ``t`` (from 0): every plane, their maximum ('max') or one
+    plane (its number from 0)."""
+    tag = '' if z == 'all' else '_max' if z == 'max' else f'_z{int(z) + 1:02d}'
+    return f'{_clean(group)}_stitched{tag}_t{int(t) + 1:04d}'
+
+
+def restitch_run(cat: Catalogue, groups=None, timepoints=None, colours=None,
+                 level: int = 0, out_dir: str | None = None,
+                 max_pixels: float = FILE_PIXELS, status_cb=None, cancel=None, *,
+                 selection: Selection | None = None, z='all',
+                 overwrite: bool = False) -> list[str]:
+    """Every well (all, or ``groups``) of a run stitched as one picture at
+    every timepoint (all, or ``timepoints``, counted from 0), all its colours
+    and z planes in ONE file each with the colours' own look-up tables:
+    ``<out_dir>/<well>_stitched_t####.tiff`` (default ``<folder>/
+    stitched_seamless``) and ``<same name>.json`` (how it was made, per
+    colour). Files that exist are left (a run cut short carries on) unless
+    ``overwrite``. The originals are never changed. Returns the paths written.
+
+    ``selection``: its rejected wells, tiles, timepoints, colours and z
+    planes are left out (and recorded in the ``.json``: a picture made
+    without some tiles says so). ``z``: 'all' (every plane not rejected),
+    'max' (ONE plane, the maximum projection of the planes not rejected:
+    ``<well>_stitched_max_t####.tiff``) or a plane's number from 0
+    (``<well>_stitched_z##_t####.tiff``). The tiles of every plane and colour
+    of a file lie where the middle plane's overlaps put them."""
+    import online_processing as op
+    sel = selection if selection is not None else Selection()
+    groups = sel.groups(list(cat.groups) if groups is None else list(groups))
+    out_dir = out_dir or output_dir(cat, SEAMLESS_OUT)
+    os.makedirs(out_dir, exist_ok=True)
+    sources = _sources(cat)
+    if z not in RESTITCH_Z:
+        z = int(z)
+    written, kept_other = [], 0
+    for g in groups:
+        gone = sel.tiles_of(g)
+        ps = [p for p in cat.groups[g].positions.values() if p.site not in gone]
+        if len(ps) < 2:
+            continue
+        cols = [c for c in sel.keep_colours(colours or cat.colours)
+                if any(c in p.colours for p in ps)]
+        ts = sorted({t for p in ps for t in p.parts})
+        if timepoints is not None:
+            ts = [t for t in ts if t in set(int(v) for v in timepoints)]
+        ts = sel.timepoints(ts)
+        for t in ts:
+            _check(cancel)
+            name = restitch_name(g, t, z)
+            path = os.path.join(out_dir, name + '.tiff')
+            side = os.path.join(out_dir, name + '.json')
+            if os.path.normcase(os.path.abspath(path)) in sources:
+                raise ValueError(f'{path} is one of the data files: not written over')
+            have = [c for c in cols if all(p.has(c, t) for p in ps)]
+            n_all = max((p.n_z(c) for p in ps for c in have), default=1)
+            used = sel.z_planes(n_all) if n_all > 1 else [0]
+            if z == 'all':
+                zlist = list(used)
+            elif z == 'max':
+                zlist = [tuple(used) if len(used) > 1 else used[0]]
+            else:
+                zlist = [min(max(int(z), 0), n_all - 1)]
+            rejected = {'tiles': list(gone),
+                        'z_planes': [v + 1 for v in sorted(sel.z) if v < n_all]
+                        if n_all > 1 and z in RESTITCH_Z else [],
+                        'colours': sorted(c for c in sel.colours if c in cat.colours)}
+            if os.path.exists(path) and os.path.exists(side) and not overwrite:
+                was = _load_json(side).get('rejected') or {'tiles': [], 'z_planes': [],
+                                                           'colours': []}
+                if was != rejected:
+                    kept_other += 1
+                    if status_cb is not None:
+                        status_cb(f'{name}.tiff is there already, made with other '
+                                  f'rejections: left as it is (choose "overwritten" to '
+                                  f'make it again)')
+                continue
+            if not have:
+                if status_cb is not None:
+                    status_cb(f'{g} t{t + 1}: not all tiles were taken; left out')
+                continue
+            if status_cb is not None:
+                status_cb(f'Stitching {g}, timepoint {t + 1} ({", ".join(have)})...')
+            mid = zlist[len(zlist) // 2]
+            anchor = (t, mid if n_all > 1 else None)
+            planes, hows, um = {}, {}, None
+            for c in have:
+                for k, zi in enumerate(zlist):
+                    m = well_mosaic(cat, g, c, t, zi if n_all > 1 else None, level,
+                                    method='seamless', max_pixels=max_pixels, cancel=cancel,
+                                    exclude=gone, anchor=anchor)
+                    planes[(k, c)] = m.image
+                    um = m.um_per_px
+                    if k == len(zlist) // 2:
+                        hows[c] = m.how
+            shapes = {v.shape for v in planes.values()}
+            if len(shapes) != 1:
+                raise ValueError(f'{g} t{t + 1}: the colours did not come out one size')
+            hh, ww = next(iter(shapes))
+            first = planes[(0, have[0])]
+            ranges = {c: op.display_range(planes[(len(zlist) // 2, c)]) for c in have}
+            tmp = path + '.part'
+            op.write_hyperstack(tmp, (planes[(k, c)] for k in range(len(zlist)) for c in have),
+                                len(zlist), have, hh, ww, first.dtype, ranges=ranges,
+                                um_per_px=um or 0.0,
+                                info='Stitched as one picture (LumaViewPro seamless): '
+                                     + '; '.join(f'{c}: {hows[c]}' for c in have))
+            _swap(tmp, path)
+            with open(side, 'w', encoding='utf-8') as fh:
+                json.dump({'source': cat.root, 'group': g, 'timepoint': int(t) + 1,
+                           'colours': have, 'z_planes': len(zlist), 'um_per_px': um,
+                           'how': hows, 'z': z if z in RESTITCH_Z else int(z) + 1,
+                           'z_planes_used': [[v + 1 for v in zi] if isinstance(zi, tuple)
+                                             else zi + 1 for zi in zlist],
+                           'tiles_used': [p.site for p in ps],
+                           'complete': not gone, 'rejected': rejected},
+                          fh, indent=1, default=str)
+            written.append(path)
+            del planes
+    if status_cb is not None:
+        status_cb(f'{len(written)} wells stitched as one picture, in {out_dir}'
+                  + (f'; {kept_other} left that were made with other rejections'
+                     if kept_other else ''))
+    return written
+
+
 def position_image(cat: Catalogue, group: str, site: str, colour: str, t: int = 0,
                    z=None, level: int = 0, shading: str = 'none', cancel=None):
     """One plane of one position (None when it has none), shading-corrected as
     asked."""
     p = cat.position(group, site)
-    img = p.read(colour, t, z, level)
+    z = _zkey(z)
+    img = read_plane(p, colour, t, z, level)
     if img is None:
         return None
     fn, _ = _shader(cat, colour, shading, [group], t, z, cancel)
@@ -1365,7 +2002,7 @@ def plate_overview(cat: Catalogue, colour: str, t: int = 0, z=None,
                    level: int | None = None, max_side: int = 4096, *,
                    labware=None, well_spacing_um: float | None = None,
                    groups=None, run: str | None = None, shading: str = 'none',
-                   A=None, cancel=None, status_cb=None) -> Overview:
+                   A=None, cancel=None, status_cb=None, exclude=None) -> Overview:
     """Every well's tiles at their stage positions on ONE picture of at most
     ``max_side`` pixels a side, so that the gaps and overlaps between wells
     and between tiles are as they were on the plate. Each tile is read at the
@@ -1373,7 +2010,12 @@ def plate_overview(cat: Catalogue, colour: str, t: int = 0, z=None,
     (``level`` forces one). Returns an ``Overview``: the picture, every tile's
     and every well's rectangle, and, with ``labware`` (a ``LabwareDef``, its
     name, or the run's own) or ``well_spacing_um``, each well's outline drawn
-    about the middle of its tiles."""
+    about the middle of its tiles. ``exclude``: a ``Selection``, or group
+    keys and (group, site) pairs: those wells and tiles keep their places
+    and rectangles (marked ``rejected``) but are not read, and shading is
+    not measured from them."""
+    z = _zkey(z)
+    gone, gone_wells = _rejected(exclude)
     if groups is None:
         if run is None and len(cat.runs) > 1:
             with_wells = [r for r in cat.runs if any(g.run == r and g.is_well
@@ -1403,17 +2045,27 @@ def plate_overview(cat: Catalogue, colour: str, t: int = 0, z=None,
             k += 1
         return k
 
-    shade_fn, shade_words = _shader(cat, colour, shading, groups, t, z, cancel)
+    def out(p):
+        return p.group in gone_wells or (p.group, p.site) in gone
+
+    skip = frozenset((p.group, p.site) for p in positions if out(p))
+    shade_fn, shade_words = _shader(cat, colour, shading, groups, t, z, cancel, skip=skip)
 
     def read(p, lvl):
-        img = p.read(colour, t, z, lvl)
+        if skip and out(p):
+            return None
+        img = read_plane(p, colour, t, z, lvl)
         if img is not None and shade_fn is not None:
             img = shade_fn(img)
         return img
 
     canvas, rects, origin = _assemble(positions, read, px_scale, level_for, A, cancel,
                                       status_cb, 'the plate')
+    for r in rects:
+        r.rejected = (r.group, r.site) in skip
     if all(r.missing for r in rects):
+        if skip and all(r.rejected for r in rects):
+            raise ValueError('every well is rejected')
         raise ValueError(f'no {colour} image at timepoint {int(t) + 1}')
     if labware is None and run is not None and run in cat.runs:
         labware = cat.runs[run].labware
@@ -1444,11 +2096,13 @@ def plate_overview(cat: Catalogue, colour: str, t: int = 0, z=None,
                 s = float(well_spacing_um) / um_out
                 outline = (cx, cy, s, s, 'square')
         wells.append(WellRect(name=g.name, x=x0, y=y0, w=x1 - x0, h=y1 - y0,
-                              outline=outline, key=k))
+                              outline=outline, key=k, rejected=k in gone_wells))
     p0 = positions[0]
     n = sum(1 for r in rects if not r.missing)
     how = (f'{len(wells)} wells / groups, {n} tiles at their stage positions, '
-           f'{ref_um * px_scale:.2f} um per pixel' + (f'; {shade_words}' if shade_words else ''))
+           f'{ref_um * px_scale:.2f} um per pixel' + (f'; {shade_words}' if shade_words else '')
+           + (f'; {len(skip)} rejected tiles left out' if skip else '')
+           + (f'; {_z_words(z)}' if _z_words(z) else ''))
     return Overview(image=canvas.result(), tiles=rects, px_scale=px_scale, origin_px=origin,
                     ref=(p0.x_um, p0.y_um, p0.um), how=how,
                     level=level if level is not None else -1, A=A, wells=wells)
@@ -1479,6 +2133,13 @@ def auto_range(img: np.ndarray, low: float = 0.5, high: float = 99.8,
 
 def to_8bit(img: np.ndarray, lo: float, hi: float, gamma: float = 1.0) -> np.ndarray:
     """``img`` from ``lo`` (black) to ``hi`` (white) as 8-bit."""
+    a = np.asarray(img)
+    if a.dtype in (np.uint8, np.uint16) and a.size > 65536:
+        # The same through a table of every value there is (several times
+        # as fast: the brightness sliders redraw a whole well).
+        table = to_8bit(np.arange(256 if a.dtype == np.uint8 else 65536, dtype=np.float32),
+                        lo, hi, gamma)
+        return table[a]
     a = np.asarray(img, dtype=np.float32)
     g = np.clip((a - float(lo)) / max(float(hi) - float(lo), 1e-6), 0.0, 1.0)
     if gamma != 1.0:
@@ -1492,9 +2153,13 @@ def tint_of(colour: str) -> tuple[float, float, float]:
 
 def colourize(img: np.ndarray, lo: float, hi: float, tint=None) -> np.ndarray:
     """A grey picture as RGB (8-bit) in its colour's tint."""
-    g = to_8bit(img, lo, hi).astype(np.float32)
+    g = to_8bit(img, lo, hi)
     tint = tint or (1.0, 1.0, 1.0)
-    return np.clip(np.stack([g * float(c) for c in tint], axis=-1) + 0.5, 0, 255).astype(np.uint8)
+    # (each of the 256 greys times the tint, looked up: the same numbers as
+    # multiplying every pixel, several times as fast)
+    grey = np.arange(256, dtype=np.float32)
+    return np.stack([np.clip(grey * float(c) + 0.5, 0, 255).astype(np.uint8)[g]
+                     for c in tint], axis=-1)
 
 
 def composite(planes: dict, ranges: dict, tints: dict | None = None) -> np.ndarray:
@@ -1582,9 +2247,16 @@ def _write_tiff(path: str, img: np.ndarray, um_per_px: float | None = None,
     if description:
         kw['description'] = json.dumps(description, default=str)
     tmp = path + '.part'
-    tifffile.imwrite(tmp, img, photometric='rgb' if img.ndim == 3 else 'minisblack',
-                     metadata=None, **kw)
-    os.replace(tmp, path)
+    import well_file
+    colour = (description or {}).get('colour') or well_file.channel_of_name(path)
+    if img.ndim == 2 and colour:
+        # One colour: with its look-up table (opens green / red / blue / grey).
+        well_file.write_plane(tmp, img, colour, um_per_px,
+                              json.dumps(description, default=str) if description else '')
+    else:
+        tifffile.imwrite(tmp, img, photometric='rgb' if img.ndim == 3 else 'minisblack',
+                         metadata=None, **kw)
+    _swap(tmp, path)
 
 
 def _sources(cat: Catalogue) -> set:
@@ -1608,14 +2280,21 @@ def _guard(cat: Catalogue, path: str) -> None:
 def stitch_to_files(cat: Catalogue, colours, groups=None, t: int = 0, z=None,
                     level: int = 0, method: str = 'auto', shading: str = 'none',
                     out_dir: str | None = None, max_pixels: float = FILE_PIXELS,
-                    status_cb=None, cancel=None) -> list[str]:
+                    status_cb=None, cancel=None,
+                    selection: Selection | None = None) -> list[str]:
     """Each well (all, or ``groups``) stitched and written as
     ``<out_dir>/<well>_<colour>_t####_z##.tiff`` (default out_dir
     ``<folder>/viewer_stitched``), with ``<same name>.json``: how it was made
-    and every tile's rectangle. Returns the paths written."""
+    and every tile's rectangle. Returns the paths written. ``selection``:
+    its rejected wells, colours and tiles are left out (the ``.json`` names
+    the tiles left out); ``z`` may be several planes (their maximum,
+    ``_zmax`` in the name)."""
     if isinstance(colours, str):
         colours = [colours]
-    groups = list(cat.groups) if groups is None else list(groups)
+    sel = selection if selection is not None else Selection()
+    colours = sel.keep_colours(colours)
+    groups = sel.groups(list(cat.groups) if groups is None else list(groups))
+    z = _zkey(z)
     out_dir = out_dir or output_dir(cat, STITCH_OUT)
     sources = _sources(cat)
     written = []
@@ -1624,23 +2303,35 @@ def stitch_to_files(cat: Catalogue, colours, groups=None, t: int = 0, z=None,
             _check(cancel)
             if status_cb is not None:
                 status_cb(f'Stitching {g} {colour} ({gi + 1} of {len(groups)})...')
-            if not any(p.has(colour, t) for p in cat.groups[g].positions.values()):
+            gone = sel.tiles_of(g)
+            if not any(p.has(colour, t) for p in cat.groups[g].positions.values()
+                       if p.site not in gone):
                 continue
             m = well_mosaic(cat, g, colour, t, z, level, method=method, shading=shading,
-                            max_pixels=max_pixels, cancel=cancel, status_cb=status_cb)
+                            max_pixels=max_pixels, cancel=cancel, status_cb=status_cb,
+                            exclude=gone)
             n_z = max(p.n_z(colour) for p in cat.groups[g].positions.values())
-            zi = n_z // 2 if z is None else min(int(z), n_z - 1)
-            name = f'{_clean(g)}_{_clean(colour)}_t{int(t) + 1:04d}_z{zi + 1:02d}'
+            if isinstance(z, tuple):
+                zi, ztag = [v + 1 for v in z if v < n_z], 'max'
+            else:
+                zi = (n_z // 2 if z is None else min(int(z), n_z - 1)) + 1
+                ztag = f'{zi:02d}'
+            name = f'{_clean(g)}_{_clean(colour)}_t{int(t) + 1:04d}_z{ztag}'
             path = os.path.join(out_dir, name + '.tiff')
             if os.path.normcase(os.path.abspath(path)) in sources:
                 raise ValueError(f'{path} is one of the data files: not written over')
             record = {'source': cat.root, 'group': g, 'colour': colour,
-                      'timepoint': int(t) + 1, 'z_plane': zi + 1, 'how': m.how,
+                      'timepoint': int(t) + 1, 'z_plane': zi, 'how': m.how,
                       'um_per_px': m.um_per_px, 'level': m.level,
                       'tiles': [{'site': r.site, 'x': round(r.x, 2), 'y': round(r.y, 2),
                                  'w': round(r.w, 2), 'h': round(r.h, 2), 'x_um': r.x_um,
                                  'y_um': r.y_um, 'position_recorded': r.xy_known,
                                  'missing': r.missing} for r in m.tiles]}
+            if gone:
+                record['complete'] = False
+                record['rejected'] = {'tiles': list(gone)}
+                for entry, r in zip(record['tiles'], m.tiles):
+                    entry['rejected'] = r.rejected
             _write_tiff(path, m.image, m.um_per_px, {'lumaviewpro_viewer': 'stitched',
                                                      'how': m.how})
             with open(os.path.join(out_dir, name + '.json'), 'w', encoding='utf-8') as f:
@@ -1654,7 +2345,8 @@ def stitch_to_files(cat: Catalogue, colours, groups=None, t: int = 0, z=None,
 def shading_correct_to_files(cat: Catalogue, colour: str, groups=None,
                              method: str = 'tiles', timepoints=None, model=None,
                              strength: float = 1.0, out_dir: str | None = None,
-                             status_cb=None, cancel=None) -> dict:
+                             status_cb=None, cancel=None,
+                             selection: Selection | None = None) -> dict:
     """A shading-corrected copy of every plane of ``colour`` (of the wells /
     groups asked, the timepoints asked, all z planes), as single-page TIFFs
     ``<out_dir>/<group>/<group>_<site>_<colour>_t####_z##.tiff`` (default
@@ -1663,22 +2355,29 @@ def shading_correct_to_files(cat: Catalogue, colour: str, groups=None,
 
     ``method``: 'tiles' (``shading_models.from_tiles`` on the tiles, Quark's
     pattern when installed), 'basic' (Quark's BaSiC flat field) or 'flatten'
-    (each plane flattened from itself by Quark, ``model`` / ``strength``)."""
+    (each plane flattened from itself by Quark, ``model`` / ``strength``).
+    ``selection``: its rejected wells, tiles, timepoints and z planes are
+    neither used to measure the shading nor written."""
     import shading_models
-    groups = list(cat.groups) if groups is None else list(groups)
+    sel = selection if selection is not None else Selection()
+    groups = sel.groups(list(cat.groups) if groups is None else list(groups))
+    skip = sel.pairs()
     out_dir = out_dir or os.path.join(output_dir(cat, SHADING_OUT), method)
-    ps = [p for p in cat.positions(groups) if colour in p.colours]
+    ps = [p for p in cat.positions(groups) if colour in p.colours
+          and (p.group, p.site) not in skip]
     if not ps:
         raise ValueError(f'no {colour} images')
     t_all = sorted({t for p in ps for t in p.parts})
-    ts = t_all if timepoints is None else [int(t) for t in timepoints]
+    ts = sel.timepoints(t_all if timepoints is None else [int(t) for t in timepoints])
+    if not ts:
+        raise ValueError('every timepoint is rejected')
     gain, how = None, ''
     if method == 'tiles':
-        gain, how = measure_gain(cat, colour, groups, ts[0], cancel=cancel)
+        gain, how = measure_gain(cat, colour, groups, ts[0], cancel=cancel, skip=skip)
     elif method == 'basic':
         if not quark_stitch.available():
             raise quark_stitch.QuarkUnavailable(quark_stitch.why_unavailable())
-        gain, how = measure_basic(cat, colour, groups, ts[0], cancel=cancel)
+        gain, how = measure_basic(cat, colour, groups, ts[0], cancel=cancel, skip=skip)
     elif method == 'flatten':
         if not quark_stitch.available():
             raise quark_stitch.QuarkUnavailable(quark_stitch.why_unavailable())
@@ -1690,7 +2389,11 @@ def shading_correct_to_files(cat: Catalogue, colour: str, groups=None,
     if gain is not None:
         np.save(os.path.join(out_dir, f'gain_{_clean(colour)}.npy'), gain)
     sources = _sources(cat)
-    total = sum(p.n_z(colour) for p in ps for t in ts if t in p.parts)
+    def planes_of(p):
+        n = p.n_z(colour)
+        return sel.z_planes(n) if n > 1 else [0]
+
+    total = sum(len(planes_of(p)) for p in ps for t in ts if t in p.parts)
     done = 0
     files = []
     for p in ps:
@@ -1698,7 +2401,7 @@ def shading_correct_to_files(cat: Catalogue, colour: str, groups=None,
         for t in ts:
             if t not in p.parts:
                 continue
-            for zi in range(p.n_z(colour)):
+            for zi in planes_of(p):
                 _check(cancel)
                 img = p.read(colour, t, zi, 0)
                 if img is None:
@@ -1720,12 +2423,698 @@ def shading_correct_to_files(cat: Catalogue, colour: str, groups=None,
     record = {'format': 'lvp-viewer-shading-1', 'source': cat.root, 'colour': colour,
               'method': method, 'how': how, 'groups': groups,
               'timepoints': [t + 1 for t in ts], 'planes': done, 'files': files}
+    if not sel.empty:
+        record['rejected'] = sel.to_json()['rejected']
     with open(os.path.join(out_dir, 'shading.json'), 'w', encoding='utf-8') as f:
         json.dump(record, f, indent=1)
     record['out_dir'] = out_dir
     if status_cb is not None:
         status_cb(f'{done} {colour} planes shading-corrected ({how}) -> {out_dir}')
     return record
+
+
+def view_data(cat: Catalogue, mode: str, colours, t: int = 0, z=None, *,
+              group: str = '', site: str = '', level: int | None = None,
+              method: str = 'auto', shading: str = 'none', run: str | None = None,
+              selection: Selection | None = None, max_side: int = 4096, anchor=None,
+              cancel=None, status_cb=None):
+    """The planes of what the window shows in ``mode`` ('plate': the plate
+    overview; 'well': the well ``group`` stitched; 'image': the position
+    ``site`` of ``group``), one per colour, at timepoint ``t`` and plane ``z``
+    (several planes: their maximum), with the selection's rejected tiles and
+    wells left out. Returns (geometry: an ``Overview``, a ``Mosaic`` or None;
+    ``{colour: picture}``); a colour that has nothing there is left out."""
+    sel = selection if selection is not None else Selection()
+    geometry, raw, why = None, {}, None
+    shadings = shading if isinstance(shading, dict) else None
+    for c in colours:
+        _check(cancel)
+        if shadings is not None:        # {colour: gain map, or None}
+            shading = shadings.get(c)
+            shading = 'none' if shading is None else shading
+        try:
+            if mode == 'plate':
+                g = plate_overview(cat, c, t, z, level, max_side, run=run, shading=shading,
+                                   exclude=sel, cancel=cancel, status_cb=status_cb)
+                img = g.image
+            elif mode == 'well':
+                g = well_mosaic(cat, group, c, t, z, level, method=method, shading=shading,
+                                max_pixels=float(max_side) * max_side, cancel=cancel,
+                                status_cb=status_cb, exclude=sel.tiles_of(group),
+                                anchor=anchor)
+                img = g.image
+            elif mode == 'image':
+                g = None
+                img = position_image(cat, group, site, c, t, z, level or 0, shading, cancel)
+            else:
+                raise ValueError("mode must be 'plate', 'well' or 'image'")
+        except Cancelled:
+            raise
+        except ValueError as e:
+            why = e
+            continue
+        if img is None:
+            continue
+        geometry = geometry or g
+        raw[c] = img
+    if not raw and why is not None:
+        raise why
+    return geometry, raw
+
+
+def view_rgb(raw: dict, ranges: dict | None = None, tints: dict | None = None) -> np.ndarray:
+    """``{colour: picture}`` as ONE 8-bit RGB picture, as the window shows it:
+    one colour in its tint, several as a composite; black and white points
+    from ``ranges`` (a colour without one: from its own percentiles)."""
+    planes = {c: np.asarray(a) for c, a in raw.items() if a is not None}
+    if not planes:
+        raise ValueError('no picture')
+    ranges = dict(ranges or {})
+    tints = tints or {}
+    if len(planes) == 1:
+        c, img = next(iter(planes.items()))
+        if img.ndim == 3:
+            if img.dtype != np.uint8:
+                img = to_8bit(img[..., :3], 0.0, display_top(img))
+            return np.ascontiguousarray(img[..., :3]).astype(np.uint8)
+        lo, hi = ranges.get(c) or auto_range(img)
+        return colourize(img, lo, hi, tints.get(c) or tint_of(c))
+    grey = {c: a for c, a in planes.items() if a.ndim == 2}
+    for c, a in grey.items():
+        if c not in ranges:
+            ranges[c] = auto_range(a)
+    return composite(grey, ranges, {c: v for c, v in tints.items() if v})
+
+
+def time_of(cat: Catalogue, t: int, group: str | None = None, site: str | None = None):
+    """Seconds since the run started at which timepoint ``t`` (from 0) was
+    taken: as recorded with the frames of ``site`` (else the first position)
+    of ``group`` (else the first group), else from the run's interval; None
+    when neither is recorded."""
+    g = cat.groups.get(group) if group else None
+    if g is None:
+        g = next((v for v in cat.groups.values() if v.positions), None)
+    if g is None:
+        return None
+    s = site if site in g.positions else next(iter(g.positions), None)
+    if s is None:
+        return None
+    try:
+        v = position_info(cat, g.key, s, t).get('time_s')
+    except Exception:
+        v = None
+    if v is not None:
+        return float(v)
+    try:
+        interval = run_info(cat, group=g.key).get('interval_s')
+    except Exception:
+        interval = None
+    return float(interval) * int(t) if interval else None
+
+
+def picture_planes(pic, colours, t: int = 0, z=0, level: int = 0) -> dict:
+    """``{colour: plane}`` of a ``Picture`` (several z: their maximum)."""
+    raw = {}
+    for c in colours:
+        if isinstance(z, tuple):
+            img = None
+            for zi in z:
+                a = pic.read(c, t, zi, level)
+                img = a if img is None else np.maximum(img, a)
+        else:
+            img = pic.read(c, t, z or 0, level)
+        if img is not None:
+            raw[c] = img
+    return raw
+
+
+def stamp_clock(seconds: float) -> str:
+    """Elapsed time for a video's time stamp: HH:MM:SS (days in front when
+    there are any; tenths under a minute of a fast recording)."""
+    s = max(float(seconds), 0.0)
+    if s >= 86400:
+        return f'{int(s // 86400)} d {int(s % 86400 // 3600):02d}:{int(s % 3600 // 60):02d}:{int(s % 60):02d}'
+    return f'{int(s // 3600):02d}:{int(s % 3600 // 60):02d}:{int(s % 60):02d}'
+
+
+def video_name(what: str, colours, axis: str = 't') -> str:
+    """The name of a video file: what is shown, its colours, 'z' for a
+    fly-through."""
+    return (_clean(what) + ('_' + '+'.join(_clean(c) for c in colours if c) if any(colours)
+                            else '') + ('_z' if axis == 'z' else ''))
+
+
+def video_frames(cat: Catalogue | None, view: dict, steps, draw: dict | None = None,
+                 picture=None, cancel=None, status_cb=None):
+    """The frames of a video, made ONE AT A TIME (a generator of 8-bit RGB
+    pictures, all of one size): what the window shows (``view``: 'mode'
+    'plate' / 'well' / 'image', or anything with ``picture`` given; 'group',
+    'site', 'colours', 'level', 'method', 'shading', 'run', 'selection',
+    'max_side', for a picture 'plevel') at each of ``steps``, a list of
+    (timepoint, z) (z as ``well_mosaic`` takes it).
+
+    ``draw``: 'ranges' ({colour: (black, white)}, the same for every frame;
+    a colour without one, or all with 'auto' set, from each frame's own
+    percentiles), 'tints', 'crop' (x0, y0, x1, y1 in the picture's pixels),
+    'size' (``video_tools.fit_size``'s target), 'stamp' ('time', 'z' or ''),
+    'corner', 'title', 'bar' (a scale bar; needs the pixel size: the
+    geometry's, else 'um_per_px'), 'bar_corner', 'times' ({timepoint:
+    seconds}; without it they are read from the run, ``time_of``).
+    The tiles of a well lie in every frame where the first frame's overlaps
+    put them. A step with nothing to show is left out (and said)."""
+    import video_tools as vt
+    draw = dict(draw or {})
+    sel = view.get('selection') or Selection()
+    colours = [c for c in view.get('colours') or [''] if c or picture is not None]
+    mode = view.get('mode', 'well')
+    steps = list(steps)
+    anchor = steps[0] if steps and mode == 'well' and picture is None else None
+    ranges = {} if draw.get('auto') else dict(draw.get('ranges') or {})
+    times = draw.get('times') or {}
+    size = None
+    made = 0
+    for i, (t, z) in enumerate(steps):
+        _check(cancel)
+        if status_cb is not None:
+            status_cb(f'Video: frame {i + 1} of {len(steps)}...')
+        try:
+            if picture is not None:
+                geometry = None
+                raw = picture_planes(picture, colours or picture.channels[:1], t, z,
+                                     int(view.get('plevel', 0)))
+            else:
+                geometry, raw = view_data(
+                    cat, mode, colours, t, z, group=view.get('group', ''),
+                    site=view.get('site', ''), level=view.get('level'),
+                    method=view.get('method', 'auto'), shading=view.get('shading', 'none'),
+                    run=view.get('run'), selection=sel,
+                    max_side=int(view.get('max_side', 4096)), anchor=anchor, cancel=cancel)
+            if not raw:
+                raise ValueError('nothing to show')
+            if not draw.get('auto'):
+                for c, a in raw.items():        # fixed from the first frame on
+                    if c not in ranges and a.ndim == 2:
+                        ranges[c] = auto_range(a)
+            rgb = view_rgb(raw, ranges, draw.get('tints'))
+        except Cancelled:
+            raise
+        except (ValueError, KeyError, OSError) as e:
+            if status_cb is not None:
+                status_cb(f'Video: timepoint {int(t) + 1} left out ({e})')
+            continue
+        um = float(geometry.um_per_px) if geometry is not None and geometry.ref[2] > 0 \
+            and draw.get('um_per_px') else draw.get('um_per_px')
+        frame = vt.crop(rgb, draw.get('crop'))
+        if size is None:
+            size = vt.fit_size(frame.shape[1], frame.shape[0], draw.get('size'))
+        scale = size[0] / float(frame.shape[1])
+        frame = vt.conform(frame, size)
+        if draw.get('bar') and um:
+            frame = vt.draw_scale_bar(frame, um / scale, draw.get('bar_corner', 'br'))
+        words = [str(draw['title'])] if draw.get('title') else []
+        if draw.get('stamp') == 'time':
+            when = times.get(t)
+            if when is None and picture is not None and getattr(picture, 'interval_s', None):
+                when = float(picture.interval_s) * int(t)
+            elif when is None and cat is not None and picture is None:
+                when = time_of(cat, t, view.get('group') or None, view.get('site') or None)
+            words.append(stamp_clock(when) if when is not None else f't {int(t) + 1}')
+        elif draw.get('stamp') == 'z':
+            words.append('z max' if isinstance(z, tuple) else f'z {int(z or 0) + 1}')
+        if words:
+            frame = vt.stamp(frame, '   '.join(words), draw.get('corner', 'tl'))
+        made += 1
+        yield frame
+    if not made:
+        raise ValueError('no frame could be made')
+
+
+# ------------------------------------------------------------ processing
+#
+# A run processed into a NEW folder somewhere else (owner's wish,
+# 2026-12-14): every well stitched as one picture at every timepoint, with
+# one flat field per colour divided out first, the colours with their
+# look-up tables; and videos of wells. Wells stay single entities: nothing
+# here puts several wells into one picture. Nothing is ever written into
+# the run.
+
+PROCESSED_FILE = 'processing.json'
+PROCESSED_FORMAT = 'lvp-processed-run-1'
+VIDEO_DIR = 'videos'
+VIDEO_SIDE = 2160           # a video frame is made from a picture about this size
+
+
+def _norm(path: str) -> str:
+    return os.path.normcase(os.path.abspath(path))
+
+
+def _inside(path: str, folder: str) -> bool:
+    a, b = _norm(path), _norm(folder).rstrip('\\/')
+    return a == b or a.startswith(b + os.sep)
+
+
+def data_folders(cat: Catalogue) -> list[str]:
+    """The folders that hold the data: every run's folder and the folder of
+    every file that is read."""
+    out = {_norm(r.path) for r in cat.runs.values() if r.path}
+    out.update(os.path.dirname(s) for s in _sources(cat))
+    if not out:
+        out.add(_norm(cat.root))
+    return sorted(out)
+
+
+def check_destination(cat: Catalogue, dest: str) -> str:
+    """``dest`` when new files may go there; ValueError when it is a run's
+    folder, one of its well / data folders, or anything inside them."""
+    if not dest or not str(dest).strip():
+        raise ValueError('no folder chosen')
+    dest = os.path.abspath(str(dest).strip().strip('"'))
+    for folder in data_folders(cat):
+        if _inside(dest, folder):
+            raise ValueError(f'{dest} is inside the original data ({folder}): choose a '
+                             f'folder outside the run, nothing new is written into it')
+    return dest
+
+
+def run_of_groups(cat: Catalogue, groups=None, run: str | None = None) -> Run | None:
+    if run is not None and run in cat.runs:
+        return cat.runs[run]
+    for g in groups or cat.groups:
+        r = cat.runs.get(cat.groups[g].run) if g in cat.groups else None
+        if r is not None:
+            return r
+    return next(iter(cat.runs.values()), None)
+
+
+def processed_info(folder: str, cat: Catalogue | None = None, run: Run | None = None):
+    """``processing.json`` of a processed folder (None when ``folder`` is not
+    one, or, with ``cat`` / ``run``, not one of that run)."""
+    path = os.path.join(str(folder), PROCESSED_FILE)
+    if not os.path.isfile(path):
+        return None
+    doc = _load_json(path)
+    if doc.get('format') != PROCESSED_FORMAT:
+        return None
+    if cat is not None:
+        src = (run or run_of_groups(cat)).path if (run or cat.runs) else cat.root
+        if _norm(str(doc.get('source', ''))) != _norm(src):
+            return None
+    return doc
+
+
+def eta_text(seconds: float) -> str:
+    s = max(float(seconds), 0.0)
+    if s < 90:
+        return f'about {int(round(s / 10.0)) * 10 or 10} s left'
+    if s < 5400:
+        return f'about {int(round(s / 60.0))} min left'
+    return f'about {s / 3600.0:.1f} h left'
+
+
+def process_gain(cat: Catalogue, colour: str, selection: Selection | None = None,
+                 groups=None, cancel=None):
+    """ONE flat field of ``colour`` for the whole run: measured from the
+    kept tiles of all kept wells at the first kept timepoint that has the
+    colour (``measure_gain``). Returns (gain map, words), or (None, why)
+    when the measurement is refused (not the light over a field, no light):
+    the colour is then left as stored. Kept with the catalogue."""
+    sel = selection if selection is not None else Selection()
+    groups = sel.groups(list(cat.groups) if groups is None else list(groups))
+    skip = sel.pairs()
+    ps = [p for p in cat.positions(groups) if (p.group, p.site) not in skip]
+    ts = sel.timepoints(sorted({t for p in ps for t in p.parts if p.has(colour, t)}))
+    if not ts:
+        return None, f'no {colour} images kept'
+    key = (colour, tuple(groups), ts[0], skip)
+    failed = cat.__dict__.setdefault('_gain_refused', {})
+    if key in failed:
+        return None, failed[key]
+    try:
+        gain, how = measure_gain(cat, colour, groups, ts[0], None, cancel=cancel, skip=skip)
+    except Cancelled:
+        raise
+    except Exception as e:
+        failed[key] = f'not corrected ({e})'
+        return None, failed[key]
+    return gain, f'{how}, from timepoint {ts[0] + 1}'
+
+
+def process_planes(cat: Catalogue, group: str, t: int, channels, gains: dict | None = None,
+                   selection: Selection | None = None, *, level: int | None = 0,
+                   max_pixels: float = FILE_PIXELS, z='all', anchor_t: int | None = None,
+                   cancel=None, status_cb=None):
+    """One well at one timepoint as the processing makes it: each colour's
+    flat field (``gains``: {colour: map or None}) divided out of every kept
+    tile, then the tiles stitched as one picture (placed by the overlaps at
+    ``anchor_t``, the same for every colour and plane, levelled and blended
+    per colour). ``z``: 'all' (every plane not rejected) or one plane.
+    Returns ``{'planes': {(k, colour): picture}, 'colours', 'z' (planes from
+    0), 'um_per_px', 'how': {colour: words}, 'tiles': sites used,
+    'geometry': a Mosaic}``, or None when no colour has all its tiles."""
+    sel = selection if selection is not None else Selection()
+    gone = sel.tiles_of(group)
+    ps = [p for p in cat.groups[group].positions.values() if p.site not in gone]
+    have = [c for c in channels if ps and all(p.has(c, t) for p in ps)]
+    if not have:
+        return None
+    n_all = max(p.n_z(c) for p in ps for c in have)
+    zlist = sel.z_planes(n_all) if n_all > 1 else [0]
+    if z == 'mid':
+        zlist = [zlist[len(zlist) // 2]]
+    elif z != 'all' and n_all > 1:
+        zlist = [min(max(int(z), 0), n_all - 1)]
+    anchor = (int(t if anchor_t is None else anchor_t), None)
+    planes, hows, um, geometry = {}, {}, None, None
+    for c in have:
+        gain = (gains or {}).get(c)
+        for k, zi in enumerate(zlist):
+            m = well_mosaic(cat, group, c, t, zi if n_all > 1 else None, level,
+                            method='seamless', shading='none' if gain is None else gain,
+                            max_pixels=max_pixels, cancel=cancel, status_cb=status_cb,
+                            exclude=gone, anchor=anchor)
+            planes[(k, c)] = m.image
+            um = m.um_per_px
+            geometry = geometry or m
+            if k == len(zlist) // 2:
+                hows[c] = m.how
+    hh = min(v.shape[0] for v in planes.values())
+    ww = min(v.shape[1] for v in planes.values())
+    planes = {k: v[:hh, :ww] for k, v in planes.items()}
+    return {'planes': planes, 'colours': have, 'z': zlist, 'um_per_px': um, 'how': hows,
+            'tiles': [p.site for p in ps], 'geometry': geometry}
+
+
+def _write_json(path: str, doc: dict) -> None:
+    tmp = path + '.part'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(doc, f, indent=1, default=str)
+    _swap(tmp, path)
+
+
+def processed_name(run_name: str, stamp: str | None = None) -> str:
+    import time
+    return f'{_clean(run_name)}_processed_{stamp or time.strftime("%Y%m%d_%H%M")}'
+
+
+def process_run(cat: Catalogue, dest_root: str, channels=None, shading: bool = True,
+                selection: Selection | None = None, timepoints=None, status_cb=None,
+                cancel=None, *, groups=None, run: str | None = None,
+                carry_on: bool = False, level: int = 0, max_pixels: float = FILE_PIXELS,
+                stamp: str | None = None) -> str:
+    """Every kept well of a run at every kept timepoint, shading-corrected
+    and stitched as one picture, in a NEW folder
+    ``<dest_root>/<run folder's name>_processed_<YYYYmmdd_HHMM>``:
+
+    - ``<well>/<well>_t0001.tiff`` ...: all kept colours and z planes of the
+      well at that timepoint, an ImageJ hyperstack with each colour's look-up
+      table (OME BigTIFF with the colours when too large);
+    - ``shading/gain_<colour>.npy``: the flat fields that were divided out;
+    - ``processing.json``: the run it is from, the colours, the shading, what
+      was rejected, and every file with what went into it.
+
+    ``shading``: one flat field per colour for the whole run
+    (``process_gain``), divided out of every tile before stitching; a colour
+    whose measurement is refused is left as stored and it is said. Off:
+    stitching only. ``channels`` None: the colours not rejected.
+    ``carry_on``: ``dest_root`` IS a processed folder of this run made with
+    the same settings; its finished files are left and the rest are made.
+
+    Nothing is written into the run (``check_destination``); every file goes
+    through ``.part``; a file that is there and is not one this folder's own
+    ``processing.json`` lists is never written over. Returns the folder."""
+    import time
+    import online_processing as op
+    sel = selection if selection is not None else Selection()
+    dest_root = check_destination(cat, dest_root)
+    all_groups = list(cat.groups) if groups is None else list(groups)
+    src = run_of_groups(cat, all_groups, run)
+    source = src.path if src is not None else cat.root
+    groups = [g for g in sel.groups(all_groups) if sel.sites(cat, g)]
+    channels = sel.keep_colours(cat.colours) if channels is None else \
+        [c for c in channels if c in cat.colours]
+    if not channels:
+        raise ValueError('no channel is ticked')
+    if not groups:
+        raise ValueError('every well is rejected')
+    settings = {'channels': list(channels), 'shading': bool(shading), 'level': int(level),
+                'rejected': sel.to_json()['rejected']}
+    sources = _sources(cat)
+    if carry_on:
+        folder = dest_root
+        doc = processed_info(folder)
+        if doc is None or _norm(str(doc.get('source', ''))) != _norm(source):
+            raise ValueError(f'{folder} is not a processed folder of this run')
+        other = [k for k, v in settings.items() if doc.get(k) != v]
+        if other:
+            raise ValueError('that folder was made with other settings ('
+                             + ', '.join(other) + '): choose a new folder')
+        doc['complete'], doc['ended'] = False, None
+    else:
+        name = processed_name(os.path.basename(source.rstrip('\\/')) or 'run', stamp)
+        folder = os.path.join(dest_root, name)
+        k = 2
+        while os.path.exists(folder):
+            folder = os.path.join(dest_root, f'{name}_{k}')
+            k += 1
+        check_destination(cat, folder)
+        doc = dict(format=PROCESSED_FORMAT, source=source, run=os.path.basename(source),
+                   **settings)
+        doc.update(started=time.strftime('%Y-%m-%d %H:%M:%S'), ended=None, complete=False,
+                   stitching='each well as one picture (seamless.py): tiles placed by '
+                             'their overlaps at the well\'s first kept timepoint, levelled '
+                             'and blended per colour',
+                   gains={}, files=[])
+    os.makedirs(folder, exist_ok=True)
+    side = os.path.join(folder, PROCESSED_FILE)
+    mine = {str(f.get('file', '')).replace('\\', '/') for f in doc.get('files', ())}
+
+    originals = data_folders(cat)
+
+    def guard(path):
+        if _norm(path) in sources or any(_inside(path, d) for d in originals):
+            raise ValueError(f'{path} is in the original data: not written')
+        rel = os.path.relpath(path, folder).replace('\\', '/')
+        if os.path.exists(path) and rel not in mine and rel != PROCESSED_FILE \
+                and not rel.startswith('shading/'):
+            raise ValueError(f'{path} is there already and was not made by this '
+                             f'processing: not written over')
+
+    # The flat fields: measured once, the same for every timepoint.
+    gains: dict = {}
+    if shading:
+        for c in channels:
+            _check(cancel)
+            gpath = os.path.join(folder, 'shading', f'gain_{_clean(c)}.npy')
+            if carry_on and c in doc.get('gains', {}):
+                gains[c] = np.load(gpath) if os.path.exists(gpath) else None
+                continue
+            if status_cb is not None:
+                status_cb(f'Measuring the shading of {c} from the kept tiles...')
+            gain, how = process_gain(cat, c, sel, groups, cancel)
+            gains[c] = gain
+            doc['gains'][c] = how
+            if gain is not None:
+                guard(gpath)
+                os.makedirs(os.path.dirname(gpath), exist_ok=True)
+                with open(gpath + '.part', 'wb') as f:
+                    np.save(f, gain)
+                _swap(gpath + '.part', gpath)
+    _write_json(side, doc)
+
+    jobs = []
+    for g in groups:
+        gone = sel.tiles_of(g)
+        ps = [p for p in cat.groups[g].positions.values() if p.site not in gone]
+        ts = sorted({t for p in ps for t in p.parts})
+        if timepoints is not None:
+            want = {int(v) for v in timepoints}
+            ts = [t for t in ts if t in want]
+        ts = sel.timepoints(ts)
+        jobs += [(g, t, ts[0], k + 1, len(ts)) for k, t in enumerate(ts)]
+    t_start, made = time.monotonic(), 0
+    for n, (g, t, t0, k, of) in enumerate(jobs):
+        _check(cancel)
+        gname = _clean(cat.groups[g].name)
+        rel = f'{gname}/{gname}_t{int(t) + 1:04d}.tiff'
+        path = os.path.join(folder, gname, f'{gname}_t{int(t) + 1:04d}.tiff')
+        if rel in mine and os.path.exists(path):
+            continue                    # carried on: done already
+        if status_cb is not None:
+            left = (f' ... {eta_text((time.monotonic() - t_start) / made * (len(jobs) - n))}'
+                    if made else '')
+            status_cb(f'{cat.groups[g].name} t{k:02d} of {of} ({n + 1} of {len(jobs)} files)'
+                      + left)
+        guard(path)
+        got = process_planes(cat, g, t, channels, gains, sel, level=level,
+                             max_pixels=max_pixels, anchor_t=t0, cancel=cancel)
+        if got is None:
+            if status_cb is not None:
+                status_cb(f'{cat.groups[g].name} t{int(t) + 1}: not all tiles were taken; '
+                          f'left out')
+            continue
+        have, zlist, planes = got['colours'], got['z'], got['planes']
+        first = planes[(0, have[0])]
+        ranges = {c: op.display_range(planes[(len(zlist) // 2, c)]) for c in have}
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + '.part'
+        op.write_hyperstack(tmp, (planes[(i, c)] for i in range(len(zlist)) for c in have),
+                            len(zlist), have, first.shape[0], first.shape[1], first.dtype,
+                            ranges=ranges, um_per_px=got['um_per_px'] or 0.0,
+                            info='LumaViewPro processed: '
+                                 + '; '.join(f'{c}: {got["how"][c]}' for c in have))
+        _swap(tmp, path)
+        del planes
+        doc['files'].append({'file': rel, 'well': g, 'timepoint': int(t) + 1,
+                             'time_s': time_of(cat, t, g), 'colours': have,
+                             'z_planes': [z + 1 for z in zlist], 'tiles_used': got['tiles'],
+                             'um_per_px': got['um_per_px'],
+                             'width': int(first.shape[1]), 'height': int(first.shape[0]),
+                             'ranges': {c: [float(v) for v in ranges[c]] for c in have},
+                             'how': got['how']})
+        mine.add(rel)
+        made += 1
+        _write_json(side, doc)
+    doc['ended'] = time.strftime('%Y-%m-%d %H:%M:%S')
+    doc['complete'] = True
+    _write_json(side, doc)
+    if status_cb is not None:
+        status_cb(f'{made} files written ({len(doc["files"])} in all) in {folder}')
+    return folder
+
+
+def processed_frames(folder: str, well: str, channels=None, timepoints=None, z=None,
+                     side: int = VIDEO_SIDE, cancel=None):
+    """The files of one well in a processed folder, one at a time:
+    ``(timepoint from 0, {colour: plane}, um per pixel of the planes, seconds
+    since the run started or None)``. Planes larger than ``side`` are reduced
+    by a whole factor; ``z``: the plane wanted (from 0; None: the middle of
+    those in the file)."""
+    doc = processed_info(folder) or {}
+    files = sorted((f for f in doc.get('files', ()) if f.get('well') == well),
+                   key=lambda f: f.get('timepoint', 0))
+    want_t = None if timepoints is None else {int(t) for t in timepoints}
+    for rec in files:
+        _check(cancel)
+        t = int(rec['timepoint']) - 1
+        if want_t is not None and t not in want_t:
+            continue
+        path = os.path.join(folder, *str(rec['file']).split('/'))
+        if not os.path.isfile(path):
+            continue
+        cols = list(rec.get('colours') or ())
+        zs = list(rec.get('z_planes') or [1])
+        zi = len(zs) // 2
+        if z is not None and (int(z) + 1) in zs:
+            zi = zs.index(int(z) + 1)
+        raw, f = {}, 1
+        with tifffile.TiffFile(path) as tf:
+            for ci, c in enumerate(cols):
+                if channels is not None and c not in channels:
+                    continue
+                img = tf.pages[zi * len(cols) + ci].asarray()
+                f = max(int(max(img.shape) // max(int(side), 1)), 1)
+                raw[c] = _reduce(img, f) if f > 1 else img
+        if raw:
+            um = rec.get('um_per_px')
+            yield t, raw, (float(um) * f if um else None), rec.get('time_s')
+
+
+def video_path(dest: str, well: str, fps: float, fmt: str) -> str:
+    """``<dest>/videos/<well>_<fps>fps.<ext>``; with ``_2``, ``_3`` ... when
+    there is one already (nothing is written over)."""
+    import video_tools as vt
+    base = vt.output_path(os.path.join(dest, VIDEO_DIR), well, fps, fmt)
+    stem, ext = os.path.splitext(base)
+    path, k = base, 2
+    while os.path.exists(path):
+        path = f'{stem}_{k}{ext}'
+        k += 1
+    return path
+
+
+def make_videos(cat: Catalogue, dest: str, wells, fmt: str = 'mp4', fps: float = 5.0, *,
+                channels=None, shading: bool = True, selection: Selection | None = None,
+                ranges: dict | None = None, tints: dict | None = None, z=None,
+                size='1080p', status_cb=None, cancel=None) -> list[dict]:
+    """One video per well in ``<dest>/videos/<well>_<fps>fps.<ext>``: the kept
+    timepoints, the kept channels as a composite with fixed brightness
+    (``ranges``; a colour without one: from the first frame), fitted to
+    ``size``, the well's name and the time since the run started top left, a
+    scale bar bottom right. When ``dest`` is a processed folder of this run
+    the frames come from its files; otherwise each frame is stitched (and
+    shading-corrected, ``shading``) as ``process_run`` would. Never inside
+    the run, never over a file. Returns ``video_tools.write``'s record of
+    each video (with 'well' and 'from')."""
+    import video_tools as vt
+    sel = selection if selection is not None else Selection()
+    dest = check_destination(cat, dest)
+    channels = sel.keep_colours(cat.colours) if channels is None else list(channels)
+    if not channels:
+        raise ValueError('no channel is ticked')
+    wells = [g for g in sel.groups(wells) if g in cat.groups]
+    if not wells:
+        raise ValueError('no well to make a video of')
+    done_doc = processed_info(dest, cat, run_of_groups(cat, wells))
+    gains: dict = {}
+    out = []
+    for n, g in enumerate(wells):
+        _check(cancel)
+        name = cat.groups[g].name
+        ps = [p for p in cat.groups[g].positions.values() if p.site not in sel.tiles_of(g)]
+        ts = sel.timepoints(sorted({t for p in ps for t in p.parts}))
+        fixed = dict(ranges or {})
+        ready = done_doc is not None and any(f.get('well') == g for f in done_doc['files'])
+
+        def frames(g=g, name=name, ts=ts, fixed=fixed, ready=ready):
+            if ready:
+                source = processed_frames(dest, g, channels, ts, z, cancel=cancel)
+            else:
+                source = _stitched_frames(g, ts)
+            target = None
+            for t, raw, um, when in source:
+                for c, a in raw.items():
+                    fixed.setdefault(c, auto_range(a))
+                rgb = view_rgb(raw, fixed, tints)
+                if target is None:
+                    target = vt.fit_size(rgb.shape[1], rgb.shape[0], size)
+                scale = target[0] / float(rgb.shape[1])
+                frame = vt.conform(rgb, target)
+                if um:
+                    frame = vt.draw_scale_bar(frame, um / scale, 'br')
+                if when is None:
+                    when = time_of(cat, t, g)
+                yield vt.stamp(frame, f'{name}   ' + (stamp_clock(when) if when is not None
+                                                      else f't {t + 1}'), 'tl')
+
+        def _stitched_frames(g, ts):
+            if shading:
+                for c in channels:
+                    if c not in gains:
+                        gains[c] = process_gain(cat, c, sel, None, cancel)[0]
+            lvl = auto_level(list(cat.groups[g].positions.values()), VIDEO_SIDE)
+            for t in ts:
+                got = process_planes(cat, g, t, channels, gains if shading else None, sel,
+                                     level=lvl, max_pixels=float(VIDEO_SIDE) ** 2,
+                                     z='mid' if z is None else z, anchor_t=ts[0],
+                                     cancel=cancel)
+                if got is None:
+                    continue
+                mid = len(got['z']) // 2
+                yield (t, {c: got['planes'][(mid, c)] for c in got['colours']},
+                       got['um_per_px'], None)
+
+        path = video_path(dest, _clean(name), fps, fmt)
+        if _norm(path) in _sources(cat):
+            raise ValueError(f'{path} is one of the data files: not written over')
+        if status_cb is not None:
+            status_cb(f'Video of {name} ({n + 1} of {len(wells)})...')
+        info = vt.write(path, frames(), fps, fmt, cancel=cancel,
+                        progress=(lambda k, name=name, of=len(ts): status_cb(
+                            f'Video of {name}: frame {k} of {of}')) if status_cb else None)
+        info.update(well=g, **{'from': 'the processed files' if ready
+                               else 'stitched for the video'})
+        out.append(info)
+    return out
 
 
 def export_view(path: str, image: np.ndarray, um_per_px: float | None = None,
@@ -1753,3 +3142,1202 @@ def export_view(path: str, image: np.ndarray, um_per_px: float | None = None,
     else:
         raise ValueError('export as .tiff or .png')
     return path
+
+
+# ------------------------------------------------------------- inspection
+#
+# Opening one file, pictures with all their pages, what is known about a
+# position and a run, and what is measured in the picture shown (the value
+# under the pointer, histogram, statistics, a line's profile). Used by
+# data_viewer_ui.py; nothing here writes.
+
+_PLAIN_EXT = ('.png', '.jpg', '.jpeg', '.bmp')
+PICTURE_EXT = ('.tif', '.tiff') + _PLAIN_EXT
+_T_FILE = re.compile(r'^(?P<stem>.*_t)(?P<t>\d{3,6})(?P<rest>(?:\.ome)?\.[A-Za-z]+)$', re.I)
+_FREE_TINTS = ((0.0, 1.0, 0.0), (1.0, 0.0, 1.0), (0.0, 1.0, 1.0), (1.0, 1.0, 0.0),
+               (1.0, 0.0, 0.0), (0.0, 0.0, 1.0))
+_UM_PER = {'nm': 1e-3, 'um': 1.0, 'micron': 1.0, 'microns': 1.0, '\u00b5m': 1.0,
+           '\u03bcm': 1.0, 'mm': 1e3, 'cm': 1e4, 'm': 1e6, 'inch': 25400.0, 'in': 25400.0}
+
+
+def _num(v):
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _same_file(a: str, b: str) -> bool:
+    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+class Picture:
+    """Any picture file with ALL its pages: a TIFF / OME-TIFF / ImageJ
+    hyperstack (its channels, z planes and timepoints from its axes), a PNG
+    or JPEG. ``read(colour, t, z, level)`` gives one plane as it is stored
+    (or the mean of 2**level x 2**level samples: from the reduced copies the
+    file holds when it has them).
+
+    A file named ``<name>_t0001.tiff`` whose folder holds ``<name>_t0002...``
+    and which has no time axis of its own gets one from those files (the
+    stitched pictures of a run: one hyperstack per timepoint); ``t0`` is the
+    file that was opened."""
+
+    def __init__(self, path: str, series: int = 0, siblings: bool = True):
+        self.path = os.path.abspath(path)
+        if not os.path.isfile(self.path):
+            raise FileNotFoundError(self.path)
+        self.series = int(series)
+        self.n_series = 1
+        self.series_names: list[str] = []
+        self.kind = 'picture'
+        self.axes = 'YX'
+        self.full_shape: tuple = ()
+        self.shape = (0, 0)             # rows, columns
+        self.dtype = 'uint8'
+        self.bits: int | None = None    # significant bits, when the file says
+        self.rgb = False
+        self.channels: list[str] = ['C1']
+        self.tints: dict = {}           # for names data_viewer.TINTS does not have
+        self.n_z = 1
+        self.n_t = 1
+        self.um_per_px = 0.0
+        self.z_step_um: float | None = None
+        self.interval_s: float | None = None
+        self.stored_levels = 1
+        self.description = ''
+        self.planes: dict = {}          # (c, z, t) -> what the file says of that plane
+        self.stage: tuple | None = None
+        self.files = [self.path]        # one per timepoint when time is across files
+        self.t_numbers: list[int] = []
+        self.t0 = 0
+        self._roles: dict = {}          # axis -> 'C' | 'Z' | 'T' | 'S' | None
+        self._yx = (0, 1)
+        self._sample_c = False          # the colours are the samples of a page
+        if self.path.lower().endswith(_PLAIN_EXT):
+            self._open_plain()
+        else:
+            self._open_tiff()
+        if siblings and self.n_t == 1:
+            self._time_from_files()
+
+    # --- what the file is
+
+    def _open_plain(self):
+        img = read_product(self.path, 0)
+        self.kind = os.path.splitext(self.path)[1][1:].upper()
+        self.shape = (int(img.shape[0]), int(img.shape[1]))
+        self.full_shape = tuple(img.shape)
+        self.dtype = str(img.dtype)
+        self.rgb = img.ndim == 3
+        self.axes = 'YXS' if self.rgb else 'YX'
+        self.channels = ['RGB'] if self.rgb else [self._name_from_file() or 'C1']
+
+    def _name_from_file(self) -> str:
+        tokens = re.split(r'[^A-Za-z0-9]+', os.path.basename(self.path).upper())
+        return next((c for c in CHANNELS if c in tokens), '')
+
+    def _open_tiff(self):
+        if tifffile is None:
+            raise RuntimeError('reading TIFFs needs the tifffile package')
+        with tifffile.TiffFile(self.path) as tf:
+            if not tf.series:
+                raise ValueError(f'{self.path}: no picture in this file')
+            self.n_series = len(tf.series)
+            self.series = min(max(self.series, 0), self.n_series - 1)
+            self.series_names = [str(getattr(s, 'name', '') or f'image {i + 1}')
+                                 for i, s in enumerate(tf.series)]
+            s = tf.series[self.series]
+            self.axes = str(s.axes)
+            self.full_shape = tuple(int(n) for n in s.shape)
+            self.dtype = str(s.dtype)
+            self.stored_levels = max(len(getattr(s, 'levels', ()) or ()), 1)
+            self.kind = ('OME-TIFF' if tf.is_ome else 'ImageJ TIFF' if tf.is_imagej
+                         else 'TIFF')
+            page = tf.pages[0]
+            try:
+                self.description = str(page.description or '')
+            except Exception:
+                self.description = ''
+            self._axes_roles()
+            names = None
+            if tf.is_ome:
+                try:
+                    names = self._ome(tf.ome_metadata)
+                    self.description = ''
+                except Exception:
+                    names = None
+            elif tf.is_imagej:
+                try:
+                    names = self._imagej(tf.imagej_metadata or {}, page)
+                except Exception:
+                    names = None
+            if self.um_per_px <= 0:
+                self._resolution(page, '')
+            if self.bits is None:
+                try:
+                    self.bits = int(page.bitspersample)
+                except Exception:
+                    self.bits = None
+        n_c = self._size('C')
+        if self.rgb:
+            self.channels = ['RGB']
+        else:
+            if not names or len(names) != n_c or len(set(names)) != n_c:
+                one = self._name_from_file() if n_c == 1 else ''
+                names = [one or 'C1'] if n_c == 1 else [f'C{i + 1}' for i in range(n_c)]
+            self.channels = [str(n) for n in names]
+            for i, c in enumerate(self.channels):
+                if c.upper() not in TINTS and c not in self.tints and n_c > 1:
+                    self.tints[c] = _FREE_TINTS[i % len(_FREE_TINTS)]
+        self.n_z = self._size('Z')
+        self.n_t = self._size('T')
+
+    def _axes_roles(self):
+        axes, shape = self.axes, self.full_shape
+        if 'Y' in axes and 'X' in axes:
+            iy, ix = axes.index('Y'), axes.index('X')
+        elif axes and axes[-1] == 'S' and len(shape) >= 3:
+            iy, ix = len(shape) - 3, len(shape) - 2
+        else:
+            iy, ix = len(shape) - 2, len(shape) - 1
+        self.shape = (shape[iy], shape[ix])
+        self._yx = (iy, ix)
+        roles: dict = {}
+        taken = set()
+        for i, ax in enumerate(axes):
+            if i in (iy, ix):
+                continue
+            if ax == 'S':
+                if shape[i] in (3, 4) and self.dtype == 'uint8':
+                    self.rgb = True
+                    roles[i] = 'S'
+                    continue
+                if 'C' not in axes:
+                    self._sample_c = True
+                    roles[i] = 'C'
+                    taken.add('C')
+                    continue
+            role = ax if ax in ('C', 'Z', 'T') and ax not in taken else None
+            roles[i] = role
+            if role:
+                taken.add(role)
+        # Axes that say nothing (I, Q, R...): time, then z, then colour.
+        for i, role in list(roles.items()):
+            if role is None and shape[i] > 1:
+                free = next((r for r in 'TZC' if r not in taken), None)
+                if free:
+                    roles[i] = free
+                    taken.add(free)
+        self._roles = roles
+
+    def _size(self, role: str) -> int:
+        for i, r in self._roles.items():
+            if r == role:
+                return int(self.full_shape[i])
+        return 1
+
+    def _resolution(self, page, unit: str):
+        """um per pixel from the TIFF's resolution (``unit``: ImageJ's; else
+        the tag's centimetre / inch, unless it is a printer's dpi)."""
+        try:
+            num, den = page.tags['XResolution'].value
+            if not num or not den:
+                return
+            per_unit = float(num) / float(den)          # pixels per unit
+            unit = (unit or '').strip().lower()
+            if unit in _UM_PER:
+                self.um_per_px = _UM_PER[unit] / per_unit
+                return
+            ru = int(page.tags['ResolutionUnit'].value)
+            scale = {2: 25400.0, 3: 1e4}.get(ru)
+            if scale:
+                um = scale / per_unit
+                if um < 100.0:
+                    self.um_per_px = um
+        except Exception:
+            pass
+
+    def _imagej(self, meta: dict, page):
+        unit = str(meta.get('unit') or '').strip().lower()
+        self._resolution(page, unit)
+        sp = _num(meta.get('spacing'))
+        if sp and unit in _UM_PER:
+            self.z_step_um = sp * _UM_PER[unit]
+        self.interval_s = _num(meta.get('finterval'))
+        info = meta.get('Info')
+        if info:
+            self.description = str(info)
+        n_c = self._size('C')
+        names = None
+        labels = meta.get('Labels')
+        if isinstance(labels, str):
+            labels = [labels]
+        if labels and len(labels) >= n_c:
+            # ImageJ's order is colour fastest: the first labels are the colours'.
+            first = [str(lab).split()[0] if str(lab).split() else '' for lab in labels[:n_c]]
+            names = first if len(set(first)) == n_c and all(first) else \
+                [str(lab) for lab in labels[:n_c]]
+        luts = meta.get('LUTs')
+        if names and luts is not None and len(luts) >= n_c:
+            for name, lut in zip(names, luts):
+                try:
+                    top = np.asarray(lut)[:, -1].astype(np.float32) / 255.0
+                    self.tints[name] = (float(top[0]), float(top[1]), float(top[2]))
+                except Exception:
+                    pass
+        return names
+
+    def _ome(self, xml: str):
+        import xml.etree.ElementTree as ET
+        root = ET.fromstring(xml)
+        ns = root.tag[:root.tag.index('}') + 1] if root.tag.startswith('{') else ''
+        images = root.findall(f'{ns}Image')
+        if not images:
+            return None
+        if len(images) == self.n_series:
+            self.series_names = [im.get('Name') or f'image {i + 1}'
+                                 for i, im in enumerate(images)]
+        im = images[min(self.series, len(images) - 1)]
+        label = im.find(f'{ns}StageLabel')
+        if label is not None and _num(label.get('X')) is not None \
+                and _num(label.get('Y')) is not None:
+            self.stage = (_num(label.get('X')), _num(label.get('Y')),
+                          label.get('XUnit') or 'reference frame')
+        px = im.find(f'{ns}Pixels')
+        if px is None:
+            return None
+        size = _num(px.get('PhysicalSizeX'))
+        if size:
+            unit = (px.get('PhysicalSizeXUnit') or '\u00b5m').strip().lower()
+            self.um_per_px = size * _UM_PER.get(unit, 1.0)
+        zs = _num(px.get('PhysicalSizeZ'))
+        if zs:
+            self.z_step_um = zs * _UM_PER.get(
+                (px.get('PhysicalSizeZUnit') or '\u00b5m').strip().lower(), 1.0)
+        self.interval_s = _num(px.get('TimeIncrement'))
+        bits = _num(px.get('SignificantBits'))
+        if bits:
+            self.bits = int(bits)
+        names = []
+        for i, ch in enumerate(px.findall(f'{ns}Channel')):
+            name = ch.get('Name') or f'C{i + 1}'
+            names.append(name)
+            col = _num(ch.get('Color'))
+            if col is not None and name.upper() not in TINTS:
+                v = int(col) & 0xFFFFFFFF
+                rgb = ((v >> 24) & 255, (v >> 16) & 255, (v >> 8) & 255)
+                if any(rgb):
+                    self.tints[name] = tuple(c / 255.0 for c in rgb)
+        for pl in px.findall(f'{ns}Plane'):
+            key = (int(pl.get('TheC') or 0), int(pl.get('TheZ') or 0), int(pl.get('TheT') or 0))
+            d = {}
+            for attr, k in (('ExposureTime', 'exposure_ms'), ('DeltaT', 't_s'),
+                            ('PositionX', 'x_um'), ('PositionY', 'y_um'),
+                            ('PositionZ', 'z_um')):
+                v = _num(pl.get(attr))
+                if v is not None:
+                    d[k] = v
+            unit = (pl.get('ExposureTimeUnit') or 's').strip().lower()
+            if 'exposure_ms' in d:
+                d['exposure_ms'] *= {'s': 1000.0, 'ms': 1.0, '\u00b5s': 1e-3,
+                                     'us': 1e-3}.get(unit, 1000.0)
+            self.planes[key] = d
+        return names or None
+
+    def _time_from_files(self):
+        folder, name = os.path.split(self.path)
+        m = _T_FILE.match(name)
+        if not m:
+            return
+        stem, rest = m.group('stem').lower(), m.group('rest').lower()
+        found = []
+        try:
+            for n in os.listdir(folder):
+                k = _T_FILE.match(n)
+                if k and k.group('stem').lower() == stem and k.group('rest').lower() == rest:
+                    found.append((int(k.group('t')), os.path.join(folder, n)))
+        except OSError:
+            return
+        if len(found) < 2:
+            return
+        found.sort()
+        self.files = [p for _t, p in found]
+        self.t_numbers = [t for t, _p in found]
+        self.n_t = len(found)
+        self.t0 = next((i for i, p in enumerate(self.files) if _same_file(p, self.path)), 0)
+
+    # --- reading
+
+    @property
+    def time_across_files(self) -> bool:
+        return len(self.files) > 1
+
+    @property
+    def um(self) -> float:
+        return self.um_per_px if self.um_per_px > 0 else 1.0
+
+    def auto_level(self, max_side: int = 4096) -> int:
+        k = 0
+        while max(self.shape) // (2 ** k) > max_side:
+            k += 1
+        return k
+
+    def file_of(self, t: int = 0) -> str:
+        if self.time_across_files:
+            return self.files[min(max(int(t), 0), len(self.files) - 1)]
+        return self.path
+
+    def read(self, colour: str | int = 0, t: int = 0, z: int = 0, level: int = 0) -> np.ndarray:
+        """One plane (rows x columns; a colour picture rows x columns x 3)."""
+        if isinstance(colour, str):
+            c = self.channels.index(colour) if colour in self.channels else 0
+        else:
+            c = int(colour)
+        level = max(int(level), 0)
+        path = self.file_of(t)
+        if path.lower().endswith(_PLAIN_EXT):
+            return _reduce(read_product(path, 0), 2 ** level)
+        t_in = 0 if self.time_across_files else min(max(int(t), 0), self.n_t - 1)
+        z = min(max(int(z), 0), self.n_z - 1)
+        with tifffile.TiffFile(path) as tf:
+            s = tf.series[min(self.series, len(tf.series) - 1)]
+            levels = list(getattr(s, 'levels', None) or [s])
+            lv = min(level, len(levels) - 1)
+            img = self._plane(path, levels[lv], lv, c, z, t_in)
+        return _reduce(img, 2 ** (level - lv))
+
+    def _plane(self, path, series, lv, c, z, t):
+        want = {'C': c, 'Z': z, 'T': t}
+        shape = self.full_shape
+        flat, n = 0, 1
+        sel = []
+        for i in range(len(shape)):
+            role = self._roles.get(i)
+            if i in self._yx or role == 'S':
+                sel.append(slice(None))
+                continue
+            k = min(max(int(want.get(role, 0)), 0), shape[i] - 1) if role else 0
+            sel.append(k)
+            if role == 'C' and self._sample_c:
+                continue
+            flat = flat * shape[i] + k
+            n *= shape[i]
+        pages = series.pages
+        img = None
+        if len(pages) == n and pages[flat] is not None:
+            img = np.squeeze(pages[flat].asarray())
+            if self._sample_c and img.ndim == 3:
+                n_c = self._size('C')
+                k = min(max(int(c), 0), n_c - 1)
+                img = img[..., k] if img.shape[-1] == n_c else img[k]
+        if img is None:
+            try:
+                whole = tifffile.memmap(path, series=self.series, level=lv, mode='r')
+            except Exception:
+                whole = series.asarray()
+            img = np.array(whole[tuple(sel)])
+        if self.rgb and img.ndim == 3:
+            if img.shape[-1] not in (3, 4) and img.shape[0] in (3, 4):
+                img = np.moveaxis(img, 0, -1)
+            img = img[..., :3]
+        while img.ndim > 2 and not self.rgb:
+            img = img[0]
+        return img
+
+    # --- in words
+
+    def info(self, t: int = 0, z: int = 0) -> dict:
+        """What the file says of itself (and of the planes at ``t``, ``z``)."""
+        path = self.file_of(t)
+        d = {'kind': self.kind, 'file': path, 'axes': self.axes,
+             'stored_shape': list(self.full_shape),
+             'width_px': self.shape[1], 'height_px': self.shape[0], 'dtype': self.dtype,
+             'bits': self.bits, 'um_per_px': self.um_per_px or None,
+             'z_planes': self.n_z, 'z_step_um': self.z_step_um,
+             'timepoints': self.n_t, 'timepoint': int(t) + 1,
+             'interval_s': self.interval_s, 'levels': self.stored_levels,
+             'images_in_file': self.n_series, 'description': self.description[:600]}
+        if self.time_across_files:
+            d['time_from'] = f'{len(self.files)} files, one per timepoint'
+        if self.stage is not None:
+            d['stage_x'], d['stage_y'], d['stage_unit'] = self.stage
+        try:
+            d['size_bytes'] = os.path.getsize(path)
+        except OSError:
+            pass
+        t_in = 0 if self.time_across_files else int(t)
+        cols = {}
+        for i, c in enumerate(self.channels):
+            pl = self.planes.get((i, int(z), t_in)) or self.planes.get((i, 0, t_in)) or {}
+            cols[c] = dict(pl)
+        d['colours'] = cols
+        ts = [v['t_s'] for v in cols.values() if 't_s' in v]
+        if ts:
+            d['time_s'] = min(ts)
+        return {k: v for k, v in d.items() if v is not None}
+
+    def summary(self) -> str:
+        parts = [self.kind, f'{self.shape[1]} x {self.shape[0]} px', self.dtype,
+                 ', '.join(self.channels)]
+        if self.n_z > 1:
+            parts.append(f'{self.n_z} z planes')
+        if self.n_t > 1:
+            parts.append(f'{self.n_t} timepoints'
+                         + (' (one file each)' if self.time_across_files else ''))
+        if self.um_per_px > 0:
+            parts.append(f'{self.um_per_px:.4g} um per pixel')
+        if self.n_series > 1:
+            parts.append(f'image {self.series + 1} of {self.n_series} in the file')
+        return '; '.join(parts)
+
+
+def pictures_beside(path: str, limit: int = 2000) -> list[str]:
+    """The picture files in the folder of ``path`` (itself among them)."""
+    folder = os.path.dirname(os.path.abspath(path))
+    try:
+        names = sorted(os.listdir(folder), key=_natural)
+    except OSError:
+        names = [os.path.basename(path)]
+    out = [os.path.join(folder, n) for n in names if n.lower().endswith(PICTURE_EXT)]
+    if len(out) > limit:
+        out = out[:limit]
+    if not any(_same_file(p, path) for p in out):
+        out.insert(0, os.path.abspath(path))
+    return out
+
+
+def find_file(cat: Catalogue, path: str):
+    """(group, site, timepoint) of the position that ``path`` holds images
+    of, or None when it is not one of the catalogue's data files."""
+    want = os.path.normcase(os.path.abspath(path))
+    for g in cat.groups.values():
+        for p in g.positions.values():
+            for t, parts in p.parts.items():
+                for source, _key, _t_in in parts:
+                    if isinstance(source, _TiffSet):
+                        for (ft, _c, _z), fp in source.paths.items():
+                            if os.path.normcase(os.path.abspath(fp)) == want:
+                                return g.key, p.site, int(ft)
+                    elif os.path.normcase(os.path.abspath(getattr(source, 'path', ''))) == want:
+                        return g.key, p.site, int(t)
+    return None
+
+
+def run_root(path: str, levels: int = 4) -> str | None:
+    """The folder of the run / scan / recording that ``path`` lies in (the
+    nearest folder above it with the run's record), else None."""
+    d = os.path.dirname(os.path.abspath(path))
+    for _ in range(max(int(levels), 1)):
+        if any(os.path.exists(os.path.join(d, m)) for m, _k in _MARKERS):
+            return d
+        parent = os.path.dirname(d)
+        if parent == d:
+            break
+        d = parent
+    return None
+
+
+@dataclass
+class Opened:
+    """What ``open_path`` found: a catalogue (of the run the file belongs to,
+    of the folder, or an empty one listing the pictures beside the file) and
+    what to show first: a position (``group``, ``site``, ``t``) or a
+    ``picture``."""
+    path: str
+    cat: Catalogue
+    picture: Picture | None = None
+    group: str = ''
+    site: str = ''
+    t: int | None = None
+    what: str = ''
+
+    @property
+    def kind(self) -> str:
+        return 'picture' if self.picture is not None else 'run'
+
+
+def open_path(path: str, status_cb=None, cancel=None) -> Opened:
+    """Open a folder, a ``.zarr`` store or ONE file of any kind.
+
+    - A folder: as ``open_folder``.
+    - A file (or store) that belongs to a run, a tile scan or a recording
+      (its folder, or one up to four above it, holds the run's record): that
+      run is opened, with the file's position and timepoint to show first.
+      A picture made FROM a run (``stitched/C4_stitched_t0001.tiff``) opens
+      the run too, with that picture shown.
+    - A well / position / run file on its own: its positions.
+    - Anything else: a ``Picture`` (all its pages), the other pictures of its
+      folder listed as products."""
+    path = os.path.abspath(str(path).strip().strip('"'))
+    if not os.path.exists(path):
+        raise FileNotFoundError(path)
+    is_store = os.path.isdir(path) and path.lower().endswith('.zarr')
+    if os.path.isdir(path) and not is_store:
+        cat = open_folder(path, status_cb, cancel)
+        return Opened(path=path, cat=cat, what=cat.summary())
+    if not is_store and not path.lower().endswith(PICTURE_EXT):
+        raise ValueError(f'{os.path.basename(path)}: not a TIFF, OME-TIFF, PNG, JPEG or '
+                         f'.zarr store')
+    root = run_root(path)
+    if root is not None:
+        if status_cb is not None:
+            status_cb(f'{os.path.basename(path)} belongs to {root}: reading the run...')
+        cat = open_folder(root, status_cb, cancel)
+        hit = find_file(cat, path)
+        if hit is not None:
+            return Opened(path=path, cat=cat, group=hit[0], site=hit[1], t=hit[2],
+                          what=f'{cat.groups[hit[0]].name} {hit[1]} of {root}')
+        if is_store:
+            raise ValueError(f'{path}: not a store this app wrote')
+        if not any(_same_file(p, path) for p in cat.products):
+            cat.products.append(path)
+        pic = Picture(path)
+        return Opened(path=path, cat=cat, picture=pic, what=pic.summary())
+    cat = open_folder(path, None, cancel)
+    if cat.groups:
+        hit = find_file(cat, path)
+        if hit is None:
+            g = next(iter(cat.groups.values()))
+            hit = (g.key, next(iter(g.positions), ''), None)
+        return Opened(path=path, cat=cat, group=hit[0], site=hit[1], t=hit[2],
+                      what=cat.summary())
+    if is_store:
+        raise ValueError(f'{path}: not a Zarr store this app wrote (other Zarr stores '
+                         f'are not read)')
+    pic = Picture(path)
+    cat = Catalogue(root=os.path.dirname(path))
+    cat.products = pictures_beside(path)
+    return Opened(path=path, cat=cat, picture=pic, what=pic.summary())
+
+
+# --- what is known about a position and a run
+
+def _first(*values):
+    for v in values:
+        if v is not None and v != '' and v != {} and v != []:
+            return v
+    return None
+
+
+def _colour_settings(*docs) -> dict:
+    """{colour: its settings} from the first of ``docs`` that has them."""
+    for d in docs:
+        if not isinstance(d, dict):
+            continue
+        for key in ('colours', 'channel_settings', 'colour_settings', 'channels'):
+            v = d.get(key)
+            if isinstance(v, dict) and v and all(isinstance(x, dict) for x in v.values()):
+                return v
+    return {}
+
+
+def _settings_of(cs: dict, colour: str) -> dict:
+    """Exposure, gain, LED current, binning and light of one colour, from its
+    ``ChannelSettings`` as saved."""
+    s = cs.get(colour) if isinstance(cs, dict) else None
+    if not isinstance(s, dict):
+        return {}
+    out = {}
+    for k_in, k_out in (('exposure_ms', 'set_exposure_ms'), ('gain_db', 'gain_db'),
+                        ('led_power', 'led_ma'), ('led_ma', 'led_ma'),
+                        ('binning', 'binning'), ('z_offset_um', 'z_offset_um')):
+        v = _num(s.get(k_in))
+        if v is not None:
+            out[k_out] = v
+    out['light'] = str(s.get('source') or colour)
+    return out
+
+
+def _run_of(cat: Catalogue, group: str | None = None, run: str | None = None) -> Run | None:
+    if run is None and group is not None and group in cat.groups:
+        run = cat.groups[group].run
+    if run is not None and run in cat.runs:
+        return cat.runs[run]
+    return next(iter(cat.runs.values()), None)
+
+
+def position_info(cat: Catalogue, group: str, site: str, t: int = 0) -> dict:
+    """Everything known about one position at one timepoint: its file, well,
+    site, time since the run started, z, stage position, objective, pixel
+    size, bit depth, image size and, per colour, exposure (as recorded with
+    the frame), gain, LED current, binning and light, and whether the frames
+    were saved shading-corrected. From the position's ``.json``, the file's
+    index, ``experiment.json`` / ``tile_scan.json`` / ``acquisition.json`` /
+    ``timelapse.json``; what is not recorded is left out."""
+    g = cat.groups[group]
+    p = g.positions[site]
+    run = _run_of(cat, group)
+    rinfo = run.info if run is not None and isinstance(run.info, dict) else {}
+    rrun = rinfo.get('run') if isinstance(rinfo.get('run'), dict) else {}
+    t = int(t)
+    d: dict = {'kind': run.kind if run is not None else 'folder', 'group': g.name,
+               'well': g.well, 'site': site, 'timepoint': t + 1,
+               'timepoints': len(p.timepoints),
+               'width_px': int(p.shape[1]), 'height_px': int(p.shape[0]),
+               'dtype': p.dtype, 'bits': 8 if p.dtype == 'uint8' else 16,
+               'um_per_px': p.um_per_px or None, 'levels': p.n_levels,
+               'stage_known': bool(p.xy_known)}
+    if p.xy_known and p.x_um is not None and p.y_um is not None:
+        d['stage_x_um'], d['stage_y_um'] = float(p.x_um), float(p.y_um)
+    files: list[str] = []
+    side: dict = {}
+    doc: dict = {}
+    planes: dict = {}               # colour -> [{z_index, z_um, t_s, exposure_ms}]
+    for source, key, t_in in p.parts.get(t, ()):
+        if isinstance(source, _TiffSet):
+            for (ft, c, z), fp in sorted(source.paths.items(), key=lambda kv: str(kv[0])):
+                if ft == t:
+                    files.append(fp)
+                    planes.setdefault(c, []).append({'z_index': z + 1})
+            continue
+        fp = getattr(source, 'path', '')
+        if not fp or fp in files:
+            continue
+        files.append(fp)
+        if side or doc:
+            continue
+        side = _load_json(well_file.sidecar_path(fp)) if os.path.isfile(fp) else {}
+        if side.get('planes'):
+            for pl in side['planes']:
+                if isinstance(pl, dict) and pl.get('channel'):
+                    planes.setdefault(pl['channel'], []).append(
+                        {k: pl.get(k) for k in ('z_index', 'z_um', 't_s', 'exposure_ms')
+                         if pl.get(k) is not None})
+            continue
+        try:
+            doc = source.doc()
+            image = source.image_index(key)
+        except Exception:
+            doc, image = {}, None
+        for i, row in enumerate(doc.get('planes') or ()):
+            if row[0] != image or int(row[3]) != int(t_in):
+                continue
+            pl = {'z_index': int(row[2]) + 1}
+            for k in ('z_um', 't_s', 'exposure_ms'):
+                lst = doc.get(k)
+                if isinstance(lst, list) and i < len(lst) and lst[i] is not None:
+                    pl[k] = lst[i]
+            planes.setdefault(doc['channels'][row[1]], []).append(pl)
+    d['file'] = files[0] if files else ''
+    d['files'] = files
+    dinfo = doc.get('info') if isinstance(doc.get('info'), dict) else {}
+    acq = side.get('acquisition') if isinstance(side.get('acquisition'), dict) else {}
+    d['written'] = side.get('written')
+    d['protocol'] = _first(acq.get('protocol'), dinfo.get('protocol'), rinfo.get('name'))
+    d['objective'] = _first(acq.get('objective'), dinfo.get('objective'), rrun.get('objective'),
+                            rinfo.get('objective_name'), rinfo.get('objective'))
+    d['z_step_um'] = _first(_num(side.get('z_step_um')), _num(doc.get('z_step_um')))
+    if _num(rinfo.get('stage_z_um')) is not None:
+        d['z_um'] = [float(rinfo['stage_z_um'])]
+    cs = _colour_settings(acq, rinfo, dinfo)
+    colours: dict = {}
+    zs, ts = [], []
+    for c in p.colours:
+        e = _settings_of(cs, c)
+        mine = sorted(planes.get(c, ()), key=lambda pl: pl.get('z_index') or 0)
+        if mine:
+            e['planes'] = len(mine)
+            ex = [pl['exposure_ms'] for pl in mine if _num(pl.get('exposure_ms')) is not None]
+            if ex:
+                e['exposure_ms'] = float(ex[0])
+            zz = [float(pl['z_um']) for pl in mine if _num(pl.get('z_um')) is not None]
+            if zz:
+                e['z_um'] = zz
+                zs.extend(zz)
+            tt = [float(pl['t_s']) for pl in mine if _num(pl.get('t_s')) is not None]
+            if tt:
+                e['t_s'] = tt[0]
+                ts.extend(tt)
+        if 'exposure_ms' not in e:
+            v = _first(e.get('set_exposure_ms'),
+                       _num(rinfo.get('exposure_ms')) if rinfo.get('channel') == c else None)
+            if v is not None:
+                e['exposure_ms'] = v
+        e.pop('set_exposure_ms', None)
+        colours[c] = e
+    d['colours'] = colours
+    d['z_planes'] = p.n_z()
+    if zs:
+        d['z_um'] = sorted(set(round(z, 3) for z in zs))
+    if ts:
+        d['time_s'] = min(ts)
+    else:
+        starts = rinfo.get('frame_start_s')
+        if isinstance(starts, list) and t < len(starts) and _num(starts[t]) is not None:
+            d['time_s'] = float(starts[t])
+    d['shading_position'] = _first(acq.get('shading'), dinfo.get('shading'))
+    d['shading_run'] = _first(rrun.get('shading'), rinfo.get('run_shading'),
+                              rinfo.get('shading_applied'), rinfo.get('shading'))
+    d['shading_done'] = rrun.get('shading_done')
+    return {k: v for k, v in d.items() if v is not None}
+
+
+def run_info(cat: Catalogue, run: str | None = None, group: str | None = None) -> dict:
+    """The run's own summary: protocol, when it started, timepoints and
+    interval, colours, labware, save format, objective, shading."""
+    r = _run_of(cat, group, run)
+    if r is None:
+        return {'folder': cat.root, 'kind': 'pictures', 'pictures': len(cat.products)}
+    info = r.info if isinstance(r.info, dict) else {}
+    rr = info.get('run') if isinstance(info.get('run'), dict) else {}
+    groups = [g for g in cat.groups.values() if g.run == r.label]
+    found_t = sorted({t for g in groups for p in g.positions.values() for t in p.parts})
+    colours = []
+    for g in groups:
+        for p in g.positions.values():
+            for c in p.colours:
+                if c not in colours:
+                    colours.append(c)
+    interval = _first(_num(rr.get('interval_s')), _num(info.get('interval_s')),
+                      _num(info.get('every_s')))
+    if interval is None and _num(info.get('interval_min')) is not None:
+        interval = 60.0 * _num(info.get('interval_min'))
+    lw = r.labware
+    listed = rr.get('colours') if isinstance(rr.get('colours'), list) else None
+    d = {'folder': r.path, 'kind': r.kind,
+         'protocol': _first(info.get('name'), info.get('protocol')),
+         'started': _first(rr.get('started'), info.get('started'), info.get('time')),
+         'timepoints_planned': _first(_num(rr.get('timepoints')), _num(info.get('cycles')),
+                                      _num(info.get('timepoints'))),
+         'timepoints_found': len(found_t),
+         'interval_s': interval,
+         'colours': listed or colours,
+         'labware': _first(info.get('labware_name'), getattr(lw, 'name', None)),
+         'save_format': _first(rr.get('save_format'), ', '.join(sorted(r.formats))),
+         'saved_as': rr.get('saved_as'),
+         'objective': _first(rr.get('objective'), info.get('objective_name'),
+                             info.get('objective')),
+         'um_per_px': _first(_num(rr.get('um_per_px')), r.um_per_px or None,
+                             _num(info.get('um_per_px'))),
+         'shading': _first(rr.get('shading'), info.get('run_shading'),
+                           info.get('shading_applied'), info.get('shading')),
+         'shading_done': rr.get('shading_done'),
+         'wells': len([g for g in groups if g.is_well]),
+         'positions': sum(len(g.positions) for g in groups),
+         'written_to': rr.get('written_to'), 'kept_in': rr.get('kept_in'),
+         'autofocus': info.get('af_method') if info.get('af_each_cycle') else None,
+         'z_planes': max((p.n_z() for g in groups for p in g.positions.values()), default=1)}
+    for k in ('timepoints_planned',):
+        if isinstance(d.get(k), float):
+            d[k] = int(d[k])
+    return {k: v for k, v in d.items() if v is not None}
+
+
+def _clock(seconds: float) -> str:
+    s = float(seconds)
+    if abs(s) < 120:
+        return f'{s:.2f} s'
+    h, rem = divmod(int(round(s)), 3600)
+    m, sec = divmod(rem, 60)
+    return f'{h} h {m:02d} min {sec:02d} s' if h else f'{m} min {sec:02d} s'
+
+
+def _g(v) -> str:
+    if isinstance(v, bool):
+        return 'yes' if v else 'no'
+    if isinstance(v, float):
+        return f'{v:.6g}'
+    if isinstance(v, (list, tuple)):
+        return ', '.join(_g(x) for x in v)
+    return str(v)
+
+
+def info_text(position: dict | None = None, run: dict | None = None) -> str:
+    """``position_info`` (or ``Picture.info``) and ``run_info`` as lines of
+    text for the Info panel."""
+    out: list[str] = []
+
+    def line(label, value, unit=''):
+        if value is None or value == '':
+            return
+        out.append(f'{label}: {_g(value)}{unit}')
+
+    p = position
+    if p:
+        out.append('POSITION' if 'site' in p else 'PICTURE')
+        line('File', p.get('file'))
+        if len(p.get('files') or ()) > 1:
+            line('Files at this timepoint', len(p['files']))
+        if p.get('size_bytes') is not None:
+            line('File size', f"{p['size_bytes'] / 1e6:.1f} MB")
+        line('Kind', p.get('kind'))
+        line('Well', p.get('well') or (p.get('group') if 'site' in p else None))
+        line('Site', p.get('site'))
+        if p.get('timepoint') is not None:
+            line('Timepoint', f"{p['timepoint']} of {p.get('timepoints', '?')}")
+        if p.get('time_s') is not None:
+            line('Time since the start', _clock(p['time_s']))
+        line('Time from', p.get('time_from'))
+        line('Interval', p.get('interval_s'), ' s')
+        line('Written', p.get('written'))
+        line('Z planes', p.get('z_planes'))
+        if p.get('z_um'):
+            line('Z', p['z_um'], ' um')
+        if p.get('z_step_um'):
+            line('Z step', p['z_step_um'], ' um')
+        if p.get('stage_x_um') is not None:
+            line('Stage x, y', f"{p['stage_x_um'] / 1000.0:.4f}, {p['stage_y_um'] / 1000.0:.4f} mm")
+        elif p.get('stage_known') is False:
+            out.append('Stage x, y: not recorded')
+        if p.get('stage_x') is not None:
+            line('Stage label', f"{_g(p['stage_x'])}, {_g(p['stage_y'])} {p.get('stage_unit', '')}")
+        line('Objective', p.get('objective'))
+        line('Pixel size', p.get('um_per_px'), ' um per pixel')
+        if p.get('dtype'):
+            bits = p.get('bits')
+            line('Bit depth', f"{p['dtype']}" + (f' ({bits} bits in the file)' if bits else ''))
+        if p.get('width_px'):
+            line('Image size', f"{p['width_px']} x {p['height_px']} px")
+            if p.get('um_per_px'):
+                line('Field', f"{p['width_px'] * p['um_per_px'] / 1000.0:.3f} x "
+                              f"{p['height_px'] * p['um_per_px'] / 1000.0:.3f} mm")
+        line('Axes', p.get('axes'))
+        if p.get('stored_shape'):
+            line('Stored shape', ' x '.join(str(n) for n in p['stored_shape']))
+        if p.get('levels'):
+            line('Reduced copies', max(int(p['levels']) - 1, 0))
+        if (p.get('images_in_file') or 1) > 1:
+            line('Images in the file', p['images_in_file'])
+        line('Protocol', p.get('protocol'))
+        line('Shading (this file)', p.get('shading_position'))
+        line('Shading (run)', p.get('shading_run'))
+        line('Shading done', p.get('shading_done'))
+        line('Description', p.get('description'))
+        if 'site' not in p:
+            line('Colours', list(p.get('colours') or ()))
+        for c, e in (p.get('colours') or {}).items():
+            if not e and 'site' not in p:
+                continue
+            out.append('')
+            out.append(f'  {c}')
+            for label, key, unit in (('exposure', 'exposure_ms', ' ms'), ('gain', 'gain_db', ' dB'),
+                                     ('LED', 'led_ma', ' mA'), ('binning', 'binning', ''),
+                                     ('light', 'light', ''), ('z offset', 'z_offset_um', ' um'),
+                                     ('z', 'z_um', ' um'), ('taken at', 't_s', None),
+                                     ('planes', 'planes', ''), ('x', 'x_um', ' um'),
+                                     ('y', 'y_um', ' um')):
+                v = e.get(key)
+                if v is None or v == '':
+                    continue
+                if key == 'binning':
+                    v = int(v)
+                out.append(f'    {label}: {_clock(v) if unit is None else _g(v) + unit}')
+            if not e:
+                out.append('    (nothing recorded)')
+    r = run
+    if r:
+        if out:
+            out.append('')
+        out.append('RUN')
+        line('Folder', r.get('folder'))
+        line('Kind', r.get('kind'))
+        line('Protocol', r.get('protocol'))
+        line('Started', r.get('started'))
+        if r.get('timepoints_planned') is not None:
+            line('Timepoints', f"{r['timepoints_planned']} planned, "
+                               f"{r.get('timepoints_found', '?')} found")
+        else:
+            line('Timepoints', r.get('timepoints_found'))
+        if r.get('interval_s') is not None:
+            line('Interval', f"{_g(float(r['interval_s']))} s ({_clock(r['interval_s'])})")
+        line('Colours', r.get('colours'))
+        line('Z planes', r.get('z_planes'))
+        line('Labware', r.get('labware'))
+        line('Wells', r.get('wells'))
+        line('Positions', r.get('positions'))
+        line('Objective', r.get('objective'))
+        line('Pixel size', r.get('um_per_px'), ' um per pixel')
+        line('Save format', r.get('save_format'))
+        line('Saved as', r.get('saved_as'))
+        line('Shading', r.get('shading'))
+        line('Shading done', r.get('shading_done'))
+        line('Autofocus', r.get('autofocus'))
+        line('Written to', r.get('written_to'))
+        line('Kept in', r.get('kept_in'))
+        line('Pictures', r.get('pictures'))
+    return '\n'.join(out)
+
+
+# --- measuring in the picture shown
+
+def display_top(img: np.ndarray) -> float:
+    """The top of the scale for a picture: 255 for 8 bits, 4095 for 12-bit
+    samples in 16 bits, else the type's (for floats the data's) top."""
+    a = np.asarray(img)
+    if a.dtype == np.uint8:
+        return 255.0
+    peak = float(a.max()) if a.size else 1.0
+    if a.dtype.kind in 'ui':
+        return 4095.0 if peak <= 4095 else float(np.iinfo(a.dtype).max)
+    return max(peak, 1.0)
+
+
+def saturation_top(img: np.ndarray, bits: int | None = None) -> float | None:
+    """The value a saturated sample has: 255 for 8 bits; 4095 when the data's
+    maximum is at most 4095 (the camera's 12 bits in 16); else the top of the
+    file's significant ``bits``, else of the type. None for floats."""
+    a = np.asarray(img)
+    if a.dtype.kind not in 'ui':
+        return None
+    if a.dtype == np.uint8:
+        return 255.0
+    peak = float(a.max()) if a.size else 0.0
+    if peak <= 4095:
+        return 4095.0
+    type_top = float(np.iinfo(a.dtype).max)
+    if bits and 0 < int(bits) < 64 and 2.0 ** int(bits) - 1 >= peak:
+        return min(2.0 ** int(bits) - 1, type_top)
+    return type_top
+
+
+def histogram(img: np.ndarray, bins: int = 256, top: float | None = None,
+              ignore_zero: bool = False):
+    """Counts of the picture's values in ``bins`` equal steps from 0 to
+    ``top`` (``display_top`` when None; values above it are counted in the
+    last). Returns (counts, edges with ``bins + 1`` values). Whole numbers of
+    up to 16 bits are counted exactly, value by value, before they are put
+    into the steps; ``ignore_zero`` leaves the zeros out (the empty parts of
+    a mosaic)."""
+    a = _grey(np.asarray(img))
+    if top is None:
+        top = display_top(a)
+    top = float(top)
+    bins = max(int(bins), 1)
+    if a.dtype.kind == 'u' and a.dtype.itemsize <= 2:
+        n = int(top) + 1
+        full = np.bincount(a.ravel(), minlength=n)
+        if ignore_zero:
+            full[0] = 0
+        bins = min(bins, n)
+        idx = np.minimum((np.arange(full.size, dtype=np.int64) * bins) // n, bins - 1)
+        counts = np.rint(np.bincount(idx, weights=full, minlength=bins)).astype(np.int64)
+        return counts, np.linspace(0.0, float(n), bins + 1)
+    v = a.ravel().astype(np.float64)
+    v = v[np.isfinite(v)]
+    if ignore_zero:
+        v = v[v != 0]
+    lo = min(float(v.min()), 0.0) if v.size else 0.0
+    if top <= lo:
+        top = lo + 1.0
+    counts, edges = np.histogram(np.clip(v, lo, top), bins=bins, range=(lo, top))
+    return counts.astype(np.int64), edges
+
+
+def clip_rect(shape, rect):
+    """``rect`` (x0, y0, x1, y1 in pixels, any order) as whole pixels inside a
+    picture of ``shape``: (x0, y0, x1, y1), x1 and y1 exclusive; None when
+    nothing of it is inside."""
+    h, w = int(shape[0]), int(shape[1])
+    x0, x1 = sorted((float(rect[0]), float(rect[2])))
+    y0, y1 = sorted((float(rect[1]), float(rect[3])))
+    x0, y0 = max(int(math.floor(x0)), 0), max(int(math.floor(y0)), 0)
+    x1, y1 = min(int(math.ceil(x1)), w), min(int(math.ceil(y1)), h)
+    if x1 <= x0 or y1 <= y0:
+        return None
+    return x0, y0, x1, y1
+
+
+def region_stats(img: np.ndarray, top: float | None = None, rect=None,
+                 ignore_zero: bool = False, bits: int | None = None) -> dict:
+    """Minimum, maximum, mean, median, standard deviation and the share of
+    saturated samples (%) of the picture, or of ``rect`` (x0, y0, x1, y1 in
+    its pixels). ``top``: the saturated value (``saturation_top`` of the WHOLE
+    picture when None). ``ignore_zero``: without the zeros (the empty parts
+    between the tiles of a mosaic)."""
+    a = _grey(np.asarray(img))
+    if top is None:
+        top = saturation_top(a, bits)
+    out = {'n': 0, 'top': top, 'rect': None}
+    if rect is not None:
+        r = clip_rect(a.shape, rect)
+        if r is None:
+            return out
+        out['rect'] = r
+        a = a[r[1]:r[3], r[0]:r[2]]
+    v = a.ravel()
+    if a.dtype.kind == 'f':
+        v = v[np.isfinite(v)]
+    if ignore_zero:
+        v = v[v != 0]
+    if v.size == 0:
+        return out
+    f = v.astype(np.float64)
+    out.update({'n': int(v.size), 'min': float(v.min()), 'max': float(v.max()),
+                'mean': float(f.mean()), 'median': float(np.median(v)),
+                'std': float(f.std()),
+                'saturated_pct': (100.0 * float(np.count_nonzero(v >= top)) / v.size
+                                  if top is not None else 0.0)})
+    return out
+
+
+def stats_text(stats: dict) -> str:
+    """One line of ``region_stats``."""
+    if not stats or not stats.get('n'):
+        return 'no samples'
+    return (f"min {stats['min']:.6g}  max {stats['max']:.6g}  mean {stats['mean']:.5g}  "
+            f"median {stats['median']:.6g}  sd {stats['std']:.4g}  "
+            f"saturated {stats['saturated_pct']:.3g} %"
+            + (f" (at {stats['top']:.0f})" if stats.get('top') is not None else ''))
+
+
+def line_profile(img: np.ndarray, p0, p1, samples: int | None = None):
+    """The picture's values along the line from ``p0`` to ``p1`` ((x, y) in
+    its pixels, a pixel's middle at +0.5): one sample a pixel of length
+    (``samples`` to choose), between the four nearest pixels. Returns
+    (distance from p0 in pixels, values); nan where the line is outside."""
+    a = _grey(np.asarray(img))
+    h, w = a.shape[:2]
+    x0, y0 = float(p0[0]), float(p0[1])
+    x1, y1 = float(p1[0]), float(p1[1])
+    length = math.hypot(x1 - x0, y1 - y0)
+    n = int(samples) if samples else min(int(math.ceil(length)) + 1, 8192)
+    n = max(n, 2)
+    d = np.linspace(0.0, length, n)
+    xs = np.linspace(x0, x1, n) - 0.5
+    ys = np.linspace(y0, y1, n) - 0.5
+    inside = (xs >= -0.5) & (xs <= w - 0.5) & (ys >= -0.5) & (ys <= h - 0.5)
+    xc = np.clip(xs, 0.0, w - 1.0)
+    yc = np.clip(ys, 0.0, h - 1.0)
+    xi = np.floor(xc).astype(np.int64)
+    yi = np.floor(yc).astype(np.int64)
+    fx = xc - xi
+    fy = yc - yi
+    xj = np.minimum(xi + 1, w - 1)
+    yj = np.minimum(yi + 1, h - 1)
+    v = (a[yi, xi] * (1 - fx) * (1 - fy) + a[yi, xj] * fx * (1 - fy)
+         + a[yj, xi] * (1 - fx) * fy + a[yj, xj] * fx * fy).astype(np.float64)
+    v[~inside] = np.nan
+    return d, v
+
+
+def line_length(p0, p1, um_per_px: float | None = None) -> tuple[float, float | None]:
+    """A line's length in the picture's pixels and, with the picture's pixel
+    size, in um."""
+    px = math.hypot(float(p1[0]) - float(p0[0]), float(p1[1]) - float(p0[1]))
+    return px, (px * float(um_per_px) if um_per_px else None)
+
+
+def probe(raw: dict, px: float, py: float, geometry=None, position: Position | None = None,
+          level: int = 0, um_per_px: float | None = None) -> dict | None:
+    """What is at (px, py) of the picture shown: ``raw`` is {colour: the
+    picture's values as held in memory} (nothing is read from the files).
+    Returns None outside the picture, else: ``x``, ``y`` (whole pixels of the
+    picture), ``values`` {colour: the value there}, ``reduce`` (how many
+    stored pixels a side one value is the mean of; 1 = as stored), and
+
+    - with ``geometry`` (a ``Mosaic`` / ``Overview``): ``stage_x_um``,
+      ``stage_y_um``, the tile under it (``group``, ``site``, ``tile_x``,
+      ``tile_y`` in the tile's own full-size pixels, ``missing``) and the
+      well (``well``, ``well_key``);
+    - with ``position`` (one tile read at ``level``): the same from its stage
+      position;
+    - with neither (a picture read at ``level``): ``x_full``, ``y_full``
+      (full-size pixels) and, with ``um_per_px`` (of the full size),
+      ``x_um``, ``y_um`` from its top-left corner."""
+    if not raw:
+        return None
+    x, y = int(math.floor(px)), int(math.floor(py))
+    first = next(iter(raw.values()))
+    if not (0 <= x < first.shape[1] and 0 <= y < first.shape[0]):
+        return None
+    values = {}
+    for c, a in raw.items():
+        if y < a.shape[0] and x < a.shape[1]:
+            v = a[y, x]
+            values[c] = tuple(int(s) for s in v) if a.ndim == 3 else \
+                (int(v) if a.dtype.kind in 'ui' else float(v))
+    d: dict = {'x': x, 'y': y, 'values': values, 'reduce': 1.0}
+    if geometry is not None:
+        d['reduce'] = float(geometry.px_scale)
+        d['mosaic'] = True
+        d['blended'] = len(getattr(geometry, 'tiles', ())) > 1
+        sx, sy = geometry.to_stage(px, py)
+        d['stage_x_um'], d['stage_y_um'] = float(sx), float(sy)
+        tile = geometry.tile_at(px, py)
+        if tile is not None:
+            d.update({'group': tile.group, 'site': tile.site, 'missing': bool(tile.missing),
+                      'tile_x': int((px - tile.x) * geometry.px_scale),
+                      'tile_y': int((py - tile.y) * geometry.px_scale),
+                      'stage_known': bool(tile.xy_known)})
+        well = geometry.well_at(px, py) if hasattr(geometry, 'well_at') else None
+        if well is not None:
+            d['well'], d['well_key'] = well.name, well.key
+    elif position is not None:
+        f = 2 ** int(level)
+        d['reduce'] = float(f)
+        d.update({'group': position.group, 'site': position.site,
+                  'tile_x': int(px * f), 'tile_y': int(py * f),
+                  'stage_known': bool(position.xy_known)})
+        if position.x_um is not None and position.y_um is not None:
+            d['stage_x_um'] = position.x_um + (px * f - position.shape[1] / 2.0) * position.um
+            d['stage_y_um'] = position.y_um + (py * f - position.shape[0] / 2.0) * position.um
+    else:
+        f = 2 ** int(level)
+        d['reduce'] = float(f)
+        d['x_full'], d['y_full'] = int(px * f), int(py * f)
+        if um_per_px:
+            d['x_um'], d['y_um'] = px * f * float(um_per_px), py * f * float(um_per_px)
+    return d
+
+
+def probe_text(d: dict | None, well: str = '', note: str = '') -> str:
+    """``probe``'s answer as one line (``well``: the well's name, when the
+    caller knows it and the answer does not)."""
+    if not d:
+        return ''
+    parts = [f"x {d['x']}  y {d['y']}"]
+    well = d.get('well') or well
+    if d.get('site') is not None:
+        in_tile = d.get('mosaic') or d.get('reduce', 1.0) != 1.0
+        parts.append((f'{well} ' if well else '') + f"{d['site']}"
+                     + (f" (x {d['tile_x']}, y {d['tile_y']} in the tile)" if in_tile else '')
+                     + (' [no image]' if d.get('missing') else ''))
+    elif well:
+        parts.append(well)
+    if 'x_full' in d and d.get('reduce', 1.0) != 1.0:
+        parts.append(f"full size x {d['x_full']}, y {d['y_full']}")
+    if d.get('stage_x_um') is not None:
+        parts.append(f"stage {d['stage_x_um'] / 1000.0:.4f}, {d['stage_y_um'] / 1000.0:.4f} mm"
+                     + ('' if d.get('stage_known', True) else ' (not recorded: by name)'))
+    elif d.get('x_um') is not None:
+        parts.append(f"{d['x_um']:.1f}, {d['y_um']:.1f} um from the corner")
+    vals = '  '.join(f'{c} {v}' if c else f'{v}' for c, v in (d.get('values') or {}).items())
+    parts.append(vals or 'no value')
+    r = float(d.get('reduce', 1.0))
+    if r != 1.0:
+        k = math.log2(r) if r > 0 else 0.0
+        parts.append(f'values: means of {r:.3g} x {r:.3g} stored pixels'
+                     + (f' (reduced level {int(round(k))})' if abs(k - round(k)) < 1e-6 else ''))
+    elif d.get('blended'):
+        parts.append('values: as stored, blended where tiles overlap')
+    else:
+        parts.append('values: as stored')
+    if note:
+        parts.append(note)
+    return '   |   '.join(parts)
+
+
+if __name__ == '__main__':      # python data_viewer.py <run folder> [--wells C4,C5] [--timepoints 1-3]
+    import argparse
+    ap = argparse.ArgumentParser(description='Stitch every well of a run as one picture '
+                                 '(new files in <run>/stitched_seamless).')
+    ap.add_argument('folder')
+    ap.add_argument('--wells', default='')
+    ap.add_argument('--timepoints', default='', help='e.g. 1-3 or 1,5,9 (counted from 1)')
+    ap.add_argument('--out', default='')
+    a = ap.parse_args()
+    cat_ = open_folder(a.folder, status_cb=print)
+    ts_ = None
+    if a.timepoints:
+        ts_ = []
+        for part in a.timepoints.split(','):
+            lo, _, hi = part.partition('-')
+            ts_ += list(range(int(lo) - 1, int(hi or lo)))
+    wells_ = [k for k in cat_.groups
+              if not a.wells or cat_.groups[k].name in a.wells.split(',')]
+    sel_ = Selection.load(cat_.root)        # what was rejected in the viewer
+    if not sel_.empty:
+        print(sel_.summary())
+    restitch_run(cat_, wells_, ts_, out_dir=a.out or None, status_cb=print, selection=sel_)

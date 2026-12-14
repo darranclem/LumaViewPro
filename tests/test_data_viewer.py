@@ -337,6 +337,8 @@ def test_without_quark_auto_stitching_falls_back_to_the_stage(tmp_path, monkeypa
     monkeypatch.setattr(quark_stitch, '_why', 'not installed (test)')
     cat = dv.open_folder(make_run(tmp_path / 'run', 'position', timepoints=1, planes=1))
     m = dv.well_mosaic(cat, 'C3', 'BF', level=0, method='auto')
+    assert 'as one picture' in m.how          # seamless.py needs no Quark
+    m = dv.well_mosaic(cat, 'C3', 'BF', level=0, method='stage')
     assert 'stage positions' in m.how
     with pytest.raises(quark_stitch.QuarkUnavailable):
         dv.well_mosaic(cat, 'C3', 'BF', method='quark')
@@ -391,7 +393,7 @@ def test_display_scaling_tints_and_composites():
     assert g.flat[350] == 128
     rgb = dv.colourize(img, 0, 999, dv.tint_of('GREEN'))
     assert rgb.shape == (20, 50, 3) and rgb[..., 0].max() == 0 and rgb[..., 1].max() == 255
-    assert dv.tint_of('BLUE') == (0.0, 1.0, 1.0)
+    assert dv.tint_of('BLUE') == (0.2, 0.45, 1.0)     # blue, not cyan
     assert set(dv.CHANNELS) <= set(dv.TINTS)
     bf = np.full((20, 50), 500, np.uint16)
     red = np.zeros((22, 60), np.uint16)

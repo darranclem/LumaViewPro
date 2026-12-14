@@ -193,7 +193,7 @@ def test_stitch_waits_for_the_last_tile_and_holds_all_channels(tmp_path):
     files, scenes = write_tiles(str(tmp_path), pos, ['BF', 'RED'], 1,
                                 planes=2)
     proc = op.OnlineProcessor(str(tmp_path), pos, ['BF', 'RED'],
-                              compose=True, stitch=True, px_per_um=PX,
+                              seamless=False, compose=True, stitch=True, px_per_um=PX,
                               um_per_px=1.0)
     for i in range(len(pos) - 1):
         proc.position_done(i, 1, files[i])
@@ -470,3 +470,194 @@ def test_auto_shading_with_quark_divides_out_the_vignette(tmp_path):
                               'C4_P3_composite_t0001.tiff')).astype(float)
     raw = tifffile.imread(files[2]['PC'][0]).astype(float)
     assert out.std() < 0.5 * raw.std()     # the fall-off is gone
+
+
+# --------------------------------- working copies freed once used
+# (a run of 2026-12-11 stopped after 16 of 72 timepoints: the planes kept
+# for the processing filled the local disk; run_space)
+
+class Released:
+    """release_cb that deletes, as RunSaver.release does, and records."""
+
+    def __init__(self):
+        self.paths = []
+
+    def __call__(self, paths):
+        for p in paths:
+            self.paths.append(p)
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+
+def test_a_composited_position_gives_its_planes_back(tmp_path):
+    pos = [{'well': 'B3', 'site': 'P1', 'x_um': 0, 'y_um': 0}]
+    files, _ = write_tiles(str(tmp_path), pos, ['BF', 'GREEN'], 1, planes=2)
+    rel = Released()
+    proc = op.OnlineProcessor(str(tmp_path), pos, ['BF', 'GREEN'],
+                              compose=True, stitch=False, px_per_um=PX,
+                              um_per_px=1.0, release_cb=rel)
+    proc.position_done(0, 1, files[0])
+    run(proc)
+    assert (tmp_path / 'composites' / 'B3' /
+            'B3_P1_composite_t0001.tiff').exists()
+    every = [p for v in files[0].values() for p in v]
+    assert sorted(rel.paths) == sorted(every)
+    assert not any(os.path.exists(p) for p in every)
+    assert proc.backlog_timepoints() == 0
+
+
+def test_tiles_are_kept_until_their_wells_stitch_then_given_back(tmp_path):
+    pos = grid_positions()
+    files, _ = write_tiles(str(tmp_path), pos, ['BF'], 1)
+    rel = Released()
+    proc = op.OnlineProcessor(str(tmp_path), pos, ['BF'], seamless=False,
+                              compose=False, stitch=True, px_per_um=PX,
+                              um_per_px=1.0, release_cb=rel)
+    for i in range(len(pos) - 1):
+        proc.position_done(i, 1, files[i])
+    time.sleep(0.2)
+    assert rel.paths == []                  # the well is not complete yet
+    assert proc.backlog_timepoints() == pytest.approx(5 / 6)
+    proc.position_done(len(pos) - 1, 1, files[len(pos) - 1])
+    run(proc)
+    assert (tmp_path / 'stitched' / 'B3_stitched_BF_t0001.tiff').exists()
+    assert len(rel.paths) == len(pos)
+    assert proc.backlog_timepoints() == 0
+
+
+def test_a_position_nothing_reads_is_given_back_at_once(tmp_path):
+    # single images (no tiles) with compositing off: nothing reads them
+    pos = [{'well': 'B3', 'site': 'P1', 'x_um': 0, 'y_um': 0}]
+    files, _ = write_tiles(str(tmp_path), pos, ['BF'], 1)
+    rel = Released()
+    proc = op.OnlineProcessor(str(tmp_path), pos, ['BF'], compose=False,
+                              stitch=True, px_per_um=PX, um_per_px=1.0,
+                              release_cb=rel)
+    proc.position_done(0, 1, files[0])
+    assert rel.paths == files[0]['BF']
+    run(proc)
+
+
+def test_auto_shading_keeps_the_first_timepoint_until_measured(tmp_path):
+    gain = vignette()
+    pos = separate_positions(6)
+    files = shaded_fields(str(tmp_path), pos, 'BF', 1, gain)
+    rel = Released()
+    ff, ap = fake_quark(gain)
+    proc = op.OnlineProcessor(str(tmp_path), pos, ['BF'], compose=True,
+                              stitch=False, px_per_um=PX, um_per_px=1.0,
+                              shading='auto', flat_field=ff, apply_gain=ap,
+                              corrected_saver=FakeSaver(), release_cb=rel)
+    for i in range(len(pos) - 1):
+        proc.position_done(i, 1, files[i])
+    time.sleep(0.2)
+    assert rel.paths == []                  # held for the measurement
+    proc.position_done(len(pos) - 1, 1, files[len(pos) - 1])
+    run(proc)
+    assert np.allclose(np.load(tmp_path / 'shading' / 'gain_BF.npy'), gain)
+    assert len(rel.paths) == 6
+    assert proc.counts['corrected'] == 6 and proc.counts['composites'] == 6
+
+
+def test_switched_off_drops_what_waits_and_gives_everything_back(tmp_path):
+    pos = grid_positions()
+    files, _ = write_tiles(str(tmp_path), pos, ['BF'], 1)
+    rel = Released()
+    proc = op.OnlineProcessor(str(tmp_path), pos, ['BF'], seamless=False,
+                              compose=False, stitch=True, px_per_um=PX,
+                              um_per_px=1.0, release_cb=rel)
+    for i in range(3):
+        proc.position_done(i, 1, files[i])
+    proc.switch_off('the local disk is low')
+    assert proc.off and len(rel.paths) == 3
+    for i in range(3, len(pos)):
+        proc.position_done(i, 1, files[i])  # given back at once
+    assert len(rel.paths) == len(pos)
+    run(proc)
+    assert not (tmp_path / 'stitched').exists()
+    assert proc.backlog_timepoints() == 0
+    log = (tmp_path / 'processing.log').read_text(encoding='utf-8')
+    assert 'SWITCHED OFF' in log and 'the local disk is low' in log
+    assert 'switched off' in proc.summary() or proc.notes
+
+
+def test_a_processor_behind_counts_its_backlog_in_timepoints(tmp_path):
+    pos = separate_positions(2)
+    proc = op.OnlineProcessor(str(tmp_path), pos, ['BF'], compose=True,
+                              stitch=False, px_per_um=PX, um_per_px=1.0,
+                              release_cb=Released())
+    gate = __import__('threading').Event()
+    real = proc._do_composite
+    proc._do_composite = lambda *a: (gate.wait(10), real(*a))
+    for tp in (1, 2, 3):
+        f = shaded_fields(str(tmp_path), pos, 'BF', tp, vignette())
+        for i in range(2):
+            proc.position_done(i, tp, f[i])
+    assert proc.backlog_timepoints() == pytest.approx(3.0)
+    gate.set()
+    run(proc)
+    assert proc.backlog_timepoints() == 0
+
+
+def test_the_saver_deletes_working_copies_only(tmp_path):
+    import well_file
+    saver = well_file.RunSaver(str(tmp_path), 'position', keep_planes=True)
+    img = np.zeros((8, 8), np.uint16)
+    plane = saver.save(img, well='B3', site='P1', z_index=1, channel='BF',
+                       timepoint=1)
+    saver.end_position()
+    assert os.path.exists(plane) and '_processing_planes' in plane
+    data = tmp_path / 'B3' / 'keep.tiff'
+    data.write_bytes(b'x')
+    assert saver.release([plane, str(data)]) == 1
+    assert not os.path.exists(plane) and data.exists()
+    saver.stop_planes()
+    assert saver.save(img, well='B3', site='P2', z_index=1, channel='BF',
+                      timepoint=1) is None
+    saver.close()
+    assert not (tmp_path / '_processing_planes').exists()
+
+
+def test_the_destination_never_gets_the_working_copies(tmp_path):
+    import run_mirror
+    import well_file
+    src, dst = tmp_path / 'local' / 'protocol_x', tmp_path / 'drive' / 'x'
+    pos = [{'well': 'B3', 'site': 'P1', 'x_um': 0, 'y_um': 0}]
+    saver = well_file.RunSaver(str(src), 'position', keep_planes=True)
+    proc = op.OnlineProcessor(str(src), pos, ['BF'], compose=True,
+                              stitch=False, px_per_um=PX, um_per_px=1.0,
+                              release_cb=saver.release)
+    m = run_mirror.Mirror(str(src), str(dst), settle_s=0.0, pause_s=0.01,
+                          delete_after=True)
+    m.start()
+    for tp in (1, 2):
+        p = saver.save(scene(TW, TH), well='B3', site='P1', z_index=1,
+                       channel='BF', timepoint=tp)
+        saver.end_position()
+        proc.position_done(0, tp, {'BF': [p]})
+    saver.close()
+    run(proc)
+    saver.remove_planes()
+    m.finish()
+    assert m.wait(30) and m.complete
+    got = [os.path.relpath(os.path.join(r, f), dst)
+           for r, _, fs in os.walk(dst) for f in fs]
+    assert any(g.endswith('.ome.tiff') for g in got)
+    assert any('composites' in g for g in got)
+    assert not any('_processing_planes' in g for g in got)
+    assert not (src / '_processing_planes').exists() or not any(
+        f for _, _, f in os.walk(src / '_processing_planes'))
+
+
+def test_a_carried_on_run_keeps_its_earlier_previews(tmp_path):
+    folder = tmp_path / 'previews' / 'B3_P1'
+    folder.mkdir(parents=True)
+    for t in (1, 2):
+        op.save_png(str(folder / f'B3_P1_t{t:04d}.png'),
+                    np.zeros((8, 8, 3), np.uint8))
+    proc = op.OnlineProcessor(str(tmp_path), [], ['BF'], compose=True,
+                              stitch=False, px_per_um=PX, um_per_px=1.0)
+    assert len(proc._frames['B3_P1']) == 2
+    run(proc)

@@ -2041,6 +2041,37 @@ def overview_rgb(planes: dict[str, np.ndarray],
     return np.clip(out, 0, 255).astype(np.uint8)
 
 
+def stitch_seamless(tiles_by_channel: dict, positions, um_per_px: float,
+                    status_cb=None):
+    """({channel: mosaic}, [what was done, in words]) of a tile scan as ONE
+    picture per colour (seamless.py): the tile positions from the overlaps
+    of all colours together (so the colours lie on one another), each
+    colour's tiles levelled to their neighbours, blended. Raises when the
+    tiles do not overlap."""
+    import seamless
+    chans = list(tiles_by_channel)
+    xs = [p[0] for p in positions]
+    ys = [p[1] for p in positions]
+    xy = np.array([[(x - min(xs)) / um_per_px, (y - min(ys)) / um_per_px]
+                   for x, y in zip(xs, ys)], dtype=np.float64)
+    sets = [[np.asarray(t) for t in tiles_by_channel[ch]] for ch in chans]
+    if any(t.ndim != 2 for s in sets for t in s):
+        raise ValueError('colour pictures')
+    pos, matched, pairs = seamless.register(sets, xy)
+    if not pairs:
+        raise ValueError('the tiles do not overlap')
+    base = seamless.Model(shape=sets[0][0].shape, xy=pos, matched=matched,
+                          pairs=pairs)
+    out, said = {}, []
+    for ch, tiles in zip(chans, sets):
+        if status_cb is not None:
+            status_cb(f'Stitching {ch} as one picture ({len(tiles)} tiles)...')
+        img, model = seamless.stitch(tiles, xy, positions_from=base)
+        out[ch] = img
+        said.append(f'{ch}: {model.summary()}')
+    return out, said
+
+
 def stitch_tiles(tiles: list[np.ndarray],
                  positions: list[tuple[float, float]],
                  um_per_px: float) -> np.ndarray | None:
@@ -2099,9 +2130,13 @@ def timestamp_dir(base: str, prefix: str) -> str:
     return path
 
 
-def save_image(path: str, img: np.ndarray) -> None:
+def save_image(path: str, img: np.ndarray, channel: str | None = None,
+               um_per_px: float | None = None) -> None:
+    """A picture as a TIFF; one plane of a known colour (given, or in the
+    file's name) with that colour's look-up table (well_file.write_plane)."""
     if tifffile is not None:
-        tifffile.imwrite(path, img)
+        import well_file
+        well_file.write_plane(path, img, channel, um_per_px)
     elif cv2 is not None:
         cv2.imwrite(path, img)
 
@@ -2244,7 +2279,20 @@ def run_tile_scan(hw: ScopeHW,
     stitched_paths: dict[str, str] = {}
     if stitch:
         mosaics: dict[str, np.ndarray] = {}
-        if quark_stitch is not None and len(used_positions) >= 2:
+        # As one picture first (seamless.py: tiles matched on their
+        # overlaps, each tile levelled to its neighbours, blended).
+        full = [ch for ch in enabled
+                if collected[ch] and len(collected[ch]) == len(used_positions)]
+        if len(used_positions) >= 2 and full and um_per_px > 0:
+            try:
+                mosaics, said = stitch_seamless(
+                    {ch: collected[ch] for ch in full}, used_positions,
+                    um_per_px, status_cb=_status)
+                quark_note = ' | ' + ' | '.join(said) if said else ''
+            except Exception as e:
+                mosaics = {}
+                quark_note = f' | stitching as one picture failed: {e}'
+        if not mosaics and quark_stitch is not None and len(used_positions) >= 2:
             if quark_stitch.available():
                 try:
                     mosaics, infos = quark_stitch.stitch_tile_scan(

@@ -114,6 +114,8 @@ from experiment_wizard import ExperimentWizardMixin
 from live_experiment_ui import LiveExperimentMixin
 from shading_tools_ui import ShadingToolsMixin
 from wizard_layout import WizardLayoutMixin
+from run_review_ui import RunReviewMixin
+import run_review
 
 # LED current ceiling for the sliders/fields (mA).
 LED_MAX_MA = 600
@@ -144,7 +146,8 @@ CHANNEL_LUTS = {
     'BF': (1.0, 1.0, 1.0),
     'PC': (1.0, 1.0, 1.0),
     'DF': (1.0, 1.0, 1.0),
-    'BLUE': (0.0, 1.0, 1.0),   # ~420 nm emission -> cyan
+    'BLUE': (0.2, 0.45, 1.0),  # ~420 nm emission -> blue (a little
+                               # lighter than pure blue, to show on black)
     'GREEN': (0.0, 1.0, 0.0),  # 500 nm+ -> green
     'RED': (1.0, 0.0, 0.0),    # 560-650 nm -> red
     'LONG': (1.0, 0.0, 1.0),   # longer ex/em (if fitted) -> magenta
@@ -189,6 +192,7 @@ AF_TEMPLATE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
 import run_guard
 run_guard.install(LOGS_DIR)
 import run_mirror
+import run_space
 import fast_timelapse
 import roi
 import live_shading
@@ -287,7 +291,8 @@ class ColumnSplitter(Splitter):
 
 
 class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
-                     ShadingToolsMixin, WizardLayoutMixin, App):
+                     ShadingToolsMixin, WizardLayoutMixin, RunReviewMixin,
+                     App):
     title = 'LumaViewPro Navigator'
 
     status_msg = StringProperty('Starting...')
@@ -559,6 +564,9 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
             # map): the acquired image is zoomed only over the camera view.
             plate.on_focus_scroll = self.focus_jog_scroll
             plate.on_point_click = self.on_plate_point_click
+            # A well's centre point dragged on the map / put back.
+            plate.on_centre_moved = self.well_centre_drop
+            plate.on_centre_reset = self.well_centre_back
             plate.set_labware(self.current_labware)
         self.labware_options = self.labware_lib.names()
         self.labware_name = self.current_labware.name
@@ -591,6 +599,9 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
         Clock.schedule_interval(self.refresh_buffer_info, 10.0)
         # A protocol run that never ended (the program died during it).
         threading.Thread(target=self._check_last_run, daemon=True).start()
+        # Windows ending the session during a run anyway (a forced log
+        # off, the console closed): the run is ended cleanly (run_guard).
+        run_guard.on_session_end(self._windows_ends_session)
         # The live experiment designer; the window opens in plate mode.
         self.live_on_start()
 
@@ -606,6 +617,14 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
             run_guard.log_error(f'checking the last run failed: {e}')
             return
         if found:
+            # Interrupted from outside (Windows ended the session, the
+            # process died): offered to be carried on (run_guard).
+            try:
+                found['resume'] = run_guard.resume_offer(found['run_dir'],
+                                                         died=True)
+            except Exception as e:
+                run_guard.log_error(f'the resume offer failed: {e}')
+                found['resume'] = None
             Clock.schedule_once(lambda dt: self._last_run_popup(found), 1.0)
         # Runs written to the local disk whose copying to where they are
         # kept was cut short (after their files were finished, above).
@@ -631,6 +650,89 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
         except Exception:
             return ''
 
+    def _windows_ends_session(self, reason: str):
+        """Windows ends the session during a run although it was refused
+        (a FORCED log off or shutdown, the console window closed): on the
+        session guard's thread, before the process is ended. The run is
+        stopped, its files finished, "RUN ENDED: Windows ended the session
+        (...)" written, run_active.json kept (the next start offers to
+        carry it on), the light off and the stage parked if there is time
+        (park_guard is ended with the session too)."""
+        how = run_guard.session_end_how(reason)
+        self._session_ending = how
+        try:
+            self.worker.request_cancel()
+        except Exception:
+            pass
+        active = getattr(self, '_active_run', None)
+        if active is not None:
+            saver, run_log = active
+            run_log.error(f'the run is ended: {how}')
+            try:
+                saver.close(timeout_s=8.0)
+            except Exception as e:
+                run_log.error('finishing the files at the session end failed',
+                              e)
+            run_log.end(how, keep_active=True)
+        try:
+            job = self.worker._thread
+            if job is not None and job.is_alive():
+                job.join(8.0)       # the other kinds of run finish their files
+        except Exception:
+            pass
+        try:
+            self.hw.leds_off()
+        except Exception:
+            pass
+        if not self.stage_connected:
+            return
+        done = []
+        t = threading.Thread(target=lambda: done.append(bool(self.hw.park())),
+                             daemon=True, name='session-end-park')
+        t.start()
+        t.join(20.0)
+        if done and done[0]:
+            self._parked_early = True
+            try:
+                with open(PARKED_FLAG, 'w', encoding='utf-8') as f:
+                    f.write(str(os.getpid()))
+            except Exception:
+                pass
+        run_guard.log_error('at the session end the stage was '
+                            + ('parked' if done and done[0] else 'NOT parked'))
+
+    def resume_run(self, offer: dict):
+        """Carry on a run that was interrupted from outside (the "Carry on
+        the run" button): the same protocol, in the same folder, with the
+        timepoints left on its original clock (run_guard.resume_offer)."""
+        if not offer or not offer.get('possible'):
+            return
+        if not (self.stage_connected and self.camera_connected):
+            self._set_status('Carry on the run: waiting for the stage and the '
+                             'camera to be connected...')
+            tries = offer.setdefault('_tries', [0])
+            tries[0] += 1
+            if tries[0] < 60:
+                Clock.schedule_once(lambda dt: self.resume_run(offer), 2.0)
+            else:
+                self._set_status('Carry on the run: the stage and camera did '
+                                 'not connect - not carried on')
+            return
+        run_dir = offer['run_dir']
+        if not acq.dir_writable(run_dir):
+            self._set_status(f'Carry on the run: {run_dir} cannot be written '
+                             f'from this Windows account - not carried on')
+            return
+        # The run's own settings (colours, focus map, z, processing) from
+        # its experiment.json; the positions are used as they were (stage
+        # coordinates), not placed again on the plate.
+        payload = dict(offer['experiment'])
+        payload.pop('plate_rel', None)
+        self.load_protocol(payload.get('name') or 'resumed', payload=payload)
+        self.save_format = offer['save_format']
+        # Restarting: run the protocol on the run's clock (review first).
+        self.run_protocol(confirmed=True, resume=offer)
+
     def _last_run_popup(self, found: dict):
         try:
             from kivy.metrics import dp
@@ -641,7 +743,11 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
             box = BoxLayout(orientation='vertical', spacing=dp(8),
                             padding=dp(10))
             scroll = ScrollView()
-            msg = Label(text=found['report'], halign='left', valign='top',
+            offer = found.get('resume')
+            text = found['report']
+            if offer:
+                text = offer['text'] + '\n\n' + text
+            msg = Label(text=text, halign='left', valign='top',
                         size_hint_y=None, font_size='13sp')
             msg.bind(width=lambda w, v: setattr(w, 'text_size', (v, None)),
                      texture_size=lambda w, s: setattr(w, 'height', s[1]))
@@ -649,12 +755,22 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
             row = BoxLayout(size_hint_y=None, height=dp(36), spacing=dp(6))
             open_b = Button(text='Open the run folder')
             ok = Button(text='OK')
+            carry = None
+            if offer and offer.get('possible'):
+                carry = Button(text='Carry on the run', bold=True,
+                               background_color=(0.1, 0.6, 0.35, 1))
+                row.add_widget(carry)
             row.add_widget(open_b)
             row.add_widget(ok)
             box.add_widget(scroll)
             box.add_widget(row)
             popup = Popup(title='The last protocol run did not end',
                           content=box, size_hint=(0.7, 0.75))
+            if carry is not None:
+                def _carry(*_):
+                    popup.dismiss()
+                    self.resume_run(offer)
+                carry.bind(on_press=_carry)
 
             def _open(*_):
                 try:
@@ -2139,6 +2255,8 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
         if not self.camera_connected:
             self._set_status('Fast time-lapse: no camera')
             return
+        if not self._lock_exposure_for_run('Fast time-lapse'):
+            return
         ids = self.root.ids
         frames = int(self._f(ids.fast_frames_input.text, 0) or 0)
         duration = float(self._f(ids.fast_duration_input.text, 0.0) or 0.0)
@@ -2643,6 +2761,10 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
             return
         ids = self.root.ids
         cs = self._cs()
+        # While a job runs, exposure, gain and LED current stay as they
+        # were at its start (run_review_ui): a run is taken with one
+        # brightness from beginning to end.
+        kept = (cs.exposure_ms, cs.gain_db, cs.led_power)
         cs.exposure_ms = min(max(self._f(ids.exposure_input.text,
                                          cs.exposure_ms), self.exp_min_ms),
                              self.exp_max_ms)
@@ -2651,6 +2773,10 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
         cs.led_power = int(min(max(round(self._f(ids.led_input.text,
                                                  cs.led_power)), 0),
                                LED_MAX_MA))
+        refused = self.worker_busy and \
+            (cs.exposure_ms, cs.gain_db, cs.led_power) != kept
+        if self.worker_busy:
+            cs.exposure_ms, cs.gain_db, cs.led_power = kept
         cs.z_offset_um = self._f(ids.zoffset_input.text, cs.z_offset_um)
         cs.zstack.range_um = self._f(ids.zstack_range_input.text, cs.zstack.range_um)
         cs.zstack.step_um = self._f(ids.zstack_step_input.text, cs.zstack.step_um)
@@ -2667,6 +2793,10 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
         # kept and used the next time the colour is lit.
         if self.live_channel == self.selected_channel and not self.worker_busy:
             self._bg(self.hw.set_channel, self.selected_channel, cs)
+        if refused:
+            self.settings_locked(f'{self.selected_channel}: exposure, gain '
+                                 f'and LED current')
+            return
         self._set_status(f'{self.selected_channel} settings applied')
 
     def set_live(self, channel: str):
@@ -2875,13 +3005,22 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
             + f', {b}x{b} binning ({self.effective_um_per_px():.3f} um/px), '
               f'about {gb:.1f} GB; ' + ' and '.join(where))
 
-    def start_acquisition(self):
+    def start_acquisition(self, review: bool = True,
+                          reviewed: dict | None = None):
         """Start: take the images set up in the left column (the colours
         marked P, the Z-STACK panel's planes, the TILE SCAN panel's tiles,
         the timepoints) with each colour's settings, here; the stage and
-        the light go back to how they were. STOP while it runs."""
+        the light go back to how they were. STOP while it runs.
+
+        The colours' settings are first shown live and confirmed one by
+        one (run_review); ``review=False`` is for code that starts an
+        acquisition itself, ``reviewed`` the record of a review done."""
         if self.worker_busy:
             self.cancel_job()
+            return
+        if self.run_review_on:
+            self._set_status('The settings are being checked: use OK / Back '
+                             '/ Cancel in the strip above this line')
             return
         if not self.camera_connected:
             self._set_status('Start needs the camera')
@@ -2906,6 +3045,15 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                              f'GB, more than the memory can hold: switch '
                              f'Autosave on to write the images as they come')
             return
+        if review and reviewed is None:
+            self.run_review_begin(
+                'start', run_review.colours_for_start(plan['channels']),
+                lambda record: self.start_acquisition(reviewed=record))
+            return
+        if not self._lock_exposure_for_run('Start'):
+            return
+        if reviewed is None:
+            reviewed = run_review.not_reviewed()
         said = multi_acquire.describe(plan['channels'], len(plan['planes']),
                                       len(plan['tiles']), plan['times'],
                                       plan['interval'])
@@ -2922,7 +3070,9 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                 'shading': self.live_shading,
                 'binning': acq.imaging_binning(self.channel_settings),
                 'focus_surface': bool(self.use_surface_on),
-                'colour_z_offsets': bool(self.use_z_offsets_on)}
+                'colour_z_offsets': bool(self.use_z_offsets_on),
+                'camera_auto': self.exposure_lock_text,
+                'settings_review': reviewed}
         path = mirror = None
         if autosave:
             keep_root = self.acq_autosave_dir or self._out_base()
@@ -2937,7 +3087,9 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
             path = os.path.join(folder, 'acquisition.ome.tiff')
         images = multi_acquire.ImageSet(info, self.effective_um_per_px()) \
             if keep else None
-        was_live = self.live_channel
+        # (The review before the run ends with the light off.)
+        was_live = (self.review_live_before if reviewed.get('reviewed')
+                    else self.live_channel)
         shading = self._shading_for_jobs()
         cancel = self.worker.cancel
         um = self.effective_um_per_px()
@@ -3068,6 +3220,7 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                     self.acq_in_memory = True
                     self._acq_gains = {}
                     self._acq_stitched = {}
+                    self._acq_seam_base = None
                     self.acq_review_colour = images.channels[0]
                     self.live_channel = 'OFF'
                     self._review = None
@@ -3174,7 +3327,51 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                 return None
             frames = [shading_models.divide(f, got[0]) for f in frames]
             shaded = f', shading divided out first ({got[1]})'
-        if len(frames) > 1 and quark_stitch.available():
+        if len(frames) > 1 and all(f.ndim == 2 for f in frames):
+            # As one picture (seamless.py): tiles matched on their overlaps
+            # (all colours together, so they lie on one another), each tile
+            # levelled to its neighbours, blended.
+            try:
+                import seamless
+                origins = np.asarray(self._acq_origins(where), dtype=np.float64)
+                span = ((origins[:, 0].max() - origins[:, 0].min() + w)
+                        * (origins[:, 1].max() - origins[:, 1].min() + h))
+                if span <= multi_acquire.MAX_STITCH_PIXELS:
+                    self._set_status(f'Stitching {len(frames)} tiles of {ch} '
+                                     f'as one picture...')
+                    base = getattr(self, '_acq_seam_base', None)
+                    if base is None or len(base.xy) != len(frames):
+                        sets = [frames]
+                        for other in images.channels:
+                            if other != ch:
+                                fr = images.tiles_of(other)[1]
+                                if len(fr) == len(frames):
+                                    sets.append(fr)
+                        pos, matched, pairs = seamless.register(sets, origins)
+                        base = seamless.Model(shape=(h, w), xy=pos,
+                                              matched=matched, pairs=pairs)
+                        self._acq_seam_base = base
+                    if base.pairs:
+                        img, model = seamless.stitch(frames, origins,
+                                                     positions_from=base)
+                        ox, oy = model.origin()
+                        p0 = where[0]
+                        o0 = origins[0]
+
+                        def to_stage(X, Y, ox=ox, oy=oy, o0=o0, p0=p0):
+                            v = np.array([X + ox - o0[0] - w / 2.0,
+                                          Y + oy - o0[1] - h / 2.0])
+                            d = -np.linalg.solve(A, v) if A is not None \
+                                else v * um
+                            return p0[0] + float(d[0]), p0[1] + float(d[1])
+                        result = (img, to_stage,
+                                  'stitched as one picture at the resolution '
+                                  'taken: ' + model.summary()
+                                  + (shaded or ''))
+            except Exception as e:
+                self._set_status(f'Could not stitch as one picture ({e})')
+                result = None
+        if result is None and len(frames) > 1 and quark_stitch.available():
             self._set_status(f'Stitching {len(frames)} tiles of {ch}'
                              + (', shading corrected first' if shade else '')
                              + ' (Quark)...')
@@ -3333,13 +3530,8 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
 
         def _job():
             try:
-                import tifffile
-                kw = {}
-                if um > 0:
-                    kw = {'resolution': (1e4 / um, 1e4 / um),
-                          'resolutionunit': 'CENTIMETER'}
-                tifffile.imwrite(path, img, bigtiff=img.nbytes > 3 * 2 ** 30,
-                                 photometric='minisblack', **kw)
+                import well_file
+                well_file.write_plane(path, img, self.acq_review_colour, um)
                 self._set_status(f'Stitched image ({img.shape[1]} x '
                                  f'{img.shape[0]} px) saved to {path}')
             except Exception as e:
@@ -3492,6 +3684,9 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
         range."""
         if not self.root or getattr(self, '_slider_sync', False):
             return
+        if self.settings_locked():      # a job runs: the slider goes back
+            self._sync_channel_sliders()
+            return
         ids = self.root.ids
         cs = self._cs()
         if kind == 'exposure':
@@ -3544,6 +3739,11 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
             self._slider_sync = False
 
     def toggle_autoscale(self):
+        if not self.autoscale_on and (self.worker_busy or self.run_review_on):
+            self._set_status('Display autoscale stays OFF while an '
+                             'acquisition runs or its settings are checked: '
+                             'the picture shows the real signal')
+            return
         self.autoscale_on = not self.autoscale_on
         self._persist()
         self._set_status('Display autoscale ' + ('ON - brightness is '
@@ -3581,6 +3781,8 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
     def nudge(self, kind: str, direction: int, channel: str | None = None):
         """Fine step buttons: exposure / LED by ~10 %, gain by 1 dB (of
         the colour shown in the panel, or of ``channel``)."""
+        if self.settings_locked():
+            return
         cs = self._cs(channel)
         if kind == 'exposure':
             v = cs.exposure_ms * (1.1 if direction > 0 else 1 / 1.1)
@@ -4327,11 +4529,16 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
             return {'name': lw.get_well_name(row, col),
                     'x_um': x_um, 'y_um': y_um, 'z_um': z_um - drift}
 
+        # A position belongs to the well it is named after (a tile array
+        # around a centre point near the rim reaches over the next well).
         self.protocol_positions, n = plate_navigator.toggle_well_positions(
-            self.protocol_positions, wells, turn_on,
-            lambda p: self._pos_well(p['x_um'], p['y_um']), _make)
+            self.protocol_positions, wells, turn_on, self._pos_rc, _make)
         if not n:
             return
+        if turn_on:
+            # In the wizard a well switched on has its field or tile
+            # array at once, around its centre point.
+            n = self.wiz_fill_new_wells(self.protocol_positions[-n:]) or n
         verb = 'added' if turn_on else 'removed'
         self._persist()
         self._refresh_positions()
@@ -4353,17 +4560,19 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
         plate = self.root.ids.get('plate_map') if self.root else None
         if plate is not None:
             lw = self.current_labware
-            marks = []
+            marks, rels, wells = [], [], []
+            index = self._well_index()
             for p in self.protocol_positions:
                 rel = self.stage_to_plate_rel(p['x_um'], p['y_um'])
                 if rel is not None:
                     marks.append((lw.a1_offset_x_mm + rel[0],
                                   lw.a1_offset_y_mm + rel[1]))
-            plate.active_wells = {
-                w for w in (self._pos_well(p['x_um'], p['y_um'])
-                            for p in self.protocol_positions)
-                if w is not None}
-            plate.set_position_markers(marks, highlight)
+                    rels.append(rel)
+                    wells.append(self._pos_rc(p, index))
+            plate.active_wells = {w for w in wells if w is not None}
+            # Every position's field of view outlined (a well's tiles).
+            plate.set_tile_outlines(self.map_tile_outlines(rels, wells))
+            plate.set_position_markers(marks, highlight, wells=wells)
         self.fmap_marks_refresh()
         if self.wiz_active:
             self._wiz_refresh_info()
@@ -4721,17 +4930,22 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
         else:
             self._set_status('Protocol save FAILED (directory writable?)')
 
-    def load_protocol(self, name: str):
-        """Load a saved protocol. Afterwards only the plate calibration and
-        the position focus review are needed before running."""
+    def load_protocol(self, name: str, payload: dict | None = None):
+        """Load a saved protocol (``payload``: its contents already read,
+        e.g. a run's experiment.json). Afterwards only the plate
+        calibration and the position focus review are needed before
+        running."""
         name = (name or '').strip()
         if not name or name == '(none saved)':
             return
         try:
             import json
-            with open(os.path.join(self.protocol_dir, f'{name}.json'), 'r',
-                      encoding='utf-8') as f:
-                d = json.load(f)
+            if payload is not None:
+                d = payload
+            else:
+                with open(os.path.join(self.protocol_dir, f'{name}.json'),
+                          'r', encoding='utf-8') as f:
+                    d = json.load(f)
         except Exception as e:
             self._set_status(f'Protocol load failed: {e}')
             return
@@ -6065,6 +6279,8 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
         if not (self.stage_connected and self.camera_connected):
             self._set_status('Tile scan needs stage + camera')
             return
+        if not self._lock_exposure_for_run('Tile scan'):
+            return
         rows, cols, overlap = self._tile_params()
         fov_x, fov_y = self._fov_um()
         cx, cy, _ = self._stage_here()
@@ -6114,6 +6330,8 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
         STOP, the stage edges, or the map holds as many as it keeps."""
         if not (self.stage_connected and self.camera_connected):
             self._set_status('The spiral needs stage + camera')
+            return
+        if not self._lock_exposure_for_run('Spiral overview'):
             return
         plate = self._plate_map()
         if plate is None or self.no_plate_on or self._image_corners_rel(
@@ -6721,6 +6939,8 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
         if not (self.stage_connected and self.camera_connected):
             self._set_status('Z-stack needs stage + camera')
             return
+        if not self._lock_exposure_for_run('Z-stack'):
+            return
         begin, end, step = self._zman_fields()
         if begin is None or end is None:
             self._set_status('Set the centre of the stack first'
@@ -6922,8 +7142,71 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
         fill()
         popup.open()
 
-    def run_protocol(self, confirmed: bool = False):
+    def _run_notes(self, positions, channels, cycles: int,
+                   interval_s: float, resume: dict | None = None) -> list:
+        """Warnings about a protocol run as a whole, for the pre-run review
+        (they do not block the start): the drive cannot hold the whole run
+        (run_space.space_plan), PPMS Tracker is running (run_guard)."""
+        notes = []
+        try:
+            plane_mb = self._plane_mb_estimate()
+            if plane_mb:
+                frames = 0
+                for p in positions:
+                    opt = self.zstack_optout.get(p.get('well') or '', ())
+                    for ch in channels:
+                        frames += 1 if ('*' in opt or ch in opt) else len(
+                            acq.zstack_planes(0.0, self.channel_settings[ch],
+                                              self.use_z_offsets_on))
+                tp = plane_mb * frames / 1024.0
+                proc = self.compose_on or self.stitch_on
+                tp_gb = tp * (2 if self.run_shading == 'auto' else 1) + (
+                    tp * 0.75 if proc else 0.0)
+                if resume:
+                    keep = resume['kept_in']
+                    buffered = os.path.normcase(keep) != os.path.normcase(
+                        resume['run_dir'])
+                    local = resume['run_dir']
+                    left = resume['plan']['left']
+                else:
+                    keep = (self.output_dir or '').strip() or CAPTURES_DIR
+                    spool = run_mirror.spool_for(keep, self.spool_dir,
+                                                 self._spool_fallback())
+                    buffered = spool is not None
+                    local = spool or keep
+                    left = cycles
+                local_free = run_space.free_gb_within(local, 3.0)
+                plan = run_space.space_plan(
+                    timepoints=left, tp_gb=tp_gb, local_tp_gb=tp_gb,
+                    local_free_gb=local_free,
+                    dest_free_gb=(run_space.free_gb_within(keep, 3.0)
+                                  if buffered else local_free),
+                    buffered=buffered, buffer_gb=float(self.buffer_gb),
+                    interval_s=interval_s,
+                    dest_name=run_space.drive_name(keep),
+                    local_name=run_space.drive_name(local))
+                if plan['warning']:
+                    notes.append('SPACE: ' + plan['warning'] + ' (or start '
+                                 'it anyway: it runs until the drive is full)')
+        except Exception as e:
+            run_guard.log_error(f'the space estimate for the review: {e}')
+        try:
+            warning, found = run_guard.ppms_warning()
+            if warning:
+                notes.append(warning)
+        except Exception:
+            pass
+        return notes
+
+    def run_protocol(self, confirmed: bool = False, review: bool = True,
+                     reviewed: dict | None = None,
+                     resume: dict | None = None):
         """Timelapse protocol over all stored positions.
+
+        ``resume``: carry on a run that was interrupted from outside
+        (run_guard.resume_offer): in its folder, on its original clock,
+        from the timepoint after the last one started (those whose time
+        has passed are recorded as missed, not taken late).
 
         Every cycle: optionally re-reference focus at the AF anchor (the
         measured drift shifts every position's stored focus), then visit
@@ -6938,12 +7221,19 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
         ids = self.root.ids
         cycles = max(int(self._f(ids.protocol_cycles_input.text, 1)), 1)
         interval_s = max(self._f(ids.protocol_interval_input.text, 5.0), 0.0) * 60.0
+        if resume:
+            cycles = int(resume['cycles'])
+            interval_s = float(resume['interval_s'])
         channels = [ch for ch in CHANNELS if self.channel_settings[ch].enabled]
         if not channels:
             self._set_status('No channels marked "Use in protocol"')
             return
         if self.worker_busy:
             self._set_status('Another job is running')
+            return
+        if self.run_review_on:
+            self._set_status('The settings are being checked: use OK / Back '
+                             '/ Cancel in the strip above this line')
             return
         if not confirmed:
             # The objective is checked here, at the last moment before
@@ -6968,6 +7258,40 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
             positions,
             (lambda p: self._pos_well_name(p['x_um'], p['y_um']))
             if self._use_wells() else None)
+        if resume:
+            # Carried on: the positions exactly as the run had them.
+            positions = [dict(p) for p in
+                         resume['experiment'].get('positions') or positions]
+        # Before anything is written: every colour of the run (and the
+        # Autofocus channel when it autofocuses) is shown live at the
+        # first position with the settings the run will use, and
+        # confirmed (run_review). Code that starts a run itself passes
+        # review=False; ``reviewed`` is the record of a review done.
+        if review and reviewed is None:
+            goto = None
+            if self.protocol_positions:
+                p0 = positions[0]
+                z0 = None
+                if self.use_surface_on and self.surface.points and \
+                        self.surface.current_z is not None:
+                    z0 = self.surface.z_at(p0['x_um'], p0['y_um'])
+                if z0 is None:
+                    z0 = p0['z_um'] + self.surface.drift_um
+                goto = (p0['x_um'], p0['y_um'], z0)
+            self.run_review_begin(
+                'protocol',
+                run_review.colours_for_protocol(channels, do_af, AF_CHANNEL),
+                lambda record: self.run_protocol(confirmed=True,
+                                                 reviewed=record,
+                                                 resume=resume),
+                goto=goto,
+                notes=self._run_notes(positions, channels, cycles,
+                                      interval_s, resume))
+            return
+        if not self._lock_exposure_for_run('Protocol run'):
+            return
+        if reviewed is None:
+            reviewed = run_review.not_reviewed()
         # Local first: a run that is kept on a network drive is written to
         # a local disk and copied there in the background (run_mirror), so
         # that a drive that stops answering cannot stop or delay the run.
@@ -6978,13 +7302,33 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
         # The online processing reads single-page files back from the run
         # folder: they stay there until it is through.
         proc_done = threading.Event()
-        if spool:
+        if resume:
+            # Carried on in the run's own folder, copied where it was.
+            base_dir = resume['run_dir']
+            keep_dir = resume['kept_in'] or base_dir
+            if os.path.normcase(os.path.abspath(keep_dir)) != \
+                    os.path.normcase(os.path.abspath(base_dir)):
+                for m in list(self._mirrors):
+                    if os.path.normcase(m.src) == os.path.normcase(
+                            os.path.abspath(base_dir)):
+                        m.stop()
+                        m.wait(30.0)
+                        self._mirrors.remove(m)
+                mirror = run_mirror.Mirror(
+                    base_dir, keep_dir, status_cb=self._set_status,
+                    delete_after=None,          # as its transfer.json says
+                    hold=(lambda: proc is not None and not proc_done.is_set()
+                          and not proc.off)
+                    if self.save_format == 'single' else None)
+                self._mirrors.append(mirror)
+        elif spool:
             base_dir = acq.timestamp_dir(spool, 'protocol')
             keep_dir = os.path.join(keep_root, os.path.basename(base_dir))
             mirror = run_mirror.Mirror(
                 base_dir, keep_dir, status_cb=self._set_status,
                 delete_after=self.buffer_delete_on,
-                hold=(lambda: proc is not None and not proc_done.is_set())
+                hold=(lambda: proc is not None and not proc_done.is_set()
+                      and not proc.off)
                 if self.save_format == 'single' else None)
             self._mirrors.append(mirror)
             self._set_status(f'This run is written to {base_dir} and copied '
@@ -7044,6 +7388,9 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                 + f"; {flat_cfg['how']}")
         try:
             import json
+            if resume:
+                # Carried on: its experiment.json stays as it was written.
+                raise LookupError('carried on')
             manifest = self._protocol_payload(self.protocol_name)
             manifest['positions'] = positions
             manifest['file_name_order'] = ['well', 'tile_or_position',
@@ -7064,6 +7411,9 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                 'written_to': base_dir, 'kept_in': keep_dir,
                 'shading': run_shading,
                 'shading_done': shading_words,
+                'camera_auto': self.exposure_lock_text,
+                'display_autoscale': bool(self.autoscale_on),
+                'settings_review': reviewed,
             }
             if flat_cfg is not None:
                 manifest['run']['flatten'] = flat_cfg
@@ -7106,6 +7456,9 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                     compose=self.compose_on, stitch=self.stitch_on,
                     shading=run_shading, corrected_saver=corrected,
                     no_well_folder=self._no_well_folder(),
+                    # Planes it has used are deleted at once (run_space:
+                    # they must never pile up on the local disk).
+                    release_cb=lambda paths: saver.release(paths),
                     # A is the image shift per um of stage travel; a tile
                     # sits on the canvas the opposite way.
                     px_per_um=(-A if A is not None else np.eye(2) / scale),
@@ -7125,7 +7478,9 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                 self._set_status('Online processing needs the tifffile and '
                                  'opencv-python packages - running without')
         apply_reference = run_shading == 'reference'
-        t_run = time.time()
+        # Times in the files count from the run's start (also when it is
+        # carried on).
+        t_run = resume['started'] if resume else time.time()
         stacked_all = [self.channel_settings[ch] for ch in channels
                        if self.channel_settings[ch].zstack.enabled]
         # One file per well, one for the whole run, or single-page TIFFs:
@@ -7199,28 +7554,40 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                 self.run_line = line
             Clock.schedule_once(_show, 0)
 
-        # Will it fit on the disk? (Each frame with its reduced copies,
-        # the planes kept for online processing, the corrected copy.)
+        # Will it fit? (run_space, owner's wish 2026-12-14: a run goes on
+        # for the time asked for; the ONLY space reason to stop is the
+        # destination being full.) Each frame with its reduced copies, the
+        # corrected copy; the stitches / composites about one more copy
+        # without reduced copies; the working copies of the processing
+        # (single-page planes, deleted as soon as they are used) only on
+        # the local disk while a timepoint is taken.
         plane_mb = self._plane_mb_estimate()
-        copies = (1 + (1 if proc is not None and fmt != 'single' else 0)
-                  + (1 if run_shading == 'auto' else 0))
+        copies = 1 + (1 if run_shading == 'auto' else 0)
         need_gb = (plane_mb * copies * total / 1024.0
                    if plane_mb is not None else None)
-        free_gb = run_guard.free_disk_gb(base_dir)
-        # Stop cleanly (files closed) rather than fill the disk.
-        reserve_gb = max(1.0, (plane_mb or 0) * copies * cycle_total / 1024.0
-                         / max(len(positions), 1) * 3)
+        tp_frames_gb = (plane_mb or 0.0) * cycle_total / 1024.0
+        est_tp_gb = tp_frames_gb * copies + (
+            tp_frames_gb * 0.75 if proc is not None and (
+                self.compose_on or self.stitch_on) else 0.0)
+        planes_tp_gb = (tp_frames_gb * 0.75
+                        if proc is not None and fmt != 'single' else 0.0)
+        # Never written below this on the local disk.
+        reserve_gb = max(run_space.FLOOR_GB, (plane_mb or 0) * copies
+                         * cycle_total / 1024.0 / max(len(positions), 1) * 3)
         about = (f'{cycles} timepoints x {len(positions)} positions, '
                  f'{total} images, save format {fmt}, channels '
                  f'{",".join(channels)}'
                  + (f', needs about {need_gb:.1f} GB' if need_gb else ''))
-        if need_gb is not None and free_gb is not None and \
-                need_gb > free_gb - reserve_gb:
-            self._set_status(
-                f'WARNING: this run needs about {need_gb:.0f} GB and the disk '
-                f'has {free_gb:.0f} GB free: it will stop (files closed) when '
-                f'the disk is nearly full')
-        state = {'how': None, 'failed': 0, 'missing': 0, 'skipped': []}
+        local_name = run_space.drive_name(base_dir)
+        dest_name = run_space.drive_name(keep_dir)
+        state = {'how': None, 'failed': 0, 'missing': 0, 'skipped': [],
+                 'taken_tp': 0, 'proc_off': '', 'cut': False,
+                 'cap_gb': None, 'free0': None, 'warned': '',
+                 # Carried on: the timepoints taken before (what the copying
+                 # has counted includes them).
+                 'taken_before': (max(resume['plan']['next'] - 1
+                                      - len(resume['plan']['missed']), 0)
+                                  if resume else 0)}
 
         def _job():
             Clock.schedule_once(lambda dt: (
@@ -7230,6 +7597,12 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
             run_log = run_guard.RunLog(base_dir, LOGS_DIR, about)
             state['log'] = run_log
             run_log.write('shading: ' + shading_words)
+            run_log.write(self.exposure_lock_text + '; display autoscale '
+                          + ('ON' if self.autoscale_on else 'off')
+                          + '; exposure, gain and LED current are locked '
+                            'while the run goes on')
+            for line in run_review.log_lines(reviewed):
+                run_log.write(line)
             self._active_run = (saver, run_log)
             if mirror is not None:
                 run_log.write(
@@ -7237,8 +7610,52 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                     f'{self.buffer_gb:g} GB may wait to be copied; local images '
                     + ('deleted once checked on the drive'
                        if self.buffer_delete_on else 'kept'))
-            # Windows must not go to sleep part way through.
+            # The space plan (run_space): the buffer capped by the disk,
+            # and whether the destination holds the whole run.
+            try:
+                free0 = run_guard.free_disk_gb(base_dir)
+                state['free0'] = free0
+                plan = run_space.space_plan(
+                    timepoints=cycles, tp_gb=est_tp_gb,
+                    local_tp_gb=est_tp_gb + planes_tp_gb,
+                    local_free_gb=free0,
+                    dest_free_gb=(run_space.free_gb_within(keep_dir, 5.0)
+                                  if mirror is not None else free0),
+                    buffered=mirror is not None,
+                    buffer_gb=float(self.buffer_gb),
+                    deletes=bool(self.buffer_delete_on),
+                    interval_s=interval_s, dest_name=dest_name,
+                    local_name=local_name)
+                state['cap_gb'] = plan['cap_gb']
+                for line in plan['lines']:
+                    run_log.write(line)
+                if plan['warning']:
+                    state['warned'] = plan['warning']
+                    self._set_status('WARNING: ' + plan['warning'])
+            except Exception as e:
+                run_log.error('the space plan could not be made', e)
+            # Windows must not go to sleep part way through; nor end the
+            # session, nor starve the process (run_guard.SessionGuard).
             run_guard.keep_awake(True)
+            if interval_s > 0:
+                run_guard.expect_end(t_run + cycles * interval_s)
+            run_log.write(run_guard.persist_words())
+            try:
+                ppms, found = run_guard.ppms_warning()
+                if ppms:
+                    run_log.write('WARNING ' + ppms + ' (found: '
+                                  + ', '.join(found) + ')')
+            except Exception:
+                pass
+            if resume:
+                pl = resume['plan']
+                run_log.write(
+                    f'CARRIED ON after: {resume["how"] or "LumaViewPro stopped"}'
+                    f'; timepoints {pl["next"]} to {cycles} on the original '
+                    f'clock (started {time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t_run))})')
+                for k in pl['missed']:
+                    run_log.write(f'timepoint {k} MISSED: its time passed '
+                                  f'while the run was interrupted')
             stopped = ''
             try:
                 _run()
@@ -7277,18 +7694,23 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                                   f'taken (no frame from the camera)')
                 if state['skipped']:
                     run_log.write(
-                        f'{len(state["skipped"])} timepoints skipped because '
-                        f'the local buffer was full: '
+                        f'{len(state["skipped"])} timepoints skipped for want '
+                        f'of local space (the reasons are above): '
                         + ', '.join(str(t) for t in state['skipped']))
                     Clock.schedule_once(lambda dt: self._set_status(
                         f'{len(state["skipped"])} TIMEPOINTS WERE SKIPPED (the '
-                        f'drive did not take the images; local buffer full): '
+                        f'local buffer or disk was full until the drive took '
+                        f'the images): '
                         + ', '.join(str(t) for t in state['skipped'])
                         + f'. See run.log in {base_dir}'), 6.0)
+                if state['proc_off']:
+                    run_log.write(run_space.proc_off_text(state['proc_off']))
                 if flat_cfg is not None:
                     run_log.write(self.flat_run_summary(flat_stats))
-                run_log.end(state['how'] or (
-                    'stopped by the user' if cancel.is_set() else 'finished'))
+                ending = getattr(self, '_session_ending', '')
+                run_log.end(ending or state['how'] or (
+                    'stopped by the user' if cancel.is_set() else 'finished'),
+                    keep_active=bool(ending))
                 self._active_run = None
                 if mirror is not None:
                     if proc is None or not state.get('proc_told'):
@@ -7311,11 +7733,19 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                 self.hw.leds_off()
             except Exception:
                 pass
-            full = isinstance(exc, OSError) and (
-                getattr(exc, 'errno', None) == 28
-                or getattr(exc, 'winerror', None) in (39, 112))
+            full = run_mirror.is_disk_full(exc)
+            if full and mirror is not None:
+                # The local buffer's disk, not the destination: the rest of
+                # this timepoint is given up, the run goes on (run_space).
+                state['failed'] = 0
+                state['cut'] = True
+                _proc_off(f'the local disk {local_name} is full')
+                self._set_status(f'Protocol: {what} - the local disk is full: '
+                                 f'the rest of this timepoint is skipped; the '
+                                 f'run goes on when there is room')
+                return
             if full:
-                state['how'] = 'stopped: the disk is full'
+                state['how'] = f'stopped: the drive {local_name} is full'
             elif state['failed'] >= 3:
                 state['how'] = (f'stopped: {state["failed"]} positions in a '
                                 f'row failed (last: {what})')
@@ -7347,38 +7777,154 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                 time.sleep(min(2.0, max(remaining, 0.1)))
             return not cancel.is_set()
 
-        def _buffer_full() -> float | None:
-            """GB waiting in the local buffer to be copied, when that is
-            over its size (the drive has not taken the images for a
-            while); None when there is room, or no buffer that empties."""
-            if mirror is None or not self.buffer_delete_on:
-                return None
-            waiting = run_mirror.waiting_gb(self._mirrors)
-            return waiting if waiting >= self.buffer_gb else None
+        def _proc_off(reason: str) -> None:
+            """The online processing is switched off for the rest of the
+            run (it must never be what fills the disk); its working copies
+            are deleted; the acquisition goes on."""
+            if proc is None or proc.off:
+                return
+            state['proc_off'] = reason
+            try:
+                proc.switch_off(reason)
+            except Exception:
+                pass
+            try:
+                saver.stop_planes()
+            except Exception:
+                pass
+            text = run_space.proc_off_text(reason)
+            state['log'].write('WARNING ' + text)
+            self._set_status(text.upper()[:1] + text[1:])
+
+        def _sizes() -> tuple[float, float, float]:
+            """(GB a timepoint leaves on the destination, GB it needs on
+            the local disk while taken, GB written so far), measured over
+            the timepoints taken once there are any."""
+            written = None
+            try:
+                if mirror is not None:
+                    written = mirror.run_bytes() / 2 ** 30
+                elif state['free0'] is not None:
+                    now_free = run_guard.free_disk_gb(base_dir)
+                    if now_free is not None:
+                        written = state['free0'] - now_free
+            except Exception:
+                written = None
+            tp = run_space.per_timepoint(
+                written, state['taken_tp'] + (state['taken_before']
+                                              if mirror is not None else 0),
+                est_tp_gb)
+            planes = planes_tp_gb if proc is not None and not proc.off \
+                else 0.0
+            return tp, tp + planes, written or 0.0
+
+        def _space_check(cyc: int):
+            """At the start of a timepoint: go on, skip it, switch the
+            processing off, or stop because the destination is full
+            (run_space.decide); the forecast line in run.log."""
+            tp, local_tp, _w = _sizes()
+            local_free = run_guard.free_disk_gb(base_dir)
+            dest_free = mirror.dest_free() if mirror is not None else None
+            waiting = (run_mirror.waiting_gb(self._mirrors)
+                       if mirror is not None else 0.0)
+            d = run_space.decide(
+                buffered=mirror is not None, local_free_gb=local_free,
+                dest_free_gb=dest_free, tp_gb=tp, local_tp_gb=local_tp,
+                waiting_gb=waiting, cap_gb=state['cap_gb'],
+                deletes=bool(self.buffer_delete_on),
+                proc_on=proc is not None and not proc.off,
+                proc_backlog_tp=(proc.backlog_timepoints()
+                                 if proc is not None else 0.0),
+                floor_gb=reserve_gb, dest_name=dest_name,
+                local_name=local_name)
+            if d.proc_off:
+                _proc_off(d.proc_reason)
+            if d.action == 'go':
+                f = run_space.forecast(
+                    tp_gb=tp, left=cycles - cyc, local_free_gb=local_free,
+                    dest_free_gb=(dest_free if mirror is not None
+                                  else local_free),
+                    buffered=mirror is not None, waiting_gb=waiting,
+                    local_tp_gb=local_tp, cap_gb=state['cap_gb'],
+                    interval_s=interval_s, measured_over=state['taken_tp'],
+                    floor_gb=reserve_gb, dest_name=dest_name,
+                    local_name=local_name)
+                state['log'].write(f['line'])
+                if f['warning']:
+                    state['log'].write('WARNING ' + f['warning'])
+                    if f['warning'] != state['warned']:
+                        state['warned'] = f['warning']
+                        self._set_status('WARNING: ' + f['warning'])
+            return d
+
+        def _proc_guard() -> None:
+            """Between positions: the processing switched off when it
+            falls behind or the local disk gets low."""
+            if proc is None or proc.off:
+                return
+            try:
+                backlog = proc.backlog_timepoints()
+            except Exception:
+                return
+            if backlog > run_space.MAX_BACKLOG_TP:
+                _proc_off(f'it was {backlog:.1f} timepoints behind')
 
         def _run():
+            first = resume['plan']['next'] - 1 if resume else 0
             for cyc in range(cycles):
+                if cyc < first:
+                    # Carried on: taken (or missed) before the interruption.
+                    prog['done'] += cycle_total
+                    continue
                 t0 = time.time()
+                if resume and interval_s > 0:
+                    # On the run's original clock.
+                    t0 = t_run + cyc * interval_s
+                    while time.time() < t0 and not cancel.is_set():
+                        left_s = t0 - time.time()
+                        self._set_status(
+                            f'Carrying on the run: timepoint {cyc + 1} of '
+                            f'{cycles} in {left_s / 60:.1f} min')
+                        _progress(cyc, note=(
+                            f'carried on: timepoint {cyc + 1} of {cycles} in '
+                            f'{experiment.duration_text(left_s)}'))
+                        time.sleep(min(2.0, max(left_s, 0.1)))
                 if cancel.is_set():
                     break
                 self._set_status(f'Protocol timepoint {cyc + 1}/{cycles}...')
                 prog['cyc_done'] = 0
                 prog['t0'] = t0
 
-                # The local buffer is full: this timepoint is skipped and
-                # the schedule kept; the next is taken when there is room.
-                full = _buffer_full()
-                if full is not None:
+                # Space (run_space): the destination full is the one clean
+                # stop; the local buffer or disk full skips this timepoint
+                # (the schedule kept) until the copying has made room.
+                try:
+                    d = _space_check(cyc)
+                except Exception as e:
+                    state['log'].error('the space check failed', e)
+                    d = run_space.Decision()
+                if d.action == 'stop':
+                    state['how'] = 'stopped: ' + d.reason
+                    state['log'].error(
+                        f'timepoint {cyc + 1}: STOPPED, {d.reason}'
+                        + (f'; the copying of what was taken goes on '
+                           f'({mirror.progress()})' if mirror is not None
+                           else ''))
+                    self._set_status(
+                        f'PROTOCOL STOPPED at timepoint {cyc + 1} of {cycles}: '
+                        f'{d.reason}. Everything taken is saved'
+                        + ('; the copying of it goes on' if mirror is not None
+                           else ''))
+                    cancel.set()
+                    break
+                if d.action == 'skip':
                     state['skipped'].append(cyc + 1)
                     state['log'].error(
-                        f'timepoint {cyc + 1} SKIPPED: {full:.0f} GB are waiting '
-                        f'in the local buffer to be copied (size '
-                        f'{self.buffer_gb:g} GB); '
+                        f'timepoint {cyc + 1} SKIPPED: {d.reason}; '
                         + (mirror.progress() if mirror is not None else ''))
                     self._set_status(
-                        f'TIMEPOINT {cyc + 1} SKIPPED: the local buffer is full '
-                        f'({full:.0f} GB waiting; {mirror.progress()}). The run '
-                        f'goes on when the drive takes the images.')
+                        f'TIMEPOINT {cyc + 1} SKIPPED: {d.reason}. '
+                        + (mirror.progress() if mirror is not None else ''))
                     prog['done'] += cycle_total
                     if cyc < cycles - 1 and not _wait_next(cyc, t0):
                         break
@@ -7428,15 +7974,35 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                 for pi, p in enumerate(positions):
                     if cancel.is_set():
                         break
+                    if state['cut']:
+                        break
                     free = run_guard.free_disk_gb(base_dir)
                     if free is not None and free < reserve_gb:
-                        state['how'] = (f'stopped: the disk is nearly full '
-                                        f'({free:.1f} GB free)')
+                        if mirror is not None:
+                            # The local buffer's disk is low, the destination
+                            # is not: the rest of this timepoint is skipped,
+                            # the run goes on (run_space).
+                            _proc_off(f'the local disk {local_name} had '
+                                      f'{free:.1f} GB free')
+                            state['log'].error(
+                                f'timepoint {cyc + 1} CUT SHORT before '
+                                f'{p["name"]}: the local disk {local_name} has '
+                                f'{free:.1f} GB free (nothing is written below '
+                                f'{reserve_gb:.1f} GB); the run goes on when '
+                                f'the copying to {dest_name} has made room')
+                            self._set_status(
+                                f'TIMEPOINT {cyc + 1} CUT SHORT: the local disk '
+                                f'is low ({free:.1f} GB free); the run goes on '
+                                f'when the copying has made room')
+                            break
+                        state['how'] = (f'stopped: the drive {local_name} is '
+                                        f'full ({free:.1f} GB free)')
                         state['log'].error(state['how'])
                         self._set_status(f'PROTOCOL STOPPED - {state["how"]}; '
                                          f'everything taken so far is saved')
                         cancel.set()
                         break
+                    _proc_guard()
                     where = (f't{cyc + 1} {p["name"]} '
                              f'({p["well"] or "-"} {p["site"]})')
                     self.watchdog.beat('run', 600.0, where)
@@ -7462,6 +8028,9 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                         state['log'].write(f'{where}: {taken} images')
                 self._persist()
                 self.watchdog.rest('run')
+                if not cancel.is_set():
+                    state['taken_tp'] += 1
+                state['cut'] = False
 
                 if cyc < cycles - 1 and not _wait_next(cyc, t0):
                     break

@@ -789,7 +789,71 @@ def storable(frame) -> np.ndarray | None:
 
 
 def _write_single(path: str, img) -> None:
-    tifffile.imwrite(path, img)
+    write_plane(path, img)
+
+
+# On screen (live view, viewer, composites, videos) blue is drawn a little
+# lighter than the file's pure blue, which is hard to see on black.
+DISPLAY_RGB = dict(CHANNEL_RGB, BLUE=(0.2, 0.45, 1.0))
+
+
+def channel_of_name(path: str) -> str | None:
+    """The colour a file's name carries (``snap_GREEN_...``,
+    ``tile_0003_RED.tiff``, ``A1_T1_Z001_BF_t0001.tiff``), or None."""
+    stem = os.path.basename(path).upper()
+    for ext in ('.OME.TIFF', '.OME.TIF', '.TIFF', '.TIF'):
+        if stem.endswith(ext):
+            stem = stem[:-len(ext)]
+            break
+    found = [t for t in re.split(r'[^A-Z0-9]+', stem) if t in CHANNEL_RGB]
+    return found[0] if len(set(found)) == 1 else None
+
+
+def lut_of(channel: str | None) -> np.ndarray:
+    """The colour's look-up table for an ImageJ TIFF: (3, 256) uint8;
+    grey for transmitted light and for anything unknown."""
+    rgb = CHANNEL_RGB.get((channel or '').upper(), (1.0, 1.0, 1.0))
+    ramp = np.arange(256, dtype=np.float32)
+    return np.stack([(ramp * t).astype(np.uint8) for t in rgb])
+
+
+def ome_color(channel: str | None) -> int:
+    """The colour as OME's signed RGBA integer."""
+    r, g, b = CHANNEL_RGB.get((channel or '').upper(), (1.0, 1.0, 1.0))
+    rgba = (int(r * 255) << 24) | (int(g * 255) << 16) | (int(b * 255) << 8) | 255
+    return rgba - (1 << 32) if rgba >= 1 << 31 else rgba
+
+
+def write_plane(path: str, img, channel: str | None = None,
+                um_per_px: float | None = None, info: str = '') -> None:
+    """One picture as a TIFF that opens in its colour: a single plane of a
+    known colour (given, or read from the file's name) is written with that
+    colour's look-up table (ImageJ / Fiji show it green, red, blue or grey;
+    the values are untouched) and its pixel size. Anything else (colour
+    pictures, other number types) is written plainly."""
+    img = np.asarray(img)
+    channel = (channel or channel_of_name(path) or '').upper() or None
+    plain = dict(photometric='rgb') if img.ndim == 3 and img.shape[-1] in (3, 4) \
+        else {}
+    kw: dict = {}
+    if um_per_px and um_per_px > 0:
+        kw['resolution'] = (1.0 / um_per_px, 1.0 / um_per_px)
+    big = img.nbytes > 3.8e9
+    if (img.ndim == 2 and channel in CHANNEL_RGB and not big
+            and img.dtype in (np.uint8, np.uint16, np.float32)):
+        meta = {'unit': 'um', 'mode': 'color', 'LUTs': [lut_of(channel)],
+                'Labels': [channel]}
+        if info:
+            meta['Info'] = info
+        tifffile.imwrite(path, img, imagej=True, metadata=meta,
+                         photometric='minisblack', **kw)
+        return
+    if um_per_px and um_per_px > 0:
+        kw = {'resolution': (1e4 / um_per_px, 1e4 / um_per_px),
+              'resolutionunit': 'CENTIMETER'}
+    if info:
+        kw['description'] = info
+    tifffile.imwrite(path, img, bigtiff=big, metadata=None, **plain, **kw)
 
 
 def _bare(folder: str) -> str:
@@ -816,9 +880,12 @@ class RunSaver:
 
     With a per-well format, ``keep_planes`` also writes each frame as a
     single-page TIFF below ``<base_dir>/_processing_planes`` for the online
-    processing, which reads planes back by path; ``remove_planes()`` deletes
-    that folder once the processing is through. The per-well files are the
-    data of record."""
+    processing, which reads planes back by path. The processing hands back
+    each position's planes as soon as it has used them (``release``: they
+    are deleted at once, so they never pile up on the local disk);
+    ``stop_planes()`` stops writing them (the processing was switched off)
+    and deletes what is there; ``remove_planes()`` deletes the folder once
+    the processing is through. The per-well files are the data of record."""
 
     PLANES_DIR = '_processing_planes'
 
@@ -1082,6 +1149,31 @@ class RunSaver:
     def remove_planes(self) -> None:
         import shutil
         shutil.rmtree(os.path.join(self.base_dir, self.PLANES_DIR), ignore_errors=True)
+
+    def release(self, paths) -> int:
+        """The working copies ``paths`` are used: deleted now. Only files
+        inside ``_processing_planes`` are ever deleted (with 'single' the
+        processing is handed the data files themselves, which stay).
+        Returns how many were deleted."""
+        root = os.path.normcase(os.path.abspath(
+            os.path.join(self.base_dir, self.PLANES_DIR))) + os.sep
+        n = 0
+        for path in paths or ():
+            try:
+                if not os.path.normcase(os.path.abspath(path)).startswith(root):
+                    continue
+                os.remove(path)
+                n += 1
+            except OSError:
+                pass
+        return n
+
+    def stop_planes(self) -> None:
+        """No more working copies (the online processing was switched
+        off): those there are deleted."""
+        with self._lock:
+            self.keep_planes = False
+        self.remove_planes()
 
 
 class StackSaver:

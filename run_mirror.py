@@ -33,8 +33,15 @@ it while the microscope is working. So:
   (:func:`resume_pending`), or from the command line:
   ``.venv\\Scripts\\python run_mirror.py <local run folder> [<destination>]``.
 
+The destination's free space is asked on the copying thread
+(:attr:`Mirror.dest_free_gb`, :meth:`Mirror.dest_free`): a drive that
+hangs never holds up the run. A copy refused because the destination is
+full (``ENOSPC``) is not "not answering": :attr:`Mirror.dest_full` says so,
+and the run stops cleanly (``run_space.decide``).
+
 Not copied: ``_processing_planes`` (working files of the online
-processing), ``*.tmp`` / ``*.part``, a file that is still being written
+processing, deleted as soon as they are used; never at the destination),
+``*.tmp`` / ``*.part``, a file that is still being written
 (an OME-TIFF with its ``.index.json`` beside it; a file changed in the last
 ``settle_s`` seconds) and the transfer's own two files.
 
@@ -297,6 +304,11 @@ class Mirror:
         self.held = 0               # still open (never closed by the run)
         self.waiting = False        # the destination is not answering
         self.last_error = ''
+        # The destination's free space (GB), asked on this object's thread
+        # after a pass it answered; None while it does not answer.
+        self.dest_free_gb: float | None = None
+        self._dest_free_at = 0.0    # time.monotonic() of that reading
+        self.dest_full = False      # a copy was refused: no space there
         self.complete = False
         self._finishing = threading.Event()
         self._stop = threading.Event()
@@ -348,12 +360,53 @@ class Mirror:
             except Exception:
                 pass
 
+    def run_bytes(self) -> int:
+        """What the run has written that goes to the destination (bytes):
+        what is across (each file's last size) and what is waiting."""
+        try:
+            across = sum(v[0] for v in list(self.done.values()))
+        except Exception:
+            across = 0
+        return int(across + self.pending_bytes)
+
+    def _measure_dest(self) -> None:
+        """The destination's free space, at most every 20 s."""
+        if time.monotonic() - self._dest_free_at < 20.0 and \
+                self.dest_free_gb is not None:
+            return
+        import shutil
+        p = os.path.abspath(self.dst)
+        while p and not os.path.exists(p):
+            parent = os.path.dirname(p)
+            if parent == p:
+                break
+            p = parent
+        try:
+            self.dest_free_gb = shutil.disk_usage(p).free / 2 ** 30
+            self._dest_free_at = time.monotonic()
+        except Exception:
+            self.dest_free_gb = None
+
+    def dest_free(self, max_age_s: float = 900.0) -> float | None:
+        """The destination's free space (GB) when it answers and was asked
+        in the last ``max_age_s`` seconds; None when not known (NOT full).
+        0 once a copy was refused for want of space."""
+        if self.dest_full:
+            return 0.0
+        if self.waiting or self.dest_free_gb is None:
+            return None
+        if time.monotonic() - self._dest_free_at > max_age_s:
+            return None
+        return self.dest_free_gb
+
     def progress(self) -> str:
         """A few words for a status line."""
         if self.complete:
             return f'all {len(self.done)} files are on {self.dst}'
         text = f'{len(self.done)} files copied to {self.dst}, {self.pending} to go'
-        if self.waiting:
+        if self.dest_full:
+            text += ' (the drive is FULL)'
+        elif self.waiting:
             text += ' (the drive is NOT ANSWERING; the copying waits for it)'
         return text
 
@@ -469,6 +522,7 @@ class Mirror:
                 self._failed(e)
                 return False
             self.done[rel] = sig
+            self.dest_full = False
             self.pending = max(self.pending - 1, 0)
             self.pending_bytes = max(self.pending_bytes - sig[0], 0)
             if self.delete_after and deletable(rel) and not self._held():
@@ -484,6 +538,19 @@ class Mirror:
 
     def _failed(self, e: BaseException) -> None:
         self.last_error = f'{type(e).__name__}: {e}'
+        if is_disk_full(e):
+            # The drive answers, but has no room: not a dropout.
+            self._dest_free_at = 0.0
+            try:
+                self._measure_dest()
+            except Exception:
+                pass
+            if not self.dest_full:
+                self.dest_full = True
+                self._log(f'the destination is FULL ({self.last_error})')
+                self._status(f'THE DRIVE {self.dst} IS FULL: what is not '
+                             f'copied yet stays in {self.src}')
+            return
         if not self.waiting:
             self.waiting = True
             self._log(f'the destination does not answer ({self.last_error}); '
@@ -508,6 +575,11 @@ class Mirror:
                         self.delete_after and self._held()):
                 break
             self._save_state('running')
+            if ok:
+                try:
+                    self._measure_dest()
+                except Exception:
+                    pass
             # Longer pauses while the destination is away (up to a minute).
             wait = self.pause_s if ok else min(max(wait, self.pause_s) * 2, 60.0)
             self._stop.wait(wait)
@@ -554,6 +626,13 @@ class Mirror:
             t.join(timeout)
             return not t.is_alive()
         return True
+
+
+def is_disk_full(e: BaseException) -> bool:
+    """An error that says the disk has no room (ENOSPC; Windows 39 / 112)."""
+    return isinstance(e, OSError) and (
+        getattr(e, 'errno', None) == 28
+        or getattr(e, 'winerror', None) in (39, 112))
 
 
 def _has_deletable(src: str) -> bool:

@@ -524,6 +524,10 @@ class LiveExperimentMixin:
         if not self.camera_connected:
             self._set_status('Live experiment: no camera')
             return
+        # The camera's own automatic gain / exposure off, the display
+        # autoscale off (run_review_ui): refused if the camera will not.
+        if not self._lock_exposure_for_run('Live experiment'):
+            return
         # The run keeps the design as it is now: the designer stays open
         # for the next one while it runs.
         d = copy.deepcopy(self.live_design)

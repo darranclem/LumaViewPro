@@ -737,12 +737,19 @@ LumaViewProMainLayout:
                                 text: app.af_binning_text if app.selected_channel == 'AF' else ((app.binning + 'x' + app.binning) if app.binning else '')
                                 values: ['1x1', '2x2', '4x4', '8x8']
                                 on_text: app.set_panel_binning(self.text)
+                        # Locked while a job runs (run_review_ui.settings_locked).
+                        PanelLabel:
+                            text: 'Exposure, gain and LED are locked while the acquisition runs'
+                            color: (1.0, 0.75, 0.2, 1)
+                            height: '16dp' if app.worker_busy else 0
+                            opacity: 1 if app.worker_busy else 0
                         FieldRow:
                             PanelLabel:
                                 text: 'Exposure (ms)'
                                 size_hint_x: 0.55
                             SmallInput:
                                 id: exposure_input
+                                disabled: app.worker_busy
                                 text: '20'
                                 on_text_validate: app.apply_channel_fields()
                             FlatButton:
@@ -759,6 +766,7 @@ LumaViewProMainLayout:
                                 on_press: app.nudge('exposure', 1)
                         Slider:
                             id: exposure_slider
+                            disabled: app.worker_busy
                             min: 0
                             max: 1000
                             value: 500
@@ -776,6 +784,7 @@ LumaViewProMainLayout:
                                 size_hint_x: 0.55
                             SmallInput:
                                 id: gain_input
+                                disabled: app.worker_busy
                                 text: '0'
                                 on_text_validate: app.apply_channel_fields()
                             FlatButton:
@@ -792,6 +801,7 @@ LumaViewProMainLayout:
                                 on_press: app.nudge('gain', 1)
                         Slider:
                             id: gain_slider
+                            disabled: app.worker_busy
                             min: app.gain_min_db
                             max: app.gain_max_db
                             value: 0
@@ -809,6 +819,7 @@ LumaViewProMainLayout:
                                 size_hint_x: 0.55
                             SmallInput:
                                 id: led_input
+                                disabled: app.worker_busy
                                 text: '50'
                                 on_text_validate: app.apply_channel_fields()
                             FlatButton:
@@ -825,6 +836,7 @@ LumaViewProMainLayout:
                                 on_press: app.nudge('led', 1)
                         Slider:
                             id: led_slider
+                            disabled: app.worker_busy
                             min: 0
                             max: 1000
                             value: 500
@@ -2311,19 +2323,48 @@ LumaViewProMainLayout:
                                             text: app.sampling_text(app.wiz_sampling)
                                             values: app.sampling_labels
                                             on_text: app.wiz_set_sampling(self.text)
+                                        # Tile array of every selected well (1 x 1 = the single field):
+                                        # - / + or typing regenerates all wells' tiles at once.
                                         FieldRow:
-                                            disabled: app.wiz_sampling != 'tiles'
-                                            opacity: 1 if app.wiz_sampling == 'tiles' else 0.35
+                                            height: '28dp'
+                                            disabled: app.wiz_sampling not in ('single', 'tiles')
+                                            opacity: 1 if app.wiz_sampling in ('single', 'tiles') else 0.35
                                             PanelLabel:
                                                 text: 'Tile rows'
+                                                height: '28dp'
+                                            FlatButton:
+                                                text: '-'
+                                                size_hint_x: None
+                                                width: '26dp'
+                                                on_press: app.wiz_tiles_step('rows', -1)
                                             SmallInput:
                                                 id: wiz_tile_rows
-                                                text: '3'
+                                                text: '1'
+                                                input_filter: 'int'
+                                                on_text: if self.focus: app.wiz_tiles_typed()
+                                            FlatButton:
+                                                text: '+'
+                                                size_hint_x: None
+                                                width: '26dp'
+                                                on_press: app.wiz_tiles_step('rows', 1)
                                             PanelLabel:
                                                 text: 'columns'
+                                                height: '28dp'
+                                            FlatButton:
+                                                text: '-'
+                                                size_hint_x: None
+                                                width: '26dp'
+                                                on_press: app.wiz_tiles_step('cols', -1)
                                             SmallInput:
                                                 id: wiz_tile_cols
-                                                text: '3'
+                                                text: '1'
+                                                input_filter: 'int'
+                                                on_text: if self.focus: app.wiz_tiles_typed()
+                                            FlatButton:
+                                                text: '+'
+                                                size_hint_x: None
+                                                width: '26dp'
+                                                on_press: app.wiz_tiles_step('cols', 1)
                                         FieldRow:
                                             disabled: app.wiz_sampling not in ('tiles', 'coverage')
                                             opacity: 1 if app.wiz_sampling in ('tiles', 'coverage') else 0.35
@@ -2333,6 +2374,7 @@ LumaViewProMainLayout:
                                             SmallInput:
                                                 id: wiz_overlap
                                                 text: '10'
+                                                on_text: if self.focus and app.wiz_sampling == 'tiles': app.wiz_tiles_typed()
                                         FieldRow:
                                             disabled: app.wiz_sampling not in ('random', 'random_same')
                                             opacity: 1 if app.wiz_sampling in ('random', 'random_same') else 0.35
@@ -2360,7 +2402,7 @@ LumaViewProMainLayout:
                                         # A well's own centre point: its field or tile scan is
                                         # generated around it, named after the well.
                                         WrapLabel:
-                                            text: 'Centre point of a well (one field or a tile grid): by default the well centre. Set your own: drive there and press "Centre = stage position", or switch "Map click sets centre" on and click in the well (magenta ring). The positions keep the well name.'
+                                            text: 'Centre point of a well (one field or a tile array): by default the well centre. On the map, drag a well\'s handle (ring with a cross) or its tiles: the centre stays inside that well; zoom in (wheel on the small map, Ctrl + wheel on the large one) to place it exactly; a double-click on the handle puts it back. Or drive there and press "Centre = stage position", or switch "Map click sets centre" on and click in the well. The positions keep the well name.'
                                             color: TXT_DIM
                                             font_size: '10sp'
                                         FieldRow:
@@ -3209,6 +3251,94 @@ LumaViewProMainLayout:
                             size_hint_x: None
                             width: '40dp'
                             on_press: app.z_goto(z_goto_input.text)
+
+    # ================= CHECK OF THE SETTINGS BEFORE A RUN =================
+    # Only there while the colours of a run are confirmed one by one
+    # (run_review_ui.RunReviewMixin): the image and the Channel settings
+    # panel stay in view and usable.
+    BoxLayout:
+        size_hint_y: None
+        height: ('116dp' if app.run_review_notes else '96dp') if app.run_review_on else 0
+        opacity: 1 if app.run_review_on else 0
+        disabled: not app.run_review_on
+        padding: '10dp', '6dp'
+        spacing: '10dp'
+        canvas.before:
+            Color:
+                rgba: (0.10, 0.25, 0.36, 1)
+            Rectangle:
+                pos: self.pos
+                size: self.size
+        BoxLayout:
+            orientation: 'vertical'
+            spacing: '1dp'
+            Label:
+                text: app.run_review_title
+                bold: True
+                font_size: '14sp'
+                color: (1, 1, 1, 1)
+                halign: 'left'
+                valign: 'middle'
+                text_size: self.size
+                shorten: True
+            Label:
+                text: app.run_review_settings
+                font_size: '13sp'
+                color: TXT
+                halign: 'left'
+                valign: 'middle'
+                text_size: self.size
+                shorten: True
+            Label:
+                text: app.run_review_measured
+                font_size: '13sp'
+                color: TXT
+                halign: 'left'
+                valign: 'middle'
+                text_size: self.size
+                shorten: True
+            Label:
+                # Warnings about the whole run (run_review_begin's notes):
+                # the drive cannot hold it, PPMS Tracker is running.
+                text: app.run_review_notes
+                size_hint_y: 1 if app.run_review_notes else None
+                height: 0
+                opacity: 1 if app.run_review_notes else 0
+                bold: True
+                font_size: '12sp'
+                color: (1.0, 0.75, 0.2, 1)
+                halign: 'left'
+                valign: 'middle'
+                text_size: self.size
+                shorten: True
+            Label:
+                text: app.run_review_warning or 'Change exposure, gain or LED in Channel settings if needed; the run uses exactly what is shown here.'
+                bold: bool(app.run_review_warning)
+                font_size: '12sp'
+                color: (1.0, 0.45, 0.35, 1) if app.run_review_warning else TXT_DIM
+                halign: 'left'
+                valign: 'middle'
+                text_size: self.size
+                shorten: True
+        FlatButton:
+            text: 'Back'
+            size_hint: None, 1
+            width: '80dp'
+            disabled: not app.run_review_can_back
+            on_press: app.run_review_back()
+        StopButton:
+            text: 'Cancel'
+            size_hint: None, 1
+            width: '90dp'
+            on_press: app.run_review_cancel()
+        FlatButton:
+            text: app.run_review_ok_text
+            bold: True
+            size_hint: None, 1
+            width: '190dp'
+            background_color: (0.1, 0.6, 0.35, 1)
+            disabled: not app.run_review_ready
+            on_press: app.run_review_ok()
 
     # ============================= STATUS BAR =============================
     BoxLayout:

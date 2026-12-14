@@ -11,6 +11,8 @@ from kivy.effects.scroll import ScrollEffect
 from kivy.uix.scrollview import ScrollView
 from kivy.uix.widget import Widget
 
+import experiment
+
 
 class DragAwareScrollView(ScrollView):
     """ScrollView that hands a press straight to a child marked
@@ -540,6 +542,18 @@ class WellPlateMapWidget(Widget):
     drawn on the plate at its true size and place (``set_live_image``).
     Once a well is drawn large (``precise``), a double-click goes to the
     exact point clicked instead of the well center.
+
+    Wells' centre points (``set_centre_handles``, {well: plate mm}): each
+    is drawn as a handle (ring with a cross). A press on a handle, or
+    anywhere on that well's tiles (``set_tile_outlines``), followed by a
+    drag moves the centre point, the well's tiles following under the
+    mouse; it is kept inside that well's outline
+    (``experiment.clamp_to_well``) and on release
+    ``on_centre_moved(well, dx_mm, dy_mm)`` reports where it is, from the
+    well's centre. A press there without a drag is the click it would
+    have been; with Shift or Ctrl held it starts the rectangle as
+    anywhere else. A double-click on a handle asks for the well's centre
+    again (``on_centre_reset(well)``).
     """
 
     zoom = NumericProperty(1.0)
@@ -558,6 +572,8 @@ class WellPlateMapWidget(Widget):
     PRECISE_WELL_PX = 60.0     # well drawn at least this wide = precise
 
     DRAG_THRESHOLD_PX = 6.0
+    HANDLE_GRAB_PX = 14.0      # a press this near a centre handle takes it
+    HANDLE_RING_PX = 9.0
     # A single click acts after this delay, so that a double-click (move
     # the stage) is recognised first and never toggles the well. Without
     # it the work done on the first click delayed the second one past the
@@ -579,6 +595,16 @@ class WellPlateMapWidget(Widget):
         # The centre point a well's positions are generated around, where
         # it was set by hand (plate mm): a ring with a dot.
         self.centre_markers: list[tuple[float, float]] = []
+        # The field of view of every position: (well or None, four
+        # corners in plate mm), and the well of each position marker.
+        self.tile_rects: list[tuple] = []
+        self._tile_bbox: dict = {}
+        self.position_marker_wells: list = []
+        # Centre points that can be dragged: {(row, col): (x_mm, y_mm)}.
+        self.centre_handles: dict = {}
+        self.on_centre_moved = None       # callable(well, dx_mm, dy_mm)
+        self.on_centre_reset = None       # callable(well)
+        self._cdrag: dict | None = None
         self.on_well_double_click = None  # callable(row, col, x_mm, y_mm)
         self.on_well_selected = None      # callable(row, col, x_mm, y_mm)
         self.active_wells: set[tuple[int, int]] = set()
@@ -665,6 +691,9 @@ class WellPlateMapWidget(Widget):
         self.view_center_mm = None
         self.live_corners_mm = None
         self.snapshots = []
+        self.tile_rects, self._tile_bbox = [], {}
+        self.centre_handles = {}
+        self._cdrag = None
         if self.zoom != 1.0:
             self.zoom = 1.0        # redraws
         else:
@@ -972,11 +1001,83 @@ class WellPlateMapWidget(Widget):
         return cx, cy, (abs(cx - sx) > 0.5 or abs(cy - sy) > 0.5)
 
     def set_position_markers(self, plate_mm_list: list[tuple[float, float]],
-                             highlight: int | None = None):
-        """Show the protocol interaction positions (plate top-left origin)."""
+                             highlight: int | None = None, wells=None):
+        """Show the protocol interaction positions (plate top-left origin);
+        ``wells``: the well each belongs to, so that it follows its well's
+        centre point while that is dragged."""
         self.position_markers = list(plate_mm_list)
+        self.position_marker_wells = list(wells) if wells else []
         self.highlight_marker = highlight
         self.redraw()
+
+    def set_tile_outlines(self, rects):
+        """The field of view of every position: [(well or None, four
+        corners in plate mm, top-left origin)]. Does not redraw: follow
+        with set_position_markers."""
+        self.tile_rects = [(w, [tuple(p) for p in c]) for w, c in rects]
+        box: dict = {}
+        for w, c in self.tile_rects:
+            if w is None:
+                continue
+            xs = [p[0] for p in c]
+            ys = [p[1] for p in c]
+            b = box.get(w)
+            box[w] = ((min(xs), min(ys), max(xs), max(ys)) if b is None else
+                      (min(b[0], *xs), min(b[1], *ys),
+                       max(b[2], *xs), max(b[3], *ys)))
+        self._tile_bbox = box
+
+    def set_centre_handles(self, handles):
+        """Wells whose centre point can be dragged: {(row, col): (x_mm,
+        y_mm)}, plate mm, top-left origin; empty = none (no dragging)."""
+        handles = {tuple(w): (float(p[0]), float(p[1]))
+                   for w, p in dict(handles).items()}
+        if handles == self.centre_handles:
+            return
+        self.centre_handles = handles
+        if self._cdrag is not None and self._cdrag['well'] not in handles:
+            self._cdrag = None
+        self.redraw()
+
+    # ------------------------------------------- dragging a centre point
+
+    def _centre_hit(self, sx: float, sy: float, handle_only: bool = False):
+        """The well whose centre handle is at this screen point (the
+        nearest within reach), else the selected well one of whose tiles
+        is there; None when there is neither."""
+        best, best_d = None, self.HANDLE_GRAB_PX
+        for well, (cx, cy) in self.centre_handles.items():
+            hx, hy = self._mm_to_screen(cx, cy)
+            d = math.hypot(sx - hx, sy - hy)
+            if d <= best_d:
+                best, best_d = well, d
+        if best is not None or handle_only:
+            return best
+        mx, my = self._screen_to_mm(sx, sy)
+        for well in self.centre_handles:
+            b = self._tile_bbox.get(well)
+            if b and b[0] <= mx <= b[2] and b[1] <= my <= b[3]:
+                return well
+        return None
+
+    def clamped_centre(self, well: tuple[int, int], mm_x: float,
+                       mm_y: float) -> tuple[float, float]:
+        """The plate point nearest to (mm_x, mm_y) that is inside the
+        outline of ``well``."""
+        wx, wy = self._well_center_mm(*well)
+        dx, dy = experiment.clamp_to_well(
+            mm_x - wx, mm_y - wy, *self._well_size(),
+            getattr(self._lw(), 'shape', 'round'))
+        return wx + dx, wy + dy
+
+    def _drag_shift(self):
+        """(well, dx_mm, dy_mm) of the centre point being dragged, or
+        (None, 0, 0)."""
+        d = self._cdrag
+        if not d or not d['moved']:
+            return None, 0.0, 0.0
+        return (d['well'], d['cur'][0] - d['orig'][0],
+                d['cur'][1] - d['orig'][1])
 
     def set_focus_markers(self, marks, highlight: int | None = None):
         """Show the focus map points ((x_mm, y_mm, moved), plate top-left
@@ -1096,7 +1197,35 @@ class WellPlateMapWidget(Widget):
             # Many positions (tiles): small dots, so the pattern inside
             # each well stays readable instead of merging into a blob.
             dense = len(self.position_markers) > 150
+            drag_well, drag_dx, drag_dy = self._drag_shift()
+            flip = self.flip_x
+            # (``w`` is no longer the plate's width after the wells.)
+            bx, by, bw, bh = self._plate_draw_rect()
+
+            def to_screen(mx, my):
+                return (bx + ((pl - mx) if flip else mx) / pl * bw,
+                        by + bh - my / pw * bh)
+            # The field of view of every position (a well's tile array);
+            # those of the well whose centre is being dragged follow it.
+            Color(0.95, 0.75, 0.1, 0.75)
+            for t_well, corners in self.tile_rects:
+                ox, oy = ((drag_dx, drag_dy) if drag_well is not None
+                          and t_well == drag_well else (0.0, 0.0))
+                pts = [to_screen(cx + ox, cy + oy) for cx, cy in corners]
+                xs = [p[0] for p in pts]
+                ys = [p[1] for p in pts]
+                if (max(xs) < left or min(xs) > right or
+                        max(ys) < bottom or min(ys) > top):
+                    continue
+                if max(xs) - min(xs) < 4.0 and max(ys) - min(ys) < 4.0:
+                    continue            # too small to tell from its mark
+                Line(points=[c for p in pts for c in p] + list(pts[0]),
+                     width=1.0)
+            marker_wells = self.position_marker_wells
             for i, pm in enumerate(self.position_markers):
+                if drag_well is not None and i < len(marker_wells) \
+                        and marker_wells[i] == drag_well:
+                    pm = (pm[0] + drag_dx, pm[1] + drag_dy)
                 sx, sy = self._mm_to_screen(*pm)
                 if i == self.highlight_marker:
                     Color(1.0, 0.85, 0.1, 1)
@@ -1138,6 +1267,28 @@ class WellPlateMapWidget(Widget):
                 Color(1.0, 0.35, 0.9, 1)
                 Line(circle=(sx, sy, 7), width=1.3)
                 Ellipse(pos=(sx - 2, sy - 2), size=(4, 4))
+            # Centre points that can be dragged: a ring with a cross
+            # (white while it is being dragged).
+            ring = self.HANDLE_RING_PX
+            for h_well, (fx, fy) in self.centre_handles.items():
+                held = drag_well is not None and h_well == drag_well
+                if held:
+                    fx, fy = self._cdrag['cur']
+                sx, sy = self._mm_to_screen(fx, fy)
+                if sx < left - 16 or sx > right + 16 or \
+                        sy < bottom - 16 or sy > top + 16:
+                    continue
+                arms = [[sx - ring - 4, sy, sx - 3, sy],
+                        [sx + 3, sy, sx + ring + 4, sy],
+                        [sx, sy - ring - 4, sx, sy - 3],
+                        [sx, sy + 3, sx, sy + ring + 4]]
+                for colour, extra in (((0, 0, 0, 0.8), 1.4),
+                                      ((1.0, 1.0, 1.0, 1) if held else
+                                       (1.0, 0.35, 0.9, 1), 0.0)):
+                    Color(*colour)
+                    Line(circle=(sx, sy, ring), width=1.5 + extra)
+                    for pts in arms:
+                        Line(points=pts, width=1.3 + extra)
             # Stage position marker: the field-of-view outline, plus the
             # cross and circle while the outline is too small to see.
             if box is not None:
@@ -1284,25 +1435,36 @@ class WellPlateMapWidget(Widget):
             # The first click of this double-click was not a point edit.
             self._pending_point.cancel()
             self._pending_point = None
+        if self.centre_handles:
+            hit = self._centre_hit(touch.x, touch.y,
+                                   handle_only=touch.is_double_tap)
+            if hit is not None and touch.is_double_tap:
+                # On a handle: that well's centre point goes back to the
+                # well's centre. The first click's own action is dropped
+                # (or undone if it has been applied).
+                if self._pending is not None:
+                    self._pending[3].cancel()
+                    self._pending = None
+                elif self._last_toggle and self._last_toggle[0] == hit:
+                    self._last_toggle[2]([hit], not self._last_toggle[1])
+                self._last_toggle = None
+                if self.on_centre_reset is not None:
+                    self.on_centre_reset(hit)
+                return True
+            if hit is not None and not ({'shift', 'ctrl'} & self._modifiers()):
+                # On a handle or the well's tiles: a drag moves the centre
+                # point; without a drag it is the click it would have been.
+                cx, cy = self.centre_handles[hit]
+                self._cdrag = {'well': hit, 'start': touch.pos,
+                               'grab': (mm[0] - cx, mm[1] - cy),
+                               'orig': (cx, cy), 'cur': (cx, cy),
+                               'moved': False, 'mm': mm, 'near': well}
+                touch.grab(self)
+                return True
+
         if self.point_click_mode and self.on_point_click is not None \
                 and not touch.is_double_tap:
-            pl, pw = self._plate_dims()
-            if 0.0 <= mm[0] <= pl and 0.0 <= mm[1] <= pw:
-                lw = self._lw()
-                args = (mm[0] - lw.a1_offset_x, mm[1] - lw.a1_offset_y, well)
-                if self._pending_point is not None:
-                    self._pending_point.cancel()
-                    self._pending_point = None
-                if self.click_delay_s > 0:
-                    from kivy.clock import Clock
-
-                    def _fire(dt, args=args):
-                        self._pending_point = None
-                        self.on_point_click(*args)
-                    self._pending_point = Clock.schedule_once(
-                        _fire, self.click_delay_s)
-                else:
-                    self.on_point_click(*args)
+            self._point_click(mm, well)
             return True
 
         if touch.is_double_tap and self.on_live_double_click is not None:
@@ -1373,7 +1535,72 @@ class WellPlateMapWidget(Widget):
         touch.grab(self)
         return True
 
+    def _point_click(self, mm, well):
+        """A single click in point_click_mode: report the exact point
+        (after the double-click window)."""
+        pl, pw = self._plate_dims()
+        if not (0.0 <= mm[0] <= pl and 0.0 <= mm[1] <= pw):
+            return
+        lw = self._lw()
+        args = (mm[0] - lw.a1_offset_x, mm[1] - lw.a1_offset_y, well)
+        if self._pending_point is not None:
+            self._pending_point.cancel()
+            self._pending_point = None
+        if self.click_delay_s > 0:
+            from kivy.clock import Clock
+
+            def _fire(dt, args=args):
+                self._pending_point = None
+                self.on_point_click(*args)
+            self._pending_point = Clock.schedule_once(
+                _fire, self.click_delay_s)
+        else:
+            self.on_point_click(*args)
+
+    def _click_well(self, well, turn_on: bool, cb):
+        """A single click on a well: select it and switch it (after the
+        double-click window)."""
+        self._select(well)
+        if self.click_delay_s > 0:
+            from kivy.clock import Clock
+            self._pending = (well, turn_on, cb, Clock.schedule_once(
+                lambda dt: self._fire_pending(), self.click_delay_s))
+        else:
+            self._last_toggle = (well, turn_on, cb)
+            cb([well], turn_on)
+
+    def _centre_click(self, d: dict):
+        """A press on a centre handle or a well's tiles that was not
+        dragged: the click it would have been anywhere else."""
+        mm, well = d['mm'], d['near']
+        if self.point_click_mode and self.on_point_click is not None:
+            self._point_click(mm, well)
+        elif self.on_wells_toggle is None:
+            if well is not None:
+                self._select(well)
+        elif well is not None:
+            self._fire_pending()
+            marking = self.mark_mode and self.on_wells_flag is not None
+            current = self.flagged_wells if marking else self.active_wells
+            self._click_well(well, well not in current,
+                             self.on_wells_flag if marking
+                             else self.on_wells_toggle)
+
     def on_touch_move(self, touch):
+        if touch.grab_current is self and self._cdrag is not None:
+            d = self._cdrag
+            if not d['moved'] and math.hypot(
+                    touch.x - d['start'][0],
+                    touch.y - d['start'][1]) > self.DRAG_THRESHOLD_PX:
+                d['moved'] = True
+            if d['moved']:
+                # The point under the mouse stays under it; the centre
+                # never leaves its own well.
+                mx, my = self._screen_to_mm(touch.x, touch.y)
+                d['cur'] = self.clamped_centre(
+                    d['well'], mx - d['grab'][0], my - d['grab'][1])
+                self.redraw()
+            return True
         if touch.grab_current is self and self._pan is not None:
             fw, fh = self._fit_size()
             pl, pw = self._plate_dims()
@@ -1404,6 +1631,33 @@ class WellPlateMapWidget(Widget):
         if self._pan is not None:
             self._pan = None
             return True
+        if self._cdrag is not None:
+            c, self._cdrag = self._cdrag, None
+            if not c['moved']:
+                self._centre_click(c)
+                return True
+            # Shown where it was dropped until the owner has generated
+            # the positions there.
+            well = c['well']
+            dx, dy = c['cur'][0] - c['orig'][0], c['cur'][1] - c['orig'][1]
+            self.centre_handles[well] = c['cur']
+            self.tile_rects = [
+                (w, [(p[0] + dx, p[1] + dy) for p in pts] if w == well
+                 else pts) for w, pts in self.tile_rects]
+            b = self._tile_bbox.get(well)
+            if b:
+                self._tile_bbox[well] = (b[0] + dx, b[1] + dy,
+                                         b[2] + dx, b[3] + dy)
+            wells = self.position_marker_wells
+            self.position_markers = [
+                (m[0] + dx, m[1] + dy)
+                if i < len(wells) and wells[i] == well else m
+                for i, m in enumerate(self.position_markers)]
+            self.redraw()
+            if self.on_centre_moved is not None:
+                wx, wy = self._well_center_mm(*well)
+                self.on_centre_moved(well, c['cur'][0] - wx, c['cur'][1] - wy)
+            return True
         d, self._drag = self._drag, None
         self.canvas.after.clear()
         if d is None:
@@ -1414,16 +1668,7 @@ class WellPlateMapWidget(Widget):
             if wells:
                 d['cb'](wells, not d['remove'])
         elif d['well'] is not None:
-            well = d['well']
-            self._select(well)
-            turn_on = not d['remove']
-            if self.click_delay_s > 0:
-                from kivy.clock import Clock
-                self._pending = (well, turn_on, d['cb'], Clock.schedule_once(
-                    lambda dt: self._fire_pending(), self.click_delay_s))
-            else:
-                self._last_toggle = (well, turn_on, d['cb'])
-                d['cb']([well], turn_on)
+            self._click_well(d['well'], not d['remove'], d['cb'])
         return True
 
     def _fire_pending(self):

@@ -54,6 +54,8 @@ WIZARD_STEPS = [
     ('wells', 'Choose the wells',
      'On the navigator: click a well to switch it on or off, drag a box '
      'to switch a group (start on an on well to switch the group off). '
+     'Every well switched on has its field at once (or the tile array '
+     'set in "what to image"), around the well\'s centre point. '
      'With "No plate" on, drive to each place and press Add position.'),
     ('channels', 'Choose the colours',
      'Switch on every channel to acquire. Set exposure, gain and LED '
@@ -63,10 +65,15 @@ WIZARD_STEPS = [
      'and press Set offset. The offset is applied whenever that channel '
      'is imaged.'),
     ('sampling', 'Choose what to image in each well',
-     'Choose how each selected well is sampled, fill in the numbers for '
-     'that choice and press Generate positions. Overlap applies to tiles '
-     'and coverage. 100 % coverage overfills the well so all of it is '
-     'imaged. Generating again replaces the previous positions.'),
+     'Every selected well has one field, or a tile array: set its rows '
+     'and columns with - / + (or type them) and every well\'s tiles '
+     'follow at once, drawn on the map. Drag a well\'s handle (ring with '
+     'a cross) or its tiles on the map to move its centre point inside '
+     'that well; a double-click on the handle puts it back. For random '
+     'fields or coverage fill in the numbers and press Generate '
+     'positions (generating again replaces the previous positions). '
+     'Overlap applies to tiles and coverage; 100 % coverage overfills '
+     'the well so all of it is imaged.'),
     ('focusmap', 'Set focus across the plate',
      'Choose where focus is set, then press Start. Autofocus runs at the '
      'AF point; the stage then goes to each focus point in turn. Focus by '
@@ -251,6 +258,8 @@ class ExperimentWizardMixin:
         self.wiz_title = f'Step {index + 1} of {len(WIZARD_STEPS)}: {title}'
         self.wiz_help = text
         self.wiz_rev += 1
+        if key == 'sampling':
+            self._wiz_adopt_array()
         self._wiz_refresh_info()
         self.fmap_marks_refresh()
         if key in ('acquire', 'timelapse'):
@@ -522,6 +531,18 @@ class ExperimentWizardMixin:
         return {lw.get_well_name(r, c): (r, c)
                 for r in range(lw.rows) for c in range(lw.cols)}
 
+    def _pos_rc(self, p: dict, index: dict | None = None
+                ) -> tuple[int, int] | None:
+        """(row, col) of the well a position belongs to: the well it is
+        named after (a tile of an array near the rim can lie over the
+        next well), else the well it lies in; None outside every well."""
+        if index is None:
+            index = self._well_index()
+        rc = index.get(p.get('well') or '')
+        if rc is None:
+            rc = self._pos_well(p['x_um'], p['y_um'])
+        return rc
+
     # ---------------------------------------------- wells' centre points
 
     # Sampling modes generated around a well's centre point; random fields
@@ -530,22 +551,46 @@ class ExperimentWizardMixin:
 
     def _well_centre(self, well: str | None) -> tuple[float, float]:
         """(dx, dy) mm of a well's own centre point from its centre;
-        (0, 0) when none is set or it lies outside this plate's well."""
+        (0, 0) when none is set or it lies outside this plate's well
+        (``experiment.in_well``: the rule the drag on the map keeps to)."""
         v = self.well_centres.get(well or '') if well else None
         if not v:
             return 0.0, 0.0
         wx, wy = self.well_size_mm()
-        if abs(v[0]) > wx * 0.55 or abs(v[1]) > wy * 0.55:
+        if not experiment.in_well(float(v[0]), float(v[1]), wx, wy,
+                                  getattr(self.current_labware, 'shape',
+                                          'round')):
             return 0.0, 0.0
         return float(v[0]), float(v[1])
 
+    def _centre_drag_on(self) -> bool:
+        """May wells' centre points be dragged on the plate map now?
+        While the sampling step is open (and no other map click mode is
+        on) or "Map click sets centre" is on, for one field or a tile
+        array."""
+        if self.wiz_sampling not in self.CENTRED_MODES or self.no_plate_on \
+                or self.pos_review_active or self.fmap_active:
+            return False
+        return self.pos_edit_mode == 'centre' or (
+            self.wiz_active and self.wiz_key == 'sampling'
+            and not self.pos_edit_mode)
+
     def well_centres_refresh(self):
-        """Show the centre points set by hand on the plate map."""
+        """Show the centre points set by hand on the plate map, and the
+        handle of every selected well while they can be dragged."""
         plate = self.root.ids.get('plate_map') if self.root else None
         if plate is None:
             return
         lw = self.current_labware
         index = self._well_index()
+        handles = {}
+        if self._centre_drag_on():
+            for rc in self._wiz_wells():
+                dx, dy = self._well_centre(lw.get_well_name(*rc))
+                handles[rc] = (
+                    lw.a1_offset_x_mm + rc[1] * (lw.spacing_x_mm or 0.0) + dx,
+                    lw.a1_offset_y_mm + rc[0] * (lw.spacing_y_mm or 0.0) + dy)
+        plate.set_centre_handles(handles)
         marks = []
         for well in self.well_centres:
             rc = index.get(well)
@@ -601,6 +646,9 @@ class ExperimentWizardMixin:
         lw = self.current_labware
         dx = rel[0] - rc[1] * (lw.spacing_x_mm or 0.0)
         dy = rel[1] - rc[0] * (lw.spacing_y_mm or 0.0)
+        # Never outside the well's outline (a click just past the rim).
+        dx, dy = experiment.clamp_to_well(dx, dy, *self.well_size_mm(),
+                                          getattr(lw, 'shape', 'round'))
         ox, oy = self._well_centre(well)
         self.well_centres[well] = [round(dx, 4), round(dy, 4)]
         moved = self._shift_well(well, dx - ox, dy - oy)
@@ -634,6 +682,317 @@ class ExperimentWizardMixin:
         self._set_status(f'{n} centre point{"" if n == 1 else "s"} put back '
                          f'to the well centre' if n else
                          'No centre point had been set')
+
+    def well_centre_drop(self, rc: tuple[int, int], dx_mm: float,
+                         dy_mm: float, _back: bool = False):
+        """A well's centre point was dragged on the plate map to (dx, dy)
+        mm from the well's centre: kept inside the well's outline, stored,
+        and the well's field or tile array generated there. The stage
+        does not move."""
+        lw = self.current_labware
+        well = lw.get_well_name(*rc)
+        if self.pos_review_active:
+            self._set_status('Finish the position review first')
+            self._refresh_positions()
+            return
+        dx, dy = experiment.clamp_to_well(dx_mm, dy_mm, *self.well_size_mm(),
+                                          getattr(lw, 'shape', 'round'))
+        ox, oy = self._well_centre(well)
+        planned = self._wiz_as_planned(rc)
+        if abs(dx) < 1e-4 and abs(dy) < 1e-4:
+            dx = dy = 0.0
+            self.well_centres.pop(well, None)
+        else:
+            self.well_centres[well] = [round(dx, 4), round(dy, 4)]
+        if planned:
+            n = self.wiz_regenerate([rc], say=False)
+        else:
+            # Not the array the wizard would make (a loaded protocol,
+            # points added by hand): moved as they are, none added or lost.
+            n = self._wiz_move_well(rc, dx - ox, dy - oy)
+        if not n:
+            self._persist()
+            self._refresh_positions()
+        self._wiz_refresh_info()
+        tail = (f'; its {n} position{"s" if n != 1 else ""} generated there'
+                if n else '')
+        self._set_status(
+            f'{well}: centre point back at the well centre{tail}' if _back
+            else f'{well}: centre point at ({dx:+.2f}, {dy:+.2f} mm from '
+                 f'the well centre){tail}')
+
+    def well_centre_back(self, rc: tuple[int, int]):
+        """A double-click on a well's handle: its centre point is the
+        well's centre again."""
+        self.well_centre_drop(rc, 0.0, 0.0, _back=True)
+
+    # ----------------------------- one field or a tile array per well
+
+    def _wiz_as_planned(self, rc: tuple[int, int]) -> bool:
+        """Are the positions of this well the field or tile array the
+        wizard makes now (so that generating them again changes nothing
+        but the place)?"""
+        if self.wiz_sampling not in self.CENTRED_MODES or self.no_plate_on:
+            return False
+        index = self._well_index()
+        have = [p.get('site') for p in self.protocol_positions
+                if self._pos_rc(p, index) == rc]
+        rows, cols = self._wiz_array()
+        want = {label for label, _x, _y in
+                experiment.centred_sites(rows, cols, 1.0, 1.0, 0.0)}
+        if rows * cols == 1:
+            # The one position a well is given when it is switched on
+            # outside the wizard has no tag yet.
+            return len(have) == 1 and have[0] in (None, '', 'P1')
+        return bool(have) and len(set(have)) == len(have) \
+            and set(have) <= want
+
+    def _wiz_move_well(self, rc: tuple[int, int], dx_mm: float,
+                       dy_mm: float) -> int:
+        """Move every position of a well by (dx, dy) plate mm, as they
+        are; returns how many."""
+        a = self.plate_rel_to_stage(0.0, 0.0)
+        b = self.plate_rel_to_stage(dx_mm, dy_mm)
+        if a is None or b is None:
+            return 0
+        ux, uy = b[0] - a[0], b[1] - a[1]
+        index = self._well_index()
+        new, n = [], 0
+        for p in self.protocol_positions:
+            if self._pos_rc(p, index) == rc:
+                p = dict(p)
+                p['x_um'] += ux
+                p['y_um'] += uy
+                if self.surface.z_at(p['x_um'], p['y_um']) is not None:
+                    p['z_um'] = self._wiz_site_z(p['x_um'], p['y_um'])
+                n += 1
+            new.append(p)
+        if n:
+            self.protocol_positions = new
+            self._persist()
+            self._refresh_positions()
+        return n
+
+    def _wiz_adopt_array(self):
+        """Opening the sampling step with tile arrays already in the wells
+        (a loaded protocol) while the list says one field: show their
+        rows, columns and overlap, so that - / + carry on from them."""
+        if self.wiz_sampling != 'single' or self.no_plate_on \
+                or not self.root:
+            return
+        index = self._well_index()
+        inside = [p for p in self.protocol_positions
+                  if self._pos_rc(p, index) is not None]
+        arr = experiment.array_of_sites(p.get('site') for p in inside)
+        if not arr or arr[0] * arr[1] == 1:
+            return
+        rows, cols = (min(v, self.MAX_ARRAY) for v in arr)
+        step = experiment.tile_step_um(inside)
+        fov_x, fov_y = self._fov_um()
+        side = (min(fov_x, fov_y) if rows > 1 and cols > 1
+                else fov_x if cols > 1 else fov_y)
+        if step and side > 0:
+            overlap = round((1.0 - step / side) * 100.0, 1)
+            if 0.0 <= overlap <= 90.0:
+                self.root.ids.wiz_overlap.text = f'{overlap:g}'
+        self._wiz_set_array(rows, cols)
+
+    MAX_ARRAY = 30          # tiles along one side of a well's array
+
+    def _wiz_array(self) -> tuple[int, int]:
+        """(rows, columns) of every well's tile array; 1 x 1 is the single
+        field."""
+        if self.wiz_sampling != 'tiles':
+            return 1, 1
+        ids = self.root.ids
+        return (min(max(int(self._f(ids.wiz_tile_rows.text, 3)), 1),
+                    self.MAX_ARRAY),
+                min(max(int(self._f(ids.wiz_tile_cols.text, 3)), 1),
+                    self.MAX_ARRAY))
+
+    def _wiz_overlap(self) -> float:
+        return self._f(self.root.ids.wiz_overlap.text, 10.0)
+
+    def _wiz_set_array(self, rows: int, cols: int):
+        """Show the array size in the two fields; more than one tile is
+        the tile grid, 1 x 1 the single field."""
+        ids = self.root.ids
+        ids.wiz_tile_rows.text = str(int(rows))
+        ids.wiz_tile_cols.text = str(int(cols))
+        self.wiz_sampling = 'tiles' if rows * cols > 1 else 'single'
+
+    def wiz_tiles_step(self, which: str, delta: int):
+        """The - / + buttons beside the array's rows and columns: every
+        selected well's tiles are generated again at once."""
+        if self.wiz_sampling not in self.CENTRED_MODES:
+            return
+        rows, cols = self._wiz_array()
+        if which == 'rows':
+            rows += int(delta)
+        else:
+            cols += int(delta)
+        rows = min(max(rows, 1), self.MAX_ARRAY)
+        cols = min(max(cols, 1), self.MAX_ARRAY)
+        self._wiz_set_array(rows, cols)
+        self._wiz_array_changed()
+
+    def wiz_tiles_typed(self):
+        """Rows, columns or the overlap were typed: applied shortly after
+        the last key."""
+        Clock.unschedule(self._wiz_tiles_typed_apply)
+        Clock.schedule_once(self._wiz_tiles_typed_apply, 0.5)
+
+    def _wiz_tiles_typed_apply(self, *_):
+        if self.wiz_sampling not in self.CENTRED_MODES:
+            return
+        ids = self.root.ids
+        try:
+            rows = int(ids.wiz_tile_rows.text)
+            cols = int(ids.wiz_tile_cols.text)
+            float(ids.wiz_overlap.text)
+        except ValueError:
+            return                      # still being typed
+        if rows < 1 or cols < 1:
+            return
+        self.wiz_sampling = 'tiles' if rows * cols > 1 else 'single'
+        self._wiz_array_changed()
+
+    def _wiz_array_changed(self):
+        if self.no_plate_on:
+            self._set_status('Without a plate press "Generate positions" '
+                             'for the new tile array')
+            return
+        if not self.wiz_regenerate():
+            rows, cols = self._wiz_array()
+            self._set_status(f'{rows} x {cols} per well; no well is '
+                             f'selected yet')
+        self.well_centres_refresh()
+
+    def _wiz_centred_blocks(self, wells, old_z: dict):
+        """{(row, col): positions} of the field or tile array of each of
+        ``wells`` around its centre point, and how many tiles lie outside
+        the stage travel. Without a focus surface a well keeps the focus
+        it had (``old_z``)."""
+        lw = self.current_labware
+        fov_x, fov_y = (v / 1000.0 for v in self._fov_um())
+        rows, cols = self._wiz_array()
+        overlap = self._wiz_overlap() if rows * cols > 1 else 0.0
+        named = self._use_wells()
+        blocks, skipped = {}, 0
+        for row, col in wells:
+            well = lw.get_well_name(row, col)
+            block = []
+            for label, dx, dy in experiment.centred_sites(
+                    rows, cols, fov_x, fov_y, overlap,
+                    self._well_centre(well)):
+                x, y = self.plate_rel_to_stage(
+                    col * (lw.spacing_x_mm or 0.0) + dx,
+                    row * (lw.spacing_y_mm or 0.0) + dy)
+                if not acq.in_stage_bounds(x, y):
+                    skipped += 1
+                    continue
+                if (row, col) in old_z and self.surface.z_at(x, y) is None:
+                    z = old_z[(row, col)]
+                else:
+                    z = self._wiz_site_z(x, y)
+                block.append({
+                    'name': f'{well}_{label}' if named else label,
+                    'well': well if named else None, 'site': label,
+                    'x_um': x, 'y_um': y, 'z_um': z})
+            blocks[(row, col)] = block
+        return blocks, skipped
+
+    def wiz_regenerate(self, wells=None, say: bool = True,
+                       refresh: bool = True) -> int:
+        """Generate the field or tile array of the selected wells again,
+        each around its own centre point: of ``wells`` only (their
+        positions are replaced where they stand in the list), or of every
+        selected well (in serpentine order). Positions outside every well
+        are kept. Returns the number of positions made; 0 when the
+        sampling is not one field or a tile array, or no such well is
+        selected."""
+        if self.wiz_sampling not in self.CENTRED_MODES or self.no_plate_on \
+                or self.pos_review_active:
+            return 0
+        index = self._well_index()
+        old = self.protocol_positions
+        rcs = [self._pos_rc(p, index) for p in old]
+        old_z: dict = {}
+        for p, rc in zip(old, rcs):
+            if rc is not None:
+                old_z.setdefault(rc, p['z_um'])
+        if wells is None:
+            targets = plate_navigator.serpentine(list(old_z))
+        else:
+            targets = [w for w in dict.fromkeys(wells) if w in old_z]
+        if not targets:
+            return 0
+        blocks, skipped = self._wiz_centred_blocks(targets, old_z)
+        if wells is None:
+            new = [q for w in targets for q in blocks[w]]
+            new += [p for p, rc in zip(old, rcs) if rc is None]
+            self.positions_objective = self.objective_name
+        else:
+            new, done = [], set()
+            for p, rc in zip(old, rcs):
+                if rc not in blocks:
+                    new.append(p)
+                elif rc not in done:
+                    done.add(rc)
+                    new.extend(blocks[rc])
+        n = sum(len(b) for b in blocks.values())
+        self.protocol_positions = new
+        if refresh:
+            self._persist()
+            self._refresh_positions()
+        if say:
+            rows, cols = self._wiz_array()
+            what = (f'{rows} x {cols} tiles' if rows * cols > 1
+                    else 'one field')
+            self._set_status(
+                f'{n} position{"s" if n != 1 else ""}: {what} in each of '
+                f'{len(targets)} well{"s" if len(targets) != 1 else ""}, '
+                f'around the well\'s centre point'
+                + (f' ({skipped} outside the stage travel left out)'
+                   if skipped else ''))
+        return n
+
+    def wiz_fill_new_wells(self, new_positions: list) -> int:
+        """Wells just switched on (``new_positions``: the one position at
+        the centre each was given) get their field or tile array at once
+        while the wizard is open; returns how many positions that made
+        (0: left as they are)."""
+        if not self.wiz_active:
+            return 0
+        index = self._well_index()
+        wells = [rc for rc in (self._pos_rc(p, index) for p in new_positions)
+                 if rc is not None]
+        return self.wiz_regenerate(wells, say=False, refresh=False)
+
+    def _field_offsets_mm(self) -> list[tuple[float, float]]:
+        """The corners of one field of view (top-left, top-right,
+        bottom-right, bottom-left) in plate mm from its centre, as the
+        camera lies on the plate."""
+        f = self.latest_frame
+        if f is not None:
+            x, y = self.stage_x_um, self.stage_y_um
+            h, w = f.shape[:2]
+            c = self._image_corners_rel(x, y, w, h, live=True)
+            o = self.stage_to_plate_rel(x, y)
+            if c and o is not None:
+                return [(p[0] - o[0], p[1] - o[1]) for p in c]
+        hx, hy = (v / 2000.0 for v in self._fov_um())
+        return [(-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy)]
+
+    def map_tile_outlines(self, rels: list, wells: list) -> list:
+        """The field of view of every position for the plate map:
+        [((row, col) or None, four corners in plate mm)]; ``rels`` are the
+        positions in mm from the A1 centre, ``wells`` the well of each."""
+        lw = self.current_labware
+        offs = self._field_offsets_mm()
+        ax, ay = lw.a1_offset_x_mm, lw.a1_offset_y_mm
+        return [(rc, [(ax + x + ox, ay + y + oy) for ox, oy in offs])
+                for (x, y), rc in zip(rels, wells)]
 
     def wiz_select_all_wells(self):
         lw = self.current_labware
@@ -702,8 +1061,28 @@ class ExperimentWizardMixin:
 
     def wiz_set_sampling(self, label: str):
         for mode, text in experiment.SAMPLING_LABELS.items():
-            if text == label:
-                self.wiz_sampling = mode
+            if text == label and mode != self.wiz_sampling:
+                self._wiz_sampling_picked(mode)
+
+    def _wiz_sampling_picked(self, mode: str):
+        """Another sampling chosen from the list. One field or a tile
+        array is generated at once in every selected well (the single
+        field is the 1 x 1 array; the tile grid starts at 3 x 3); random
+        fields and coverage wait for "Generate positions"."""
+        ids = self.root.ids if self.root else {}
+        rows = ids.get('wiz_tile_rows')
+        cols = ids.get('wiz_tile_cols')
+        if rows is not None and cols is not None:
+            if mode == 'single':
+                rows.text = cols.text = '1'
+            elif mode == 'tiles' and rows.text.strip() in ('', '1') \
+                    and cols.text.strip() in ('', '1'):
+                rows.text = cols.text = '3'
+        self.wiz_sampling = mode
+        if mode in self.CENTRED_MODES and self.wiz_active \
+                and self.wiz_key == 'sampling' and not self.no_plate_on:
+            self.wiz_regenerate()
+        self.well_centres_refresh()
 
     def _wiz_site_z(self, x_um: float, y_um: float) -> float:
         """Drift-normalized starting focus for a new position."""
@@ -761,17 +1140,23 @@ class ExperimentWizardMixin:
             if not wells:
                 self._set_status('Select at least one well first (step 4)')
                 return
+            if mode in self.CENTRED_MODES:
+                # One field or a tile array around each well's own centre
+                # point: the routine that also follows the array size and
+                # a dragged centre.
+                if not self.wiz_regenerate():
+                    self._set_status('No position is inside the stage '
+                                     'travel')
+                self._wiz_refresh_info()
+                return
             named = self._use_wells()
             sites = experiment.plan_sites(mode, wells, **params)
-            centred = mode in self.CENTRED_MODES
             for row, col in wells:
                 well = lw.get_well_name(row, col)
-                # Around the well's own centre point, where one is set.
-                cx, cy = self._well_centre(well) if centred else (0.0, 0.0)
                 for label, dx, dy in sites[(row, col)]:
                     x, y = self.plate_rel_to_stage(
-                        col * (lw.spacing_x_mm or 0.0) + cx + dx,
-                        row * (lw.spacing_y_mm or 0.0) + cy + dy)
+                        col * (lw.spacing_x_mm or 0.0) + dx,
+                        row * (lw.spacing_y_mm or 0.0) + dy)
                     if not acq.in_stage_bounds(x, y):
                         skipped += 1
                         continue
@@ -785,6 +1170,11 @@ class ExperimentWizardMixin:
         if not new:
             self._set_status('No position is inside the stage travel')
             return
+        made = len(new)
+        if not self.no_plate_on:
+            # Positions added by hand outside every well stay.
+            new += [p for p in self.protocol_positions
+                    if self._pos_rc(p) is None]
         self.protocol_positions = new
         self.positions_objective = self.objective_name
         self._persist()
@@ -796,7 +1186,7 @@ class ExperimentWizardMixin:
                 note += (f'. Only {fewest} of {params["n_random"]} random '
                          f'fields fit in a well without overlapping - ask '
                          f'for fewer, or switch "No overlap" off')
-        self._set_status(f'{len(new)} positions generated in {groups}{note}')
+        self._set_status(f'{made} positions generated in {groups}{note}')
         self._wiz_refresh_info()
 
     # -------------------------------------------------------- focus map
