@@ -140,6 +140,14 @@ class ExperimentWizardMixin:
                          'Reference image': 'reference',
                          'Each image flattened (Quark)': 'flatten'}
     zmark_scope = StringProperty('All channels')
+    # The reference colour of stitching (owner's wish, 2026-12-14): the
+    # tiles of a well are placed by ITS overlaps, the same places for every
+    # colour (no shift between colours); each colour is then levelled on its
+    # own. 'auto': up to three colours together, transmitted light first.
+    # Used by the online stitches of protocol runs, tile scans and START.
+    stitch_ref = StringProperty('auto')
+    STITCH_REF_AUTO = 'Auto (all channels)'
+    stitch_ref_labels = [STITCH_REF_AUTO] + list(acq.CHANNELS)
 
     sampling_labels = [experiment.SAMPLING_LABELS[m]
                        for m in experiment.SAMPLING_MODES]
@@ -1823,6 +1831,21 @@ class ExperimentWizardMixin:
         self._persist()
         if self.wiz_active:
             self._wiz_refresh_info()
+
+    def stitch_ref_label(self, ref: str) -> str:
+        return ref if ref in acq.CHANNELS else self.STITCH_REF_AUTO
+
+    def set_stitch_ref(self, label: str):
+        ref = label if label in acq.CHANNELS else 'auto'
+        if ref == self.stitch_ref:
+            return       # (also the spinner showing a loaded setting)
+        self.stitch_ref = ref
+        self._set_status('Stitching places the tiles by '
+                         + ('the automatic choice (up to three channels '
+                            'together)' if ref == 'auto' else
+                            f'{ref}, the same places for every channel')
+                         + '; each channel is levelled on its own.')
+        self._persist()
 
     def run_shading_label(self, mode: str) -> str:
         return {v: k for k, v in self._SHADING_BY_LABEL.items()}.get(

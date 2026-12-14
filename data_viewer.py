@@ -1565,7 +1565,8 @@ def _quark_mosaic(positions, frames, present, colour, level, max_pixels, shade_t
 def well_mosaic(cat: Catalogue, well: str, colour: str, t: int = 0, z=None,
                 level: int | None = None, *, method: str = 'stage',
                 shading: str = 'none', max_pixels: float = VIEW_PIXELS, A=None,
-                cancel=None, status_cb=None, exclude=(), anchor=None) -> Mosaic:
+                cancel=None, status_cb=None, exclude=(), anchor=None,
+                ref=None) -> Mosaic:
     """The tiles of one well (any group) placed where the stage was and
     blended, at reduced level ``level`` (None: the finest that fits
     ``max_pixels``), with each tile's rectangle in the picture.
@@ -1577,7 +1578,10 @@ def well_mosaic(cat: Catalogue, well: str, colour: str, t: int = 0, z=None,
     ``z``: a plane, None (the middle one) or several planes (their maximum
     projection). ``anchor``: (t, z) whose tiles are matched instead of this
     timepoint's and plane's, so that every frame of a video and every plane
-    of a file has its tiles at the same places.
+    of a file has its tiles at the same places. ``ref``: the colour whose
+    overlaps place the tiles for EVERY colour (as one picture: 'seamless' /
+    'auto'); None: ``cat.stitch_ref``, else 'auto' (``stitch_ref_of``).
+    Each colour is then levelled and blended on its own.
 
     ``method``: 'stage' (blended at the stage positions, as
     ``multi_acquire.mosaic``), 'quark' (Quark's ``stitch_well``: positions
@@ -1600,7 +1604,8 @@ def well_mosaic(cat: Catalogue, well: str, colour: str, t: int = 0, z=None,
     level = max(int(level), 0)
     skip = frozenset((well, s) for s in gone)
     m = _well_mosaic(cat, well, positions, colour, t, z, level, method, shading,
-                     max_pixels, A, cancel, status_cb, skip, anchor)
+                     max_pixels, A, cancel, status_cb, skip, anchor,
+                     stitch_ref_of(cat, ref))
     if _z_words(z):
         m.how += '; ' + _z_words(z)
     if len(positions) == len(everything):
@@ -1629,13 +1634,14 @@ def well_mosaic(cat: Catalogue, well: str, colour: str, t: int = 0, z=None,
 
 
 def _well_mosaic(cat, well, positions, colour, t, z, level, method, shading, max_pixels,
-                 A, cancel, status_cb, skip=frozenset(), anchor=None) -> Mosaic:
+                 A, cancel, status_cb, skip=frozenset(), anchor=None,
+                 ref='auto') -> Mosaic:
     """``well_mosaic`` of the positions given."""
     use_quark = method == 'quark'
     if method in ('auto', 'seamless') and len(positions) > 1 and A is None:
         try:
             m = _seamless_mosaic(cat, well, positions, colour, t, z, level, shading,
-                                 max_pixels, cancel, status_cb, skip, anchor)
+                                 max_pixels, cancel, status_cb, skip, anchor, ref)
         except Cancelled:
             raise
         except Exception as e:
@@ -1732,23 +1738,36 @@ def _well_mosaic(cat, well, positions, colour, t, z, level, method, shading, max
                   origin_px=origin, ref=(p0.x_um, p0.y_um, p0.um), how=how, level=level, A=A)
 
 
-def _seamless_positions(cat: Catalogue, well: str, positions, t, z, level, k, cancel):
+def stitch_ref_of(cat: Catalogue, ref=None) -> str:
+    """The reference colour the tiles are matched on: ``ref`` when given,
+    else the one chosen for the catalogue (``cat.stitch_ref``), else 'auto'."""
+    r = ref if ref is not None else getattr(cat, 'stitch_ref', None)
+    return str(r) if r else 'auto'
+
+
+def _seamless_positions(cat: Catalogue, well: str, positions, t, z, level, k, cancel,
+                        ref='auto'):
     """The tiles' top-left px (at ``level`` reduced ``k`` x) matched on their
-    overlaps, the same for every colour of the well at this timepoint (kept
-    with the catalogue): (present positions, xy, matched, pairs, shape)."""
+    overlaps ONCE, the same for every colour of the well at this timepoint
+    (kept with the catalogue): (present positions, xy, matched, pairs, shape,
+    stage xy, words). ``ref``: the colour matched on (``seamless.
+    match_positions``; 'auto': up to three together, transmitted first)."""
     import seamless
+    ref = ref or 'auto'
     # (with the sites matched: rejecting a tile is another set of positions)
-    key = (well, int(t), z, int(level), int(k), tuple(p.site for p in positions))
+    key = (well, int(t), z, int(level), int(k), tuple(p.site for p in positions), ref)
     store = cat.__dict__.setdefault('_seamless_xy', {})
     if key in store:
         return store[key]
     f = (2 ** level) * k
     lay = _layout(positions)
-    # The colours to match on: transmitted light first (most structure).
-    cols = sorted({c for p in positions for c in p.colours},
-                  key=lambda c: (c not in TRANSMITTED, c))
-    sets, present, shape = [], None, None
-    for c in cols[:3]:
+    cols = sorted({c for p in positions for c in p.colours})
+    loaded: dict = {}
+    state = {'present': None, 'shape': None}
+
+    def load(c):
+        if c in loaded:
+            return loaded[c]
         _check(cancel)
         tiles, got = [], []
         imgs = _many(lambda q, c=c: read_plane(q, c, t, z, level) if q.has(c, t) else None,
@@ -1756,21 +1775,31 @@ def _seamless_positions(cat: Catalogue, well: str, positions, t, z, level, k, ca
         for p, img in zip(positions, imgs):
             if img is not None and k > 1:
                 img = _resize(img, max(img.shape[1] // k, 1), max(img.shape[0] // k, 1))
-            if img is not None and (shape is None or img.shape == shape):
-                shape = img.shape
+            if img is not None and (state['shape'] is None or img.shape == state['shape']):
+                state['shape'] = img.shape
                 tiles.append(img)
                 got.append(p)
-        if present is None:
-            present = got
-        if [id(p) for p in got] == [id(p) for p in present] and len(got) > 1:
-            sets.append(tiles)
-    if not sets:
+        if state['present'] is None and len(got) > 1:
+            state['present'] = got
+        same = state['present'] is not None and \
+            [id(p) for p in got] == [id(p) for p in state['present']]
+        loaded[c] = tiles if same else None
+        return loaded[c]
+
+    # The first colour read decides which tiles take part: the reference.
+    for c in ([ref] if ref in cols else []) + seamless.auto_order(cols) + cols:
+        load(c)
+        if state['present'] is not None:
+            break
+    present = state['present']
+    if present is None:
         return None
     idx = [positions.index(p) for p in present]
     xy = np.array([[lay[i][0] / f, lay[i][1] / f] for i in idx], dtype=np.float64)
-    pos, matched, pairs = seamless.register(sets, xy, cancel=(
-        (lambda: bool(cancel.is_set())) if hasattr(cancel, 'is_set') else cancel))
-    out = (present, pos, matched, pairs, shape, xy)
+    pos, matched, pairs, words = seamless.match_positions(
+        cols, load, xy, ref, cancel=(
+            (lambda: bool(cancel.is_set())) if hasattr(cancel, 'is_set') else cancel))
+    out = (present, pos, matched, pairs, state['shape'], xy, words)
     if len(store) > 64:
         store.clear()
     store[key] = out
@@ -1778,7 +1807,8 @@ def _seamless_positions(cat: Catalogue, well: str, positions, t, z, level, k, ca
 
 
 def _seamless_mosaic(cat: Catalogue, well: str, positions, colour, t, z, level, shading,
-                     max_pixels, cancel, status_cb, skip=frozenset(), anchor=None):
+                     max_pixels, cancel, status_cb, skip=frozenset(), anchor=None,
+                     ref='auto'):
     """The well as one picture (seamless.py); None when its tiles do not
     overlap (the caller blends them at the stage positions)."""
     import seamless
@@ -1792,7 +1822,7 @@ def _seamless_mosaic(cat: Catalogue, well: str, positions, colour, t, z, level, 
     if status_cb is not None:
         status_cb(f'Stitching {well} {colour} as one picture...')
     at, az = (int(anchor[0]), _zkey(anchor[1])) if anchor is not None else (t, z)
-    found = _seamless_positions(cat, well, positions, at, az, level, k, cancel)
+    found = _seamless_positions(cat, well, positions, at, az, level, k, cancel, ref)
     if found is not None and (at, az) != (t, z):
         # Matched at another timepoint: only good when every tile taken now
         # was taken then as well.
@@ -1800,10 +1830,10 @@ def _seamless_mosaic(cat: Catalogue, well: str, positions, colour, t, z, level, 
         if any(id(p) not in then for p in positions if p.has(colour, t)):
             found = None
     if found is None and (at, az) != (t, z):
-        found = _seamless_positions(cat, well, positions, t, z, level, k, cancel)
+        found = _seamless_positions(cat, well, positions, t, z, level, k, cancel, ref)
     if found is None:
         return None
-    present, pos, matched, pairs, shape, xy0 = found
+    present, pos, matched, pairs, shape, xy0, matched_on = found
     if not pairs:
         return None
     shade_fn, shade_words = _shader(cat, colour, shading, [well], t, z, cancel, skip=skip)
@@ -1847,11 +1877,13 @@ def _seamless_mosaic(cat: Catalogue, well: str, positions, colour, t, z, level, 
                               missing=id(p) not in by_pos))
     p0 = positions[0]
     origin = (lay[0][0] - rects[0].x * f, lay[0][1] - rects[0].y * f)
-    how = (f'as one picture: {model.summary()}' + (f', level {level}' if level else '')
+    how = (f'as one picture: {matched_on}; {colour} levelled on its own: '
+           f'{model.summary()}' + (f', level {level}' if level else '')
            + (f', reduced {k}x' if k > 1 else '') + (f'; {shade_words}' if shade_words else ''))
     m = Mosaic(image=img, tiles=rects, px_scale=f, origin_px=origin,
                ref=(p0.x_um, p0.y_um, p0.um), how=how, level=level, A=None)
     m.model = model
+    m.matched_on = matched_on
     return m
 
 
@@ -1870,7 +1902,7 @@ def restitch_run(cat: Catalogue, groups=None, timepoints=None, colours=None,
                  level: int = 0, out_dir: str | None = None,
                  max_pixels: float = FILE_PIXELS, status_cb=None, cancel=None, *,
                  selection: Selection | None = None, z='all',
-                 overwrite: bool = False) -> list[str]:
+                 overwrite: bool = False, ref=None) -> list[str]:
     """Every well (all, or ``groups``) of a run stitched as one picture at
     every timepoint (all, or ``timepoints``, counted from 0), all its colours
     and z planes in ONE file each with the colours' own look-up tables:
@@ -1949,7 +1981,7 @@ def restitch_run(cat: Catalogue, groups=None, timepoints=None, colours=None,
                 for k, zi in enumerate(zlist):
                     m = well_mosaic(cat, g, c, t, zi if n_all > 1 else None, level,
                                     method='seamless', max_pixels=max_pixels, cancel=cancel,
-                                    exclude=gone, anchor=anchor)
+                                    exclude=gone, anchor=anchor, ref=ref)
                     planes[(k, c)] = m.image
                     um = m.um_per_px
                     if k == len(zlist) // 2:
@@ -2189,6 +2221,9 @@ def composite(planes: dict, ranges: dict, tints: dict | None = None) -> np.ndarr
     if grey:
         out += (np.mean(grey, axis=0) * (0.6 if fluo else 1.0))[..., None]
     return (np.clip(out, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
+
+
+composite_of = composite      # (``process_run`` has a ``composite`` switch)
 
 
 def draw_outlines(rgb: np.ndarray, rects, labels: bool = True,
@@ -2659,7 +2694,14 @@ def video_frames(cat: Catalogue | None, view: dict, steps, draw: dict | None = N
 # the run.
 
 PROCESSED_FILE = 'processing.json'
-PROCESSED_FORMAT = 'lvp-processed-run-1'
+PROCESSED_FORMAT = 'lvp-processed-run-2'
+PROCESSED_FORMATS = ('lvp-processed-run-1', PROCESSED_FORMAT)   # read
+# The processed folder, in the order the work goes (the run itself is the data):
+STITCHED_DIR = '1_stitched_flattened'      # <well>/<well>_t0001.tiff, every colour
+SLICES_DIR = '2_composite_slices'          # t0001/<well>[_z01].tiff (z01/ for a stack)
+TIMELAPSE_DIR = '3_composite_timelapse'    # <well>_composite_timelapse.tiff
+TIMELAPSE_SIDE = 2048                      # longest side of a time-lapse frame
+TIMELAPSE_BYTES = 3.5e9                    # an ImageJ TIFF stays under 4 GB
 VIDEO_DIR = 'videos'
 VIDEO_SIDE = 2160           # a video frame is made from a picture about this size
 
@@ -2713,7 +2755,7 @@ def processed_info(folder: str, cat: Catalogue | None = None, run: Run | None = 
     if not os.path.isfile(path):
         return None
     doc = _load_json(path)
-    if doc.get('format') != PROCESSED_FORMAT:
+    if doc.get('format') not in PROCESSED_FORMATS:
         return None
     if cat is not None:
         src = (run or run_of_groups(cat)).path if (run or cat.runs) else cat.root
@@ -2762,12 +2804,13 @@ def process_gain(cat: Catalogue, colour: str, selection: Selection | None = None
 def process_planes(cat: Catalogue, group: str, t: int, channels, gains: dict | None = None,
                    selection: Selection | None = None, *, level: int | None = 0,
                    max_pixels: float = FILE_PIXELS, z='all', anchor_t: int | None = None,
-                   cancel=None, status_cb=None):
+                   cancel=None, status_cb=None, ref=None):
     """One well at one timepoint as the processing makes it: each colour's
     flat field (``gains``: {colour: map or None}) divided out of every kept
     tile, then the tiles stitched as one picture (placed by the overlaps at
     ``anchor_t``, the same for every colour and plane, levelled and blended
-    per colour). ``z``: 'all' (every plane not rejected) or one plane.
+    per colour; the places from the reference colour ``ref``, see
+    ``well_mosaic``). ``z``: 'all' (every plane not rejected) or one plane.
     Returns ``{'planes': {(k, colour): picture}, 'colours', 'z' (planes from
     0), 'um_per_px', 'how': {colour: words}, 'tiles': sites used,
     'geometry': a Mosaic}``, or None when no colour has all its tiles."""
@@ -2791,7 +2834,7 @@ def process_planes(cat: Catalogue, group: str, t: int, channels, gains: dict | N
             m = well_mosaic(cat, group, c, t, zi if n_all > 1 else None, level,
                             method='seamless', shading='none' if gain is None else gain,
                             max_pixels=max_pixels, cancel=cancel, status_cb=status_cb,
-                            exclude=gone, anchor=anchor)
+                            exclude=gone, anchor=anchor, ref=ref)
             planes[(k, c)] = m.image
             um = m.um_per_px
             geometry = geometry or m
@@ -2811,6 +2854,100 @@ def _write_json(path: str, doc: dict) -> None:
     _swap(tmp, path)
 
 
+def _slice_rel(gname: str, t: int, zi: int, n_t: int, n_z: int) -> str:
+    """Where a composite slice goes: a folder per timepoint (per plane for a
+    single timepoint of a z-stack), one file per well (and plane)."""
+    if n_t <= 1 and n_z > 1:
+        return f'{SLICES_DIR}/z{int(zi) + 1:02d}/{gname}.tiff'
+    tag = f'_z{int(zi) + 1:02d}' if n_z > 1 else ''
+    return f'{SLICES_DIR}/t{int(t) + 1:04d}/{gname}{tag}.tiff'
+
+
+def write_rgb(path: str, rgb: np.ndarray, um_per_px: float | None = None) -> None:
+    """An 8-bit RGB picture as an ImageJ TIFF (with its pixel size), through
+    ``.part``."""
+    tmp = path + '.part'
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    md, kw = {'axes': 'YXS'}, {}
+    if um_per_px:
+        md['unit'] = 'um'
+        kw['resolution'] = (1.0 / float(um_per_px), 1.0 / float(um_per_px))
+    tifffile.imwrite(tmp, np.ascontiguousarray(rgb, dtype=np.uint8), imagej=True,
+                     photometric='rgb', metadata=md, **kw)
+    _swap(tmp, path)
+
+
+def _composite_timelapse(folder: str, cat: Catalogue, g: str, doc: dict, guard,
+                         status_cb=None, cancel=None):
+    """``3_composite_timelapse/<well>_composite_timelapse.tiff`` from the
+    well's composite slices: the middle plane over the timepoints (over the
+    planes when there is one timepoint), reduced to ``TIMELAPSE_SIDE`` (and
+    to stay under 4 GB). None when there is a single picture."""
+    recs = [r for r in doc.get('composites', ()) if r.get('well') == g
+            and os.path.isfile(os.path.join(folder, *str(r['file']).split('/')))]
+    if not recs:
+        return None
+    ts = sorted({int(r['timepoint']) for r in recs})
+    if len(ts) > 1:
+        zs = sorted({int(r['z_plane']) for r in recs})
+        zmid = zs[len(zs) // 2]
+        picks = []
+        for t in ts:
+            at = [r for r in recs if int(r['timepoint']) == t]
+            picks.append(min(at, key=lambda r: abs(int(r['z_plane']) - zmid)))
+        axis, tag = 'T', 'timelapse'
+    else:
+        picks = sorted(recs, key=lambda r: int(r['z_plane']))
+        axis, tag = 'Z', 'zstack'
+    if len(picks) < 2:
+        return None
+    gname = _clean(cat.groups[g].name)
+    rel = f'{TIMELAPSE_DIR}/{gname}_composite_{tag}.tiff'
+    path = os.path.join(folder, *rel.split('/'))
+    guard(path)
+    first = tifffile.imread(os.path.join(folder, *str(picks[0]['file']).split('/')))
+    h, w = first.shape[:2]
+    f = max(1, int(math.ceil(max(h, w) / float(TIMELAPSE_SIDE))))
+    while (h // f) * (w // f) * 3 * len(picks) > TIMELAPSE_BYTES:
+        f += 1
+    th, tw = max(h // f, 1), max(w // f, 1)
+    if status_cb is not None:
+        status_cb(f'{cat.groups[g].name}: composite {"time-lapse" if axis == "T" else "z-stack"} '
+                  f'of {len(picks)} frames...')
+
+    def frames():
+        for r in picks:
+            _check(cancel)
+            img = tifffile.imread(os.path.join(folder, *str(r['file']).split('/')))
+            if img.ndim == 2:
+                img = np.repeat(img[..., None], 3, axis=-1)
+            img = img[..., :3]
+            if img.shape[:2] != (th, tw):
+                img = _resize(img, tw, th)
+            yield np.ascontiguousarray(img, dtype=np.uint8)
+
+    times = [r.get('time_s') for r in picks]
+    gaps = [b - a for a, b in zip(times, times[1:]) if a is not None and b is not None]
+    um = next((x.get('um_per_px') for x in doc.get('files', ())
+               if x.get('well') == g and x.get('um_per_px')), None)
+    tmp = path + '.part'
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    md = {'axes': axis + 'YXS'}
+    if axis == 'T' and gaps:
+        md['finterval'] = float(np.median(gaps))
+    kw = {}
+    if um:
+        md['unit'] = 'um'
+        kw['resolution'] = (1.0 / (float(um) * f),) * 2
+    tifffile.imwrite(tmp, frames(), shape=(len(picks), th, tw, 3), dtype=np.uint8,
+                     imagej=True, photometric='rgb', metadata=md, **kw)
+    _swap(tmp, path)
+    return {'file': rel, 'well': g, 'axis': 'time' if axis == 'T' else 'z',
+            'frames': len(picks), 'reduced': f, 'width': tw, 'height': th,
+            'from': [r['file'] for r in picks],
+            'times_s': times if axis == 'T' else None}
+
+
 def processed_name(run_name: str, stamp: str | None = None) -> str:
     import time
     return f'{_clean(run_name)}_processed_{stamp or time.strftime("%Y%m%d_%H%M")}'
@@ -2820,17 +2957,31 @@ def process_run(cat: Catalogue, dest_root: str, channels=None, shading: bool = T
                 selection: Selection | None = None, timepoints=None, status_cb=None,
                 cancel=None, *, groups=None, run: str | None = None,
                 carry_on: bool = False, level: int = 0, max_pixels: float = FILE_PIXELS,
-                stamp: str | None = None) -> str:
+                stamp: str | None = None, ref=None, composite: bool = True,
+                ranges: dict | None = None, tints: dict | None = None) -> str:
     """Every kept well of a run at every kept timepoint, shading-corrected
     and stitched as one picture, in a NEW folder
     ``<dest_root>/<run folder's name>_processed_<YYYYmmdd_HHMM>``:
 
-    - ``<well>/<well>_t0001.tiff`` ...: all kept colours and z planes of the
-      well at that timepoint, an ImageJ hyperstack with each colour's look-up
-      table (OME BigTIFF with the colours when too large);
+    - ``1_stitched_flattened/<well>/<well>_t0001.tiff`` ...: all kept colours
+      and z planes of the well at that timepoint, an ImageJ hyperstack with
+      each colour's look-up table. The tiles are placed ONCE per well from
+      the overlaps of the reference colour ``ref`` (None: ``cat.stitch_ref``,
+      else automatic), the same places for every colour, plane and
+      timepoint, so the colours cannot shift against each other; each colour
+      is then flattened (its flat field), levelled and blended on its own;
+    - with ``composite`` (and two colours or more):
+      ``2_composite_slices/t0001/<well>[_z01].tiff``: each plane as ONE RGB
+      picture (transmitted light grey, fluorescence in its colour; a single
+      timepoint of a z-stack: ``z01/<well>.tiff``), black and white points
+      fixed per well for the whole run (``ranges``, else from the well's
+      first timepoint), and ``3_composite_timelapse/<well>_composite_
+      timelapse.tiff``: the middle kept plane over the timepoints (over the
+      planes for a single timepoint), reduced to ``TIMELAPSE_SIDE``;
     - ``shading/gain_<colour>.npy``: the flat fields that were divided out;
-    - ``processing.json``: the run it is from, the colours, the shading, what
-      was rejected, and every file with what went into it.
+    - ``processing.json``: the run it is from, the colours, the shading, the
+      reference colour, what was rejected, and every file with what went
+      into it.
 
     ``shading``: one flat field per colour for the whole run
     (``process_gain``), divided out of every tile before stitching; a colour
@@ -2856,19 +3007,28 @@ def process_run(cat: Catalogue, dest_root: str, channels=None, shading: bool = T
         raise ValueError('no channel is ticked')
     if not groups:
         raise ValueError('every well is rejected')
+    reference = stitch_ref_of(cat, ref)
+    composite = bool(composite) and len(channels) > 1
     settings = {'channels': list(channels), 'shading': bool(shading), 'level': int(level),
-                'rejected': sel.to_json()['rejected']}
+                'rejected': sel.to_json()['rejected'], 'stitch_reference': reference,
+                'composite': composite}
+    defaults = {'stitch_reference': 'auto', 'composite': False}
+    ranges_view = dict(ranges or {})        # (``ranges`` is the file's below)
     sources = _sources(cat)
     if carry_on:
         folder = dest_root
         doc = processed_info(folder)
         if doc is None or _norm(str(doc.get('source', ''))) != _norm(source):
             raise ValueError(f'{folder} is not a processed folder of this run')
-        other = [k for k, v in settings.items() if doc.get(k) != v]
+        other = [k for k, v in settings.items() if doc.get(k, defaults.get(k)) != v]
         if other:
             raise ValueError('that folder was made with other settings ('
                              + ', '.join(other) + '): choose a new folder')
         doc['complete'], doc['ended'] = False, None
+        doc['format'] = PROCESSED_FORMAT
+        doc.setdefault('composites', [])
+        doc.setdefault('timelapses', [])
+        doc.setdefault('composite_ranges', {})
     else:
         name = processed_name(os.path.basename(source.rstrip('\\/')) or 'run', stamp)
         folder = os.path.join(dest_root, name)
@@ -2880,13 +3040,20 @@ def process_run(cat: Catalogue, dest_root: str, channels=None, shading: bool = T
         doc = dict(format=PROCESSED_FORMAT, source=source, run=os.path.basename(source),
                    **settings)
         doc.update(started=time.strftime('%Y-%m-%d %H:%M:%S'), ended=None, complete=False,
-                   stitching='each well as one picture (seamless.py): tiles placed by '
-                             'their overlaps at the well\'s first kept timepoint, levelled '
-                             'and blended per colour',
-                   gains={}, files=[])
+                   stitching='each well as one picture (seamless.py): tiles placed ONCE '
+                             'by the overlaps of the reference colour ('
+                             + (reference if reference != 'auto' else 'automatic: up to '
+                                'three colours together, transmitted light first')
+                             + ') at the well\'s first kept timepoint, the same places for '
+                             'every colour, plane and timepoint; each colour then '
+                             'flattened, levelled and blended on its own',
+                   folders={'stitched': STITCHED_DIR, 'composite_slices': SLICES_DIR,
+                            'composite_timelapse': TIMELAPSE_DIR},
+                   gains={}, files=[], composites=[], timelapses=[], composite_ranges={})
     os.makedirs(folder, exist_ok=True)
     side = os.path.join(folder, PROCESSED_FILE)
-    mine = {str(f.get('file', '')).replace('\\', '/') for f in doc.get('files', ())}
+    mine = {str(f.get('file', '')).replace('\\', '/')
+            for key in ('files', 'composites', 'timelapses') for f in doc.get(key, ())}
 
     originals = data_folders(cat)
 
@@ -2935,8 +3102,8 @@ def process_run(cat: Catalogue, dest_root: str, channels=None, shading: bool = T
     for n, (g, t, t0, k, of) in enumerate(jobs):
         _check(cancel)
         gname = _clean(cat.groups[g].name)
-        rel = f'{gname}/{gname}_t{int(t) + 1:04d}.tiff'
-        path = os.path.join(folder, gname, f'{gname}_t{int(t) + 1:04d}.tiff')
+        rel = f'{STITCHED_DIR}/{gname}/{gname}_t{int(t) + 1:04d}.tiff'
+        path = os.path.join(folder, *rel.split('/'))
         if rel in mine and os.path.exists(path):
             continue                    # carried on: done already
         if status_cb is not None:
@@ -2946,7 +3113,8 @@ def process_run(cat: Catalogue, dest_root: str, channels=None, shading: bool = T
                       + left)
         guard(path)
         got = process_planes(cat, g, t, channels, gains, sel, level=level,
-                             max_pixels=max_pixels, anchor_t=t0, cancel=cancel)
+                             max_pixels=max_pixels, anchor_t=t0, cancel=cancel,
+                             ref=reference)
         if got is None:
             if status_cb is not None:
                 status_cb(f'{cat.groups[g].name} t{int(t) + 1}: not all tiles were taken; '
@@ -2963,17 +3131,44 @@ def process_run(cat: Catalogue, dest_root: str, channels=None, shading: bool = T
                             info='LumaViewPro processed: '
                                  + '; '.join(f'{c}: {got["how"][c]}' for c in have))
         _swap(tmp, path)
-        del planes
         doc['files'].append({'file': rel, 'well': g, 'timepoint': int(t) + 1,
                              'time_s': time_of(cat, t, g), 'colours': have,
                              'z_planes': [z + 1 for z in zlist], 'tiles_used': got['tiles'],
                              'um_per_px': got['um_per_px'],
                              'width': int(first.shape[1]), 'height': int(first.shape[0]),
                              'ranges': {c: [float(v) for v in ranges[c]] for c in have},
-                             'how': got['how']})
+                             'stitch_reference': reference, 'how': got['how']})
         mine.add(rel)
+        if composite and len(have) > 1:
+            fixed = doc['composite_ranges'].setdefault(g, {})
+            for c in have:
+                if c not in fixed:
+                    fixed[c] = [float(v) for v in ((ranges_view.get(c) if ranges_view
+                                                    else None) or ranges[c])]
+            for i, zi in enumerate(zlist):
+                _check(cancel)
+                crel = _slice_rel(gname, t, zi, of, len(zlist))
+                cpath = os.path.join(folder, *crel.split('/'))
+                guard(cpath)
+                rgb = composite_of({c: planes[(i, c)] for c in have},
+                                   {c: tuple(fixed[c]) for c in have}, tints)
+                write_rgb(cpath, rgb, got['um_per_px'])
+                doc['composites'].append({'file': crel, 'well': g, 'timepoint': int(t) + 1,
+                                          'z_plane': int(zi) + 1, 'colours': have,
+                                          'time_s': time_of(cat, t, g)})
+                mine.add(crel)
+                del rgb
+        del planes
         made += 1
         _write_json(side, doc)
+    if composite:
+        for g in groups:
+            _check(cancel)
+            done = _composite_timelapse(folder, cat, g, doc, guard, status_cb, cancel)
+            if done is not None:
+                doc['timelapses'] = [r for r in doc['timelapses'] if r.get('well') != g]
+                doc['timelapses'].append(done)
+                _write_json(side, doc)
     doc['ended'] = time.strftime('%Y-%m-%d %H:%M:%S')
     doc['complete'] = True
     _write_json(side, doc)
@@ -3035,7 +3230,7 @@ def video_path(dest: str, well: str, fps: float, fmt: str) -> str:
 def make_videos(cat: Catalogue, dest: str, wells, fmt: str = 'mp4', fps: float = 5.0, *,
                 channels=None, shading: bool = True, selection: Selection | None = None,
                 ranges: dict | None = None, tints: dict | None = None, z=None,
-                size='1080p', status_cb=None, cancel=None) -> list[dict]:
+                size='1080p', status_cb=None, cancel=None, ref=None) -> list[dict]:
     """One video per well in ``<dest>/videos/<well>_<fps>fps.<ext>``: the kept
     timepoints, the kept channels as a composite with fixed brightness
     (``ranges``; a colour without one: from the first frame), fitted to
@@ -3096,7 +3291,7 @@ def make_videos(cat: Catalogue, dest: str, wells, fmt: str = 'mp4', fps: float =
                 got = process_planes(cat, g, t, channels, gains if shading else None, sel,
                                      level=lvl, max_pixels=float(VIDEO_SIDE) ** 2,
                                      z='mid' if z is None else z, anchor_t=ts[0],
-                                     cancel=cancel)
+                                     cancel=cancel, ref=ref)
                 if got is None:
                     continue
                 mid = len(got['z']) // 2
@@ -4319,7 +4514,7 @@ def probe_text(d: dict | None, well: str = '', note: str = '') -> str:
     return '   |   '.join(parts)
 
 
-if __name__ == '__main__':      # python data_viewer.py <run folder> [--wells C4,C5] [--timepoints 1-3]
+if __name__ == '__main__':      # python data_viewer.py <run folder> [--wells C4,C5] [--timepoints 1-3] [--ref BF]
     import argparse
     ap = argparse.ArgumentParser(description='Stitch every well of a run as one picture '
                                  '(new files in <run>/stitched_seamless).')
@@ -4327,6 +4522,9 @@ if __name__ == '__main__':      # python data_viewer.py <run folder> [--wells C4
     ap.add_argument('--wells', default='')
     ap.add_argument('--timepoints', default='', help='e.g. 1-3 or 1,5,9 (counted from 1)')
     ap.add_argument('--out', default='')
+    ap.add_argument('--ref', default='auto',
+                    help='the colour whose overlaps place the tiles for every colour '
+                         '(e.g. BF, GREEN; default auto)')
     a = ap.parse_args()
     cat_ = open_folder(a.folder, status_cb=print)
     ts_ = None
@@ -4340,4 +4538,5 @@ if __name__ == '__main__':      # python data_viewer.py <run folder> [--wells C4
     sel_ = Selection.load(cat_.root)        # what was rejected in the viewer
     if not sel_.empty:
         print(sel_.summary())
-    restitch_run(cat_, wells_, ts_, out_dir=a.out or None, status_cb=print, selection=sel_)
+    restitch_run(cat_, wells_, ts_, out_dir=a.out or None, status_cb=print, selection=sel_,
+                 ref=a.ref)

@@ -3340,16 +3340,20 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                     self._set_status(f'Stitching {len(frames)} tiles of {ch} '
                                      f'as one picture...')
                     base = getattr(self, '_acq_seam_base', None)
-                    if base is None or len(base.xy) != len(frames):
-                        sets = [frames]
-                        for other in images.channels:
-                            if other != ch:
-                                fr = images.tiles_of(other)[1]
-                                if len(fr) == len(frames):
-                                    sets.append(fr)
-                        pos, matched, pairs = seamless.register(sets, origins)
+                    if base is None or len(base.xy) != len(frames) or \
+                            getattr(base, 'ref', None) != self.stitch_ref:
+                        # Placed ONCE for every colour, by the reference
+                        # colour's overlaps (Stitch on; 'auto': together).
+                        def load(c, n=len(frames)):
+                            fr = frames if c == ch else images.tiles_of(c)[1]
+                            return fr if len(fr) == n else None
+                        pos, matched, pairs, placed = \
+                            seamless.match_positions(
+                                list(images.channels), load, origins,
+                                self.stitch_ref)
                         base = seamless.Model(shape=(h, w), xy=pos,
                                               matched=matched, pairs=pairs)
+                        base.ref, base.placed = self.stitch_ref, placed
                         self._acq_seam_base = base
                     if base.pairs:
                         img, model = seamless.stitch(frames, origins,
@@ -4867,6 +4871,7 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
             'compose_on': bool(self.compose_on),
             'stitch_on': bool(self.stitch_on),
             'run_shading': self.run_shading,
+            'stitch_ref': self.stitch_ref,
             # What 'flatten' does (SHADING / FIELD FLATTENING): the shape,
             # the strength and the colours.
             'field_flatten': {k: v for k, v in self.flat_to_settings().items()
@@ -4986,6 +4991,8 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
             self.stitch_on = bool(d.get('stitch_on', False))
             if d.get('run_shading') in online_processing.SHADING_MODES:
                 self.run_shading = d['run_shading']
+            if d.get('stitch_ref') in list(acq.CHANNELS) + ['auto']:
+                self.stitch_ref = d['stitch_ref']
             # (A protocol from before it has none: the panel is left as it is.)
             self.flat_from_settings({'field_flatten': d.get('field_flatten')})
             self.positions_objective = (d.get('positions_objective')
@@ -6308,7 +6315,8 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                               use_channel_z_offsets=self.use_z_offsets_on,
                               total=total, stitch=stitch,
                               on_tile=self._mosaic_add,
-                              save_format=self.save_format)
+                              save_format=self.save_format,
+                              stitch_ref=self.stitch_ref)
             Clock.schedule_once(lambda dt: setattr(self, 'live_channel', 'OFF'), 0)
         self._bg(_job, busy_job=True)
 
@@ -7454,6 +7462,7 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                 proc = online_processing.OnlineProcessor(
                     base_dir, positions, channels,
                     compose=self.compose_on, stitch=self.stitch_on,
+                    stitch_ref=self.stitch_ref,
                     shading=run_shading, corrected_saver=corrected,
                     no_well_folder=self._no_well_folder(),
                     # Planes it has used are deleted at once (run_space:
@@ -8227,6 +8236,7 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
             'compose_on': bool(self.compose_on),
             'stitch_on': bool(self.stitch_on),
             'run_shading': self.run_shading,
+            'stitch_ref': self.stitch_ref,
             'live_design': self.live_to_settings(),
             'field_flatten': self.flat_to_settings(),
         }
@@ -8371,6 +8381,8 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
             self.stitch_on = bool(d.get('stitch_on', False))
             if d.get('run_shading') in online_processing.SHADING_MODES:
                 self.run_shading = d['run_shading']
+            if d.get('stitch_ref') in list(acq.CHANNELS) + ['auto']:
+                self.stitch_ref = d['stitch_ref']
             # Every launch starts with an empty plate: no selected wells,
             # positions, z-stack opt-outs or focus map from the last run.
             # (Instrument settings and the plate calibration are kept; a

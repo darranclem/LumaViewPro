@@ -32,6 +32,12 @@ def read_doc(folder):
         return json.load(f)
 
 
+def stitched_in(names):
+    """The stitched files (1_stitched_flattened/...), without that folder."""
+    pre = dv.STITCHED_DIR + '/'
+    return [n[len(pre):] for n in names if n.startswith(pre) and n.endswith('.tiff')]
+
+
 def files_in(folder):
     return sorted(os.path.relpath(os.path.join(r, n), folder).replace('\\', '/')
                   for r, _d, names in os.walk(folder) for n in names)
@@ -45,11 +51,11 @@ def test_a_run_is_processed_into_a_new_folder(tmp_path):
     out = dv.process_run(cat, str(dest), stamp='20261214_0900', status_cb=said.append)
     assert out == str(dest / 'protocol_20261211_120000_processed_20261214_0900')
     names = files_in(out)
-    assert [n for n in names if n.endswith('.tiff')] == [
+    assert stitched_in(names) == [
         f'{w}/{w}_t{t:04d}.tiff' for w in ('B2', 'C3') for t in (1, 2, 3)]
     assert dv.PROCESSED_FILE in names and not [n for n in names if n.endswith('.part')]
     # One file: every colour and plane of the well, each colour with its LUT.
-    with tifffile.TiffFile(os.path.join(out, 'B2', 'B2_t0002.tiff')) as tf:
+    with tifffile.TiffFile(os.path.join(out, dv.STITCHED_DIR, 'B2', 'B2_t0002.tiff')) as tf:
         data = tf.asarray()
         meta = tf.imagej_metadata
         assert tf.series[0].axes == 'ZCYX'
@@ -68,7 +74,7 @@ def test_a_run_is_processed_into_a_new_folder(tmp_path):
                                'colours': []}
     assert len(doc['files']) == 6
     rec = doc['files'][1]
-    assert rec['file'] == 'B2/B2_t0002.tiff' and rec['timepoint'] == 2 and rec['well'] == 'B2'
+    assert rec['file'] == dv.STITCHED_DIR + '/B2/B2_t0002.tiff' and rec['timepoint'] == 2 and rec['well'] == 'B2'
     assert rec['colours'] == ['BF', 'GREEN'] and rec['z_planes'] == [1, 2]
     assert rec['tiles_used'] == ['TA1', 'TA2', 'TB1', 'TB2'] and rec['time_s'] == 120.0
     # A flat field that was accepted is kept beside the files.
@@ -91,7 +97,7 @@ def test_shading_off_and_a_subset_of_channels_and_rejections(tmp_path):
     sel.set_z(0)
     sel.set_colour('BF')
     out = dv.process_run(cat, str(tmp_path / 'out'), shading=False, selection=sel)
-    assert [n for n in files_in(out) if n.endswith('.tiff')] == ['B2/B2_t0001.tiff',
+    assert stitched_in(files_in(out)) == ['B2/B2_t0001.tiff',
                                                                  'B2/B2_t0003.tiff']
     assert not os.path.exists(os.path.join(out, 'shading'))
     doc = read_doc(out)
@@ -101,7 +107,7 @@ def test_shading_off_and_a_subset_of_channels_and_rejections(tmp_path):
     rec = doc['files'][0]
     assert rec['colours'] == ['GREEN'] and rec['z_planes'] == [2]
     assert rec['tiles_used'] == ['TA1', 'TA2', 'TB1']
-    with tifffile.TiffFile(os.path.join(out, 'B2', 'B2_t0001.tiff')) as tf:
+    with tifffile.TiffFile(os.path.join(out, dv.STITCHED_DIR, 'B2', 'B2_t0001.tiff')) as tf:
         data = tf.asarray()
         lut = np.asarray(tf.imagej_metadata['LUTs']).reshape(-1, 3, 256)[0]
         assert lut[:, 255].tolist() == [0, 255, 0]
@@ -110,7 +116,7 @@ def test_shading_off_and_a_subset_of_channels_and_rejections(tmp_path):
     # Channels named by the caller, and timepoints.
     out2 = dv.process_run(cat, str(tmp_path / 'out'), ['BF'], False, timepoints=[2],
                           groups=['C3'], stamp='x')
-    assert [n for n in files_in(out2) if n.endswith('.tiff')] == ['C3/C3_t0003.tiff']
+    assert stitched_in(files_in(out2)) == ['C3/C3_t0003.tiff']
     assert snapshot(folder) == before
 
 
@@ -122,7 +128,7 @@ def test_the_processing_is_the_same_as_its_preview(tmp_path):
     got = dv.process_planes(cat, 'B2', 1, cat.colours, gains, sel, anchor_t=0)
     assert got['colours'] == ['BF', 'GREEN'] and got['tiles'] == ['TA1', 'TB1', 'TB2']
     out = dv.process_run(cat, str(tmp_path / 'out'), selection=sel)
-    data = tifffile.imread(os.path.join(out, 'B2', 'B2_t0002.tiff'))
+    data = tifffile.imread(os.path.join(out, dv.STITCHED_DIR, 'B2', 'B2_t0002.tiff'))
     assert np.array_equal(data[0], got['planes'][(0, 'BF')])
     assert np.array_equal(data[1], got['planes'][(0, 'GREEN')])
     # One flat field for the run: measured once, the same whatever is asked next.
@@ -144,7 +150,7 @@ def test_a_flat_field_that_is_refused_leaves_the_colour_as_stored(tmp_path, monk
     assert doc['gains']['BF'].startswith('not corrected') and len(doc['files']) == 2
     assert not os.path.exists(os.path.join(out, 'shading', 'gain_BF.npy'))
     plain = dv.process_planes(cat, 'B2', 0, ['BF'])
-    assert np.array_equal(tifffile.imread(os.path.join(out, 'B2', 'B2_t0001.tiff'))[0],
+    assert np.array_equal(tifffile.imread(os.path.join(out, dv.STITCHED_DIR, 'B2', 'B2_t0001.tiff'))[0],
                           plain['planes'][(0, 'BF')])
 
 
@@ -193,7 +199,7 @@ def test_a_job_cut_short_is_carried_on(tmp_path):
     out = str(tmp_path / 'out' / 'protocol_20261211_120000_processed_s')
     doc = read_doc(out)
     assert doc['complete'] is False and [f['file'] for f in doc['files']] == [
-        'B2/B2_t0001.tiff', 'B2/B2_t0002.tiff']
+        dv.STITCHED_DIR + '/B2/B2_t0001.tiff', dv.STITCHED_DIR + '/B2/B2_t0002.tiff']
     assert not [n for n in files_in(out) if n.endswith('.part')]
     assert dv.processed_info(out, cat) is not None
     assert dv.processed_info(str(tmp_path / 'out'), cat) is None
@@ -218,16 +224,16 @@ def test_a_job_cut_short_is_carried_on(tmp_path):
     other = dv.process_run(cat, str(tmp_path / 'out'), stamp='s', timepoints=[0])
     assert other == out + '_2'
     # A file that this processing did not make is never written over.
-    os.remove(os.path.join(other, 'C3', 'C3_t0001.tiff'))
+    os.remove(os.path.join(other, dv.STITCHED_DIR, 'C3', 'C3_t0001.tiff'))
     doc = read_doc(other)
     doc['files'] = [f for f in doc['files'] if f['well'] != 'C3']
     with open(os.path.join(other, dv.PROCESSED_FILE), 'w', encoding='utf-8') as f:
         json.dump(doc, f)
-    with open(os.path.join(other, 'C3', 'C3_t0001.tiff'), 'wb') as f:
+    with open(os.path.join(other, dv.STITCHED_DIR, 'C3', 'C3_t0001.tiff'), 'wb') as f:
         f.write(b'somebody else\'s file')
     with pytest.raises(ValueError, match='not written over'):
         dv.process_run(cat, other, timepoints=[0], carry_on=True)
-    with open(os.path.join(other, 'C3', 'C3_t0001.tiff'), 'rb') as f:
+    with open(os.path.join(other, dv.STITCHED_DIR, 'C3', 'C3_t0001.tiff'), 'rb') as f:
         assert f.read() == b'somebody else\'s file'
     assert snapshot(folder) == before
 
@@ -244,7 +250,7 @@ def test_videos_of_wells_from_a_processed_folder_and_stitched_on_the_way(tmp_pat
     frames = list(dv.processed_frames(out, 'B2', ['GREEN']))
     assert [f[0] for f in frames] == [0, 1, 3] and list(frames[0][1]) == ['GREEN']
     assert frames[0][3] == 60.0 and frames[0][2] == 2.0
-    data = tifffile.imread(os.path.join(out, 'B2', 'B2_t0001.tiff'))
+    data = tifffile.imread(os.path.join(out, dv.STITCHED_DIR, 'B2', 'B2_t0001.tiff'))
     assert np.array_equal(frames[0][1]['GREEN'], data[1, 1])    # the middle plane kept
     small = next(dv.processed_frames(out, 'B2', side=100))
     assert max(small[1]['BF'].shape) <= 150 and small[2] == 4.0
@@ -288,3 +294,78 @@ def test_the_display_tables_give_the_same_numbers():
     assert np.array_equal(dv.to_8bit(small, 100, 3000), dv.to_8bit(img, 100, 3000)[:50, :50])
     assert dv.eta_text(40) == 'about 40 s left' and dv.eta_text(1380) == 'about 23 min left'
     assert dv.eta_text(9000) == 'about 2.5 h left'
+
+
+def test_the_processed_folder_holds_stitched_then_composites_then_timelapses(tmp_path):
+    folder, cat = run_and_cat(tmp_path, timepoints=3, planes=2)
+    before = snapshot(folder)
+    out = dv.process_run(cat, str(tmp_path / 'out'), stamp='c',
+                         ranges={'BF': (500.0, 3000.0)})
+    names = files_in(out)
+    assert stitched_in(names) == [f'{w}/{w}_t{t:04d}.tiff' for w in ('B2', 'C3')
+                                  for t in (1, 2, 3)]
+    slices = sorted(n for n in names if n.startswith(dv.SLICES_DIR + '/'))
+    assert slices == sorted(f'{dv.SLICES_DIR}/t{t:04d}/{w}_z{z:02d}.tiff'
+                            for t in (1, 2, 3) for w in ('B2', 'C3') for z in (1, 2))
+    lapses = sorted(n for n in names if n.startswith(dv.TIMELAPSE_DIR + '/'))
+    assert lapses == [f'{dv.TIMELAPSE_DIR}/B2_composite_timelapse.tiff',
+                      f'{dv.TIMELAPSE_DIR}/C3_composite_timelapse.tiff']
+    # A composite slice: ONE RGB picture of the stitched, flattened colours.
+    stitched = tifffile.imread(os.path.join(out, dv.STITCHED_DIR, 'B2', 'B2_t0002.tiff'))
+    rgb = tifffile.imread(os.path.join(out, dv.SLICES_DIR, 't0002', 'B2_z02.tiff'))
+    assert rgb.dtype == np.uint8 and rgb.shape == stitched.shape[2:] + (3,)
+    doc = read_doc(out)
+    fixed = doc['composite_ranges']['B2']
+    assert fixed['BF'] == [500.0, 3000.0] and len(fixed['GREEN']) == 2
+    want = dv.composite({'BF': stitched[1, 0], 'GREEN': stitched[1, 1]},
+                        {c: tuple(v) for c, v in fixed.items()})
+    assert np.array_equal(rgb, want)
+    # The time-lapse: the middle kept plane at every timepoint, in order.
+    with tifffile.TiffFile(os.path.join(out, lapses[0])) as tf:
+        lapse = tf.asarray()
+        assert tf.imagej_metadata.get('frames') == 3
+    assert lapse.shape == (3,) + rgb.shape and lapse.dtype == np.uint8
+    mid = tifffile.imread(os.path.join(out, dv.SLICES_DIR, 't0003', 'B2_z02.tiff'))
+    assert np.array_equal(lapse[2], mid)
+    assert len(doc['composites']) == 12 and len(doc['timelapses']) == 2
+    rec = doc['timelapses'][0]
+    assert rec['axis'] == 'time' and rec['frames'] == 3 and rec['times_s'] == [60.0, 120.0, 180.0]
+    assert doc['folders'] == {'stitched': dv.STITCHED_DIR, 'composite_slices': dv.SLICES_DIR,
+                              'composite_timelapse': dv.TIMELAPSE_DIR}
+    assert snapshot(folder) == before
+    # One timepoint of a z-stack: a folder per plane, the stack as the series.
+    folder2 = make_run(tmp_path / 'data' / 'protocol_z', 'position', timepoints=1, planes=3)
+    out2 = dv.process_run(dv.open_folder(folder2), str(tmp_path / 'out'), stamp='z')
+    names2 = files_in(out2)
+    assert f'{dv.SLICES_DIR}/z01/B2.tiff' in names2 and f'{dv.SLICES_DIR}/z03/C3.tiff' in names2
+    assert f'{dv.TIMELAPSE_DIR}/B2_composite_zstack.tiff' in names2
+    # One colour: nothing to composite.
+    out3 = dv.process_run(cat, str(tmp_path / 'out'), ['GREEN'], stamp='g')
+    assert not [n for n in files_in(out3) if n.startswith((dv.SLICES_DIR, dv.TIMELAPSE_DIR))]
+
+
+@pytest.mark.parametrize('ref', ['BF', 'GREEN'])
+def test_any_channel_nominated_places_the_tiles_of_every_channel(tmp_path, ref):
+    folder, cat = run_and_cat(tmp_path, timepoints=2, planes=1)
+    out = dv.process_run(cat, str(tmp_path / 'out'), shading=False, ref=ref, stamp=ref)
+    doc = read_doc(out)
+    assert doc['stitch_reference'] == ref and ref in doc['stitching']
+    for rec in doc['files']:
+        assert rec['stitch_reference'] == ref
+        for c in rec['colours']:
+            # every colour says it was placed by the reference colour
+            assert f'positions matched on {ref}' in rec['how'][c] or \
+                f'{ref} (the reference)' in rec['how'][c], rec['how'][c]
+    # The places are the same for every colour: what the viewer shows and
+    # what the files hold.
+    cat.stitch_ref = ref
+    a = dv.well_mosaic(cat, 'B2', 'BF', 0, method='seamless', max_pixels=dv.FILE_PIXELS,
+                       level=0)
+    b = dv.well_mosaic(cat, 'B2', 'GREEN', 0, method='seamless', max_pixels=dv.FILE_PIXELS,
+                       level=0)
+    assert np.allclose(a.model.xy, b.model.xy) and a.image.shape == b.image.shape
+    assert a.matched_on == b.matched_on
+    # Carrying on with another reference is refused.
+    other = 'GREEN' if ref == 'BF' else 'BF'
+    with pytest.raises(ValueError, match='other settings'):
+        dv.process_run(cat, out, shading=False, ref=other, carry_on=True)

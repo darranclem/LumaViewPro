@@ -42,11 +42,16 @@ and z planes are rejected with the buttons under their sliders; the channel
 ticks leave a colour out of composites, re-stitched files and videos.
 
 Processing and videos (owner's wish, 2026-12-14: simple, per well, never in
-the run's own folder): PROCESS has "Shading correction" (one flat field per
-channel for the whole run), "Preview (this well, this timepoint)" (shown, not
-written) and "Process all wells, all timepoints..." (a folder is asked for;
-``data_viewer.process_run`` makes ``<run>_processed_<time>`` in it). VIDEO has
-a format, a speed, the well shown or every well, and "Make video(s)..."
+the run's own folder): PROCESS has "Stitch on" (owner's wish, 2026-12-14: the
+reference colour whose overlaps place the tiles for EVERY colour, so the
+colours cannot shift against each other; each colour is then flattened and
+levelled on its own; Auto = up to three colours together), "Shading
+correction" (one flat field per channel for the whole run), "Preview (this
+well, this timepoint)" (shown, not written) and "START processing (all
+wells, all timepoints)..." (a folder is asked for; ``data_viewer.process_run`` makes
+``<run>_processed_<time>`` in it: 1_stitched_flattened, 2_composite_slices,
+3_composite_timelapse). VIDEO has
+a format, a speed, the well shown or every well, and "START video(s)..."
 (``data_viewer.make_videos``: ``<folder>/videos/<well>_<fps>fps.<ext>``).
 
 Staying quick: a well's tiles are matched once (at its first kept timepoint)
@@ -106,6 +111,7 @@ MAX_SLICES = 600            # timepoint / z buttons in a row, at most
 VIDEO_SPEEDS = ('1', '2', '5', '10', '15', '25', '30')
 VIDEO_FORMATS = (('MP4', 'mp4'), ('AVI', 'avi'), ('GIF', 'gif'))
 WHAT_ONE, WHAT_ALL = 'the well shown', 'every well (one video each)'
+REF_AUTO = 'Auto (all channels)'
 OUT = (0.80, 0.26, 0.22, 1)     # what is rejected
 
 # Keys (SDL): the app's own handler jogs the stage on the arrows and moves
@@ -765,6 +771,7 @@ class DataViewer:
         self._colours: list = []
         self.max_proj = False
         self.shade_on = True            # PROCESS: one flat field per channel divided out
+        self.stitch_ref = 'auto'        # PROCESS: the colour the tiles are placed by
         self._last_out = ''             # the folder last processed into / videos went to
         self._seen: set = set()         # wells already shown stitched (no quick view first)
         self._cache_lock = threading.Lock()
@@ -1019,15 +1026,35 @@ class DataViewer:
         box.add_widget(_row(_button('All tiles back', self.tiles_back),
                             _button('Clear all rejections', self.clear_rejections)))
 
-        box.add_widget(_label('PROCESS (new files, in a folder you choose)', dim=False))
+        sv = ScrollView(do_scroll_x=False, bar_width=dp(6), size_hint_y=1)
+        sv.add_widget(box)
+
+        # PROCESS and VIDEO: always on screen under the controls above (they
+        # scroll; these buttons never go out of sight).
+        act = BoxLayout(orientation='vertical', size_hint_y=None, spacing=dp(4),
+                        padding=(0, dp(6), dp(8), 0))
+        act.bind(minimum_height=act.setter('height'))
+        with act.canvas.before:
+            Color(*PANEL2)
+            line = Rectangle(pos=act.pos, size=(act.width, dp(2)))
+        act.bind(pos=lambda w, v: setattr(line, 'pos', (v[0], v[1] + w.height - dp(2))),
+                 size=lambda w, v: (setattr(line, 'size', (v[0], dp(2))),
+                                    setattr(line, 'pos', (w.x, w.y + v[1] - dp(2)))))
+        act.add_widget(_label('PROCESS (new files, in a folder you choose)', dim=False))
         self.chan_label = _label('', wrap=True)
-        box.add_widget(self.chan_label)
+        act.add_widget(self.chan_label)
+        self.ref_spinner = _spinner([REF_AUTO], REF_AUTO, self._ref_picked)
+        act.add_widget(_row(_label('Stitch on', height=28, size_hint_x=None, width=dp(62)),
+                            self.ref_spinner))
+        act.add_widget(_label('(places every channel\'s tiles; each then flattened)'))
         self.shade_btn = _toggle('Shading correction', lambda b: self._shade(b.state == 'down'),
                                  state='down')
-        box.add_widget(self.shade_btn)
-        box.add_widget(_row(_button('Preview (this well, this timepoint)', self.preview)))
-        box.add_widget(_row(_button('Process all wells, all timepoints...', self.process_all,
-                                    accent=True)))
+        act.add_widget(self.shade_btn)
+        act.add_widget(_row(_button('Preview (this well, this timepoint)', self.preview)))
+        act.add_widget(_row(_button('START processing (all wells, all timepoints)...',
+                                    self.process_all, accent=True, height=dp(36)),
+                            height=36))
+        box = act
 
         box.add_widget(_label('VIDEO (one per well, the timepoints kept)', dim=False))
         names = [n for n, f in VIDEO_FORMATS if f in vt.offered()] or ['-']
@@ -1041,16 +1068,17 @@ class DataViewer:
         self.what_spinner = _spinner([WHAT_ONE, WHAT_ALL], WHAT_ONE)
         box.add_widget(_row(_label('What', height=28, size_hint_x=None, width=dp(44)),
                             self.what_spinner))
-        box.add_widget(_row(_button('Make video(s)...', self.make_videos, accent=True)))
+        box.add_widget(_row(_button('START video(s)...', self.make_videos, accent=True)))
 
         box.add_widget(_row(_button('Export view PNG', lambda: self.export('png')),
                             _button('Open output folder', self.open_output)))
         box.add_widget(_row(_button('Stop job', self.stop_job)))
         self.job_label = _label('', wrap=True)
         box.add_widget(self.job_label)
-        sv = ScrollView(do_scroll_x=False, bar_width=dp(6), size_hint_x=None, width=dp(262))
-        sv.add_widget(box)
-        return sv
+        col = BoxLayout(orientation='vertical', size_hint_x=None, width=dp(262), spacing=dp(2))
+        col.add_widget(sv)
+        col.add_widget(act)
+        return col
 
     # ------------------------------------------------------------ status
 
@@ -1243,6 +1271,13 @@ class DataViewer:
             self._chan_btns[c] = b
             self.comp_row.add_widget(b)
         self.comp_row.height = dp(30) * max((len(colours) + 2) // 3, 1)
+        # (the reference channel stays when the new data has it)
+        self.ref_spinner.values = [REF_AUTO] + colours
+        if self.stitch_ref not in colours:
+            self.stitch_ref = 'auto'
+        self.ref_spinner.text = REF_AUTO if self.stitch_ref == 'auto' else self.stitch_ref
+        if self.cat is not None:
+            self.cat.stitch_ref = self.stitch_ref
         self.n_t, self.n_z = max(int(n_t), 1), max(int(n_z), 1)
         self.t_index = min(max(int(t), 0), self.n_t - 1)
         self.t_slider.max = max(self.n_t - 1, 1)
@@ -1774,6 +1809,19 @@ class DataViewer:
         if self.mode == 'preview':
             self.request(keep_view=True)
 
+    def _ref_picked(self, text):
+        """The reference channel chosen: the wells are placed again by it."""
+        self.stitch_ref = 'auto' if text in ('', REF_AUTO) else text
+        if self.cat is not None:
+            self.cat.stitch_ref = self.stitch_ref
+        if self._quiet:
+            return
+        if self.mode in ('well', 'preview'):
+            self.say('Placing the tiles by '
+                     + ('the automatic choice' if self.stitch_ref == 'auto'
+                        else self.stitch_ref) + '...')
+            self.request(keep_view=True)
+
     def _process_groups(self) -> list[str]:
         """The wells of the run shown (what "all wells" means)."""
         if self.cat is None:
@@ -1782,7 +1830,7 @@ class DataViewer:
         return [g for g in in_run if self.cat.groups[g].is_well] or in_run
 
     def preview(self):
-        """The well shown at the timepoint shown, made as "Process all wells"
+        """The well shown at the timepoint shown, made as "START processing"
         would make it (the same flat fields, rejections and channels), and
         shown: nothing is written. Back returns to the well."""
         if self.cat is None or self.picture is not None or self.group not in self.cat.groups:
@@ -1925,7 +1973,8 @@ class DataViewer:
                'product': self.product, 'colours': [c for c in colours if c], 't': t,
                'z': z, 'level': self.level, 'method': self.method,
                'shading': self.shading, 'run': self.run_label, 'pic': pic, 'plevel': 0,
-               'sel': sel, 'anchor': anchor, 'wells': wells, 'shade': self.shade_on}
+               'sel': sel, 'anchor': anchor, 'wells': wells, 'shade': self.shade_on,
+               'ref': self.stitch_ref}
         if pic is not None:
             lvl = pic.auto_level(VIEW_SIDE) if self.level == 'auto' else int(self.level)
             while max(pic.shape) // (2 ** lvl) > SHOW_SIDE:
@@ -1947,7 +1996,8 @@ class DataViewer:
         return (prm['mode'], prm['group'], prm['site'] if prm['mode'] == 'image' else '',
                 '', colour, prm['t'], prm['z'],
                 prm['level'], prm['method'] if prm['mode'] == 'well' else '', prm['shading'],
-                prm['run'] if prm['mode'] == 'plate' else '', out)
+                prm['run'] if prm['mode'] == 'plate' else '', out,
+                prm.get('ref', 'auto') if prm['mode'] in ('well', 'preview') else '')
 
     def _remember(self, key, value):
         with self._cache_lock:
@@ -2015,7 +2065,7 @@ class DataViewer:
                                method=prm['method'], shading=prm['shading'],
                                max_pixels=VIEW_SIDE * VIEW_SIDE, status_cb=self.say,
                                exclude=(prm.get('sel') or dv.Selection()).tiles_of(prm['group']),
-                               anchor=prm.get('anchor'))
+                               anchor=prm.get('anchor'), ref=prm.get('ref'))
             got = (m, m.image)
         elif mode == 'preview':
             # As process_run makes it: the run's flat field of this colour
@@ -2030,7 +2080,8 @@ class DataViewer:
             m = dv.well_mosaic(cat, prm['group'], colour, prm['t'], prm['z'], level,
                                method='seamless', shading='none' if gain is None else gain,
                                max_pixels=VIEW_SIDE * VIEW_SIDE, status_cb=self.say,
-                               exclude=sel.tiles_of(prm['group']), anchor=prm.get('anchor'))
+                               exclude=sel.tiles_of(prm['group']), anchor=prm.get('anchor'),
+                               ref=prm.get('ref'))
             got = (m, m.image)
         else:
             img = dv.position_image(cat, prm['group'], prm['site'], colour, prm['t'], prm['z'],
@@ -2653,17 +2704,25 @@ class DataViewer:
         label = self.run_label
         run = dv.run_of_groups(cat, groups, label)
         shade = self.shade_on
+        ref = self.stitch_ref
+        ranges = {c: v for c, v in self.ranges.items() if c in channels}
 
         def go(dest, carry):
             def fn(cancel):
                 folder = dv.process_run(cat, dest, channels, shade, sel,
                                         status_cb=self.say_job, cancel=cancel,
-                                        groups=groups, run=label, carry_on=carry)
+                                        groups=groups, run=label, carry_on=carry,
+                                        ref=ref, ranges=ranges)
                 self._last_out = folder
                 doc = dv.processed_info(folder) or {}
                 left = [f'{c}: {w}' for c, w in (doc.get('gains') or {}).items()
                         if str(w).startswith(('not corrected', 'no '))]
-                return (f"Processed: {len(doc.get('files', ()))} files in {folder}"
+                n_c, n_v = len(doc.get('composites', ())), len(doc.get('timelapses', ()))
+                return (f"Processed: {len(doc.get('files', ()))} stitched files"
+                        + (f", {n_c} composite slices, {n_v} composite time-lapses"
+                           if n_c else '')
+                        + f" in {folder} (placed by "
+                        + ('the automatic choice' if ref == 'auto' else ref) + ')'
                         + ('.  Shading ' + '; '.join(left) if left else ''))
             self._run_job('Processing', fn)
 
@@ -2681,8 +2740,9 @@ class DataViewer:
             box.add_widget(_label(
                 f"{dest}\nholds {len(doc.get('files', ()))} processed files"
                 + ('' if doc.get('complete') else ' (it was not finished)')
-                + '. Carry on there (what is finished is left; the channels, shading and '
-                'rejections must be the same), or make a new folder beside it?',
+                + '. Carry on there (what is finished is left; the channels, reference '
+                'channel, shading and rejections must be the same), or make a new folder '
+                'beside it?',
                 dim=False, wrap=True))
             box.add_widget(Widget())
 
@@ -2733,6 +2793,7 @@ class DataViewer:
         ranges = {c: v for c, v in self.ranges.items() if c in channels}
         z = int(self.z) if self.n_z > 1 else None
         shade = self.shade_on
+        ref = self.stitch_ref
 
         def chosen(dest):
             try:
@@ -2744,7 +2805,7 @@ class DataViewer:
             def fn(cancel):
                 done = dv.make_videos(cat, dest, wells, fmt, fps, channels=channels,
                                       shading=shade, selection=sel, ranges=ranges, z=z,
-                                      status_cb=self.say_job, cancel=cancel)
+                                      status_cb=self.say_job, cancel=cancel, ref=ref)
                 self._last_out = os.path.join(dest, dv.VIDEO_DIR)
                 if not done:
                     return 'No video was made'

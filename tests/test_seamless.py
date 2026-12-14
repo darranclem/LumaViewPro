@@ -171,3 +171,62 @@ def test_a_single_plane_is_written_with_its_colours_look_up_table(tmp_path):
     well_file.write_plane(str(tmp_path / 'view.tiff'), rgb)  # colour picture: plain
     assert tifffile.imread(str(tmp_path / 'view.tiff')).shape == (8, 8, 3)
     assert well_file.ome_color('GREEN') == 16711935 and well_file.ome_color('BF') == -1
+
+
+def spots(h, w, n=900, seed=5):
+    """Fluorescence-like: sparse bright spots on a dark field."""
+    import cv2
+    rng = np.random.default_rng(seed)
+    img = np.zeros((h, w), np.float32)
+    ys, xs = rng.integers(0, h, n), rng.integers(0, w, n)
+    img[ys, xs] = rng.uniform(0.5, 1.0, n)
+    img = cv2.GaussianBlur(img, (0, 0), 1.8)
+    return 80.0 + 3000.0 * img / img.max()
+
+
+JITTER = np.array([(0, 0), (5, -3), (-4, 2), (3, 6), (0, 0), (-6, -5),
+                   (2, 2), (-3, 4), (6, -1)])
+
+
+@pytest.mark.parametrize('ref', ['BF', 'GREEN', 'auto'])
+def test_any_reference_colour_places_every_colour_the_same(picture, ref):
+    h, w = picture.shape
+    bf, xy = cut(picture, jitter=JITTER)
+    green, _ = cut(spots(h, w), jitter=JITTER)
+    by = {'BF': bf, 'GREEN': green}
+    pos, matched, pairs, words = seamless.match_positions(['BF', 'GREEN'], by.get, xy, ref)
+    assert matched >= 8 and pairs >= 12, words
+    assert (f'matched on {ref}' in words) if ref != 'auto' else ('BF + GREEN' in words)
+    true = xy + JITTER
+    err = (pos - pos.mean(0)) - (true - true.mean(0))
+    assert np.abs(err).max() < 1.0, (ref, err)
+    # Every colour stitched at those places: no shift between the colours,
+    # each levelled on its own.
+    base = seamless.Model(shape=(TH, TW), xy=pos, matched=matched, pairs=pairs)
+    ib, mb = seamless.stitch(bf, xy, positions_from=base)
+    ig, mg = seamless.stitch(green, xy, positions_from=base)
+    assert ib.shape == ig.shape and np.allclose(mb.xy, mg.xy)
+    assert np.allclose(mb.xy, pos)
+
+
+def test_a_reference_with_nothing_to_match_falls_back_and_says_so(picture):
+    rng = np.random.default_rng(9)
+    bf, xy = cut(picture, jitter=JITTER)
+    flat = [np.full((TH, TW), 300, np.uint16) for _ in bf]      # nothing in it
+    noise = [(200 + rng.normal(0, 20, (TH, TW))).astype(np.uint16) for _ in bf]
+    by = {'BF': bf, 'RED': flat, 'BLUE': noise}
+    true = xy + JITTER
+    for ref in ('RED', 'BLUE'):
+        pos, matched, pairs, words = seamless.match_positions(['BF', ref], by.get, xy, ref)
+        assert f'{ref} (the reference) matched' in words and 'matched on BF' in words, words
+        err = (pos - pos.mean(0)) - (true - true.mean(0))
+        assert np.abs(err).max() < 1.0
+    # A colour that was not taken, and one missing tiles.
+    pos, _m, _p, words = seamless.match_positions(['BF'], by.get, xy, 'GREEN')
+    assert 'GREEN (the reference) was not taken here' in words and 'matched on BF' in words
+    short = {'BF': bf, 'RED': bf[:-1]}
+    pos, _m, _p, words = seamless.match_positions(['BF', 'RED'], short.get, xy, 'RED')
+    assert 'not in every tile' in words
+    # Nothing at all to match on: the stage's places.
+    pos, matched, _p, words = seamless.match_positions(['RED'], {'RED': None}.get, xy, 'RED')
+    assert matched == 0 and np.allclose(pos, xy) and 'placed by the stage' in words

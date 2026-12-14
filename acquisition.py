@@ -2042,12 +2042,14 @@ def overview_rgb(planes: dict[str, np.ndarray],
 
 
 def stitch_seamless(tiles_by_channel: dict, positions, um_per_px: float,
-                    status_cb=None):
+                    status_cb=None, ref: str = 'auto'):
     """({channel: mosaic}, [what was done, in words]) of a tile scan as ONE
-    picture per colour (seamless.py): the tile positions from the overlaps
-    of all colours together (so the colours lie on one another), each
-    colour's tiles levelled to their neighbours, blended. Raises when the
-    tiles do not overlap."""
+    picture per colour (seamless.py): the tile positions ONCE, from the
+    overlaps of the reference colour ``ref`` ('auto': all colours together;
+    ``seamless.match_positions``), the same for every colour so the colours
+    lie on one another; then each colour's tiles levelled to their
+    neighbours on their own, blended. Raises when the tiles do not
+    overlap."""
     import seamless
     chans = list(tiles_by_channel)
     xs = [p[0] for p in positions]
@@ -2057,12 +2059,14 @@ def stitch_seamless(tiles_by_channel: dict, positions, um_per_px: float,
     sets = [[np.asarray(t) for t in tiles_by_channel[ch]] for ch in chans]
     if any(t.ndim != 2 for s in sets for t in s):
         raise ValueError('colour pictures')
-    pos, matched, pairs = seamless.register(sets, xy)
+    by = dict(zip(chans, sets))
+    pos, matched, pairs, placed = seamless.match_positions(chans, by.get, xy,
+                                                           ref)
     if not pairs:
         raise ValueError('the tiles do not overlap')
     base = seamless.Model(shape=sets[0][0].shape, xy=pos, matched=matched,
                           pairs=pairs)
-    out, said = {}, []
+    out, said = {}, [placed]
     for ch, tiles in zip(chans, sets):
         if status_cb is not None:
             status_cb(f'Stitching {ch} as one picture ({len(tiles)} tiles)...')
@@ -2155,7 +2159,8 @@ def run_tile_scan(hw: ScopeHW,
                   use_channel_z_offsets: bool = True,
                   total: int | None = None,
                   on_tile=None,
-                  save_format: str = 'single') -> dict[str, str]:
+                  save_format: str = 'single',
+                  stitch_ref: str = 'auto') -> dict[str, str]:
     """Acquire every enabled channel at each tile position, then stitch.
 
     ``save_format`` other than 'single' (see ``well_file.SAVE_FORMATS``):
@@ -2287,7 +2292,7 @@ def run_tile_scan(hw: ScopeHW,
             try:
                 mosaics, said = stitch_seamless(
                     {ch: collected[ch] for ch in full}, used_positions,
-                    um_per_px, status_cb=_status)
+                    um_per_px, status_cb=_status, ref=stitch_ref)
                 quark_note = ' | ' + ' | '.join(said) if said else ''
             except Exception as e:
                 mosaics = {}

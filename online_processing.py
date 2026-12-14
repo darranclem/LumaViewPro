@@ -419,7 +419,8 @@ class OnlineProcessor:
                  max_stitch_pixels: float = MAX_STITCH_PIXELS,
                  shading: str = 'off', flat_field=None, apply_gain=None,
                  corrected_saver=None, no_well_folder: str = 'positions',
-                 seamless: bool = True, release_cb=None):
+                 seamless: bool = True, release_cb=None,
+                 stitch_ref: str = 'auto'):
         if shading not in SHADING_MODES:
             raise ValueError(f'shading must be one of {SHADING_MODES}')
         self.base_dir = base_dir
@@ -443,6 +444,10 @@ class OnlineProcessor:
         # overlaps, each tile's brightness levelled to its neighbours',
         # blended); off: tiles pasted at their stage positions.
         self.seamless = bool(seamless)
+        # The colour whose overlaps place a well's tiles for EVERY colour
+        # ('auto': up to three together, transmitted light first;
+        # seamless.match_positions), so the colours cannot shift.
+        self.stitch_ref = str(stitch_ref or 'auto')
         self.groups = stitch_groups(self.positions) if self.stitch else {}
         self._group_of = {i: k for k, idx in self.groups.items() for i in idx}
         self._pending: dict[tuple, dict[int, dict]] = {}
@@ -961,18 +966,20 @@ class OnlineProcessor:
             return [shrink(self._read(plane_path(got[i][ch], z), ch), factor)
                     for i in members]
 
-        # As one picture: the tile positions from the overlaps of all
-        # colours' middle planes, then each colour's own levelling (from
-        # its middle plane, used for all its planes).
+        # As one picture: the tile positions ONCE, from the overlaps of the
+        # reference colour's middle plane (self.stitch_ref; 'auto': all
+        # colours together), the same for every colour and plane; then each
+        # colour's own levelling (from its middle plane, used for all its
+        # planes).
         models: dict = {}
         how = 'by stage position'
         if self.seamless and len(members) > 1:
             try:
                 import seamless as sm
                 mid_tiles = {ch: tiles_of(ch, mid) for ch in chans}
-                pos, matched, pairs = sm.register(
-                    [mid_tiles[ch] for ch in chans],
-                    np.asarray(offsets, dtype=np.float64))
+                pos, matched, pairs, placed = sm.match_positions(
+                    chans, mid_tiles.get,
+                    np.asarray(offsets, dtype=np.float64), self.stitch_ref)
                 for ch in chans:
                     models[ch] = sm.solve(mid_tiles[ch], pos,
                                           do_register=False)
@@ -984,8 +991,8 @@ class OnlineProcessor:
                             [t[::8, ::8].ravel()
                              for t in mid_tiles[ch]]).reshape(1, -1))
                 del mid_tiles
-                how = ('as one picture (tiles matched on their overlaps, '
-                       'each tile levelled to its neighbours, blended): '
+                how = ('as one picture (' + placed + '; each colour '
+                       'levelled to its neighbours on its own, blended): '
                        + '; '.join(f'{ch}: {models[ch].summary()}'
                                    for ch in chans))
             except Exception as e:     # never lose the stitch to it

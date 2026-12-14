@@ -116,7 +116,7 @@ def test_stitched_as_one_picture_without_the_rejected_tile(tmp_path):
         assert 'as one picture' in m.how
         # The positions matched for four tiles are not used for three.
         keys = list(cat.__dict__['_seamless_xy'])
-        assert len({k[-1] for k in keys}) == 2
+        assert len({k[-2] for k in keys}) == 2      # (the sites; last: the reference)
     # Anchored on another timepoint: the same canvas.
     a = dv.well_mosaic(cat, 'B2', 'BF', 1, level=0, method='seamless', anchor=(0, None))
     assert a.image.shape == full.image.shape

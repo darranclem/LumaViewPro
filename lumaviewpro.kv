@@ -1412,6 +1412,18 @@ LumaViewProMainLayout:
                             SmallInput:
                                 id: tile_overlap_input
                                 text: '10'
+                        FieldRow:
+                            PanelLabel:
+                                text: 'Stitch on'
+                                size_hint_x: 0.55
+                            DarkSpinner:
+                                text: app.stitch_ref_label(app.stitch_ref)
+                                values: app.stitch_ref_labels
+                                on_text: app.set_stitch_ref(self.text)
+                        PanelLabel:
+                            text: 'Tiles placed by this channel, the same for every channel (scans, START, runs)'
+                            font_size: '9sp'
+                            height: '13dp'
                         PanelLabel:
                             text: 'Spiral runs until stopped or the stage edge'
                         FieldRow:
@@ -1572,6 +1584,15 @@ LumaViewProMainLayout:
                                 values: app.shading_labels
                                 background_color: ACCENT if app.run_shading != 'off' else PANEL2
                                 on_text: app.set_run_shading(self.text)
+                        FieldRow:
+                            disabled: not app.stitch_on
+                            PanelLabel:
+                                text: 'Stitch on (reference)'
+                                size_hint_x: 0.7
+                            DarkSpinner:
+                                text: app.stitch_ref_label(app.stitch_ref)
+                                values: app.stitch_ref_labels
+                                on_text: app.set_stitch_ref(self.text)
                         FlatButton:
                             text: 'Save as: ' + app.save_format_label(app.save_format)
                             on_press: app.cycle_save_format()
@@ -2705,6 +2726,15 @@ LumaViewProMainLayout:
                                                 values: app.shading_labels
                                                 background_color: ACCENT if app.run_shading != 'off' else PANEL2
                                                 on_text: app.set_run_shading(self.text)
+                                        FieldRow:
+                                            disabled: not app.stitch_on
+                                            PanelLabel:
+                                                text: 'Stitch on: the reference channel whose overlaps place the tiles of every channel'
+                                                size_hint_x: 2.2
+                                            DarkSpinner:
+                                                text: app.stitch_ref_label(app.stitch_ref)
+                                                values: app.stitch_ref_labels
+                                                on_text: app.set_stitch_ref(self.text)
                                         PanelLabel:
                                             text: 'Where the images go'
                                             bold: True

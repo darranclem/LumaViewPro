@@ -225,6 +225,69 @@ def register(tiles, xy, max_shift: float | None = None,
     return out, len(found), len(pairs)
 
 
+
+TRANSMITTED = ('BF', 'PC', 'DF')
+AUTO = 'auto'
+REF_MIN_SHARE = 0.25    # a reference matching fewer overlaps is not trusted
+
+
+def auto_order(colours) -> list:
+    """The colours to match on when none is nominated: transmitted light
+    first (most structure), then the others, at most three."""
+    return sorted(colours, key=lambda c: (str(c).upper() not in TRANSMITTED,
+                                          str(c)))[:3]
+
+
+def match_positions(colours, load, xy, ref=AUTO, cancel=None):
+    """The tile positions of a well matched ONCE, to be used for every colour
+    (so the colours cannot shift against each other): (xy, matched, pairs,
+    words).
+
+    ``ref``: the reference colour nominated by the user; its tiles alone are
+    matched on their overlaps. When it was not taken, or none of its
+    overlaps can be matched (too little in the picture), the automatic
+    choice is used instead and the words say so; so it is when it matches
+    under a quarter of the overlaps (``REF_MIN_SHARE``: a channel with
+    little in it gives chance matches, which would move tiles). ``ref``
+    'auto' / None: the
+    overlaps of up to three colours together, transmitted light first, the
+    best match of any colour counting. ``load(colour)``: that colour's tiles
+    (a list in the order of ``xy``) or None when they are not all there."""
+    xy = np.asarray(xy, np.float64)
+    colours = list(colours)
+    note = ''
+    if ref and ref != AUTO:
+        if ref in colours:
+            tiles = load(ref)
+            if tiles is not None and len(tiles) == len(xy):
+                pos, matched, pairs = register([list(tiles)], xy,
+                                               cancel=cancel)
+                if not pairs or matched >= max(1.0, REF_MIN_SHARE * pairs):
+                    return (pos, matched, pairs,
+                            f'positions matched on {ref} ({matched} of '
+                            f'{pairs} overlaps), used for every colour')
+                note = (f'{ref} (the reference) matched none of the '
+                        f'{pairs} overlaps; ' if not matched else
+                        f'{ref} (the reference) matched only {matched} of '
+                        f'the {pairs} overlaps, too few to trust; ')
+            else:
+                note = f'{ref} (the reference) is not in every tile; '
+        else:
+            note = f'{ref} (the reference) was not taken here; '
+    use, sets = [], []
+    for c in auto_order(colours):
+        tiles = load(c)
+        if tiles is not None and len(tiles) == len(xy):
+            use.append(c)
+            sets.append(list(tiles))
+    if not sets:
+        return xy.copy(), 0, 0, \
+            note + 'no colour to match on: placed by the stage'
+    pos, matched, pairs = register(sets, xy, cancel=cancel)
+    return (pos, matched, pairs,
+            note + f'positions matched on {" + ".join(use)} ({matched} of '
+            f'{pairs} overlaps), used for every colour')
+
 def _samples(tiles, xy, shape, floor, top, block=BLOCK, sat=None):
     """For every overlap, block means of both tiles where both are usable:
     [(i, j, ui, vi, uj, vj, log(a_j / a_i), weight)] as arrays."""
