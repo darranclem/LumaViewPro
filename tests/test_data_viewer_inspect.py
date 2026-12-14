@@ -166,7 +166,9 @@ def test_an_ome_tiff_of_another_program_gives_its_names_and_planes(tmp_path):
     assert pic is not None and pic.kind == 'OME-TIFF'
     assert pic.channels == ['DAPI', 'GREEN'] and pic.n_t == 2 and pic.n_z == 1
     assert pic.um_per_px == pytest.approx(0.65)
-    assert 'DAPI' in pic.tints and 'GREEN' not in pic.tints       # GREEN is the app's own
+    # Both colours follow from their names (DAPI is blue light), not the file.
+    assert 'DAPI' not in pic.tints and 'GREEN' not in pic.tints
+    assert dv.tint_of('DAPI') == (0.0, 0.0, 1.0) and dv.tint_of('GREEN') == (0.0, 1.0, 0.0)
     assert np.array_equal(pic.read('GREEN', 1), data[1, 1])
     info = pic.info(1)
     assert info['colours']['DAPI']['exposure_ms'] == pytest.approx(50.0)

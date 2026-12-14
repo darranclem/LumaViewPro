@@ -68,12 +68,10 @@ except Exception:                                   # pragma: no cover
     tifffile = None
 
 TRANSMITTED = ('BF', 'PC', 'DF')
-# Display colours, the same as the live view.
-# In the files' look-up tables: grey, pure green, red, blue
-# (well_file.CHANNEL_RGB). In rendered pictures and videos blue is drawn a
-# little lighter so it shows on black.
-from well_file import CHANNEL_RGB as FILE_RGB, DISPLAY_RGB as CHANNEL_RGB, \
-    ome_color
+# Colours by the channel's name (well_file.rgb_of), the same in the files'
+# look-up tables, rendered pictures, videos and on screen: grey for BF, PC,
+# DF; pure blue, green, red.
+from well_file import ome_color, rgb_of
 
 # A stitched plane larger than this is made at reduced resolution (the
 # raw tiles keep full resolution).
@@ -228,11 +226,11 @@ def render_rgb(planes: dict[str, np.ndarray],
         small = cv2.resize(img, (w, h), interpolation=cv2.INTER_AREA)
         lo, hi = ranges[ch]
         norm = np.clip((small.astype(np.float32) - lo) / (hi - lo), 0.0, 1.0)
-        if ch in TRANSMITTED:
+        if ch in TRANSMITTED or rgb_of(ch) == (1.0, 1.0, 1.0):
             grey.append(norm)
         else:
             has_colour = True
-            for k, t in enumerate(CHANNEL_RGB.get(ch, (1.0, 1.0, 1.0))):
+            for k, t in enumerate(rgb_of(ch)):
                 if t:
                     colour[..., k] += norm * t
     if grey:
@@ -372,7 +370,7 @@ def write_hyperstack(path: str, planes, n_z: int, channels: list[str],
     else:
         meta = {'axes': 'ZCYX', 'unit': 'um',
                 'mode': 'composite' if n_c > 1 else 'grayscale',
-                'LUTs': [_lut(FILE_RGB.get(ch, (1.0, 1.0, 1.0)))
+                'LUTs': [_lut(rgb_of(ch))
                          for ch in channels],
                 'Labels': [f'{ch} Z{z + 1:03d}' for z in range(n_z)
                            for ch in channels]}

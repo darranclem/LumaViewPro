@@ -393,7 +393,7 @@ def test_display_scaling_tints_and_composites():
     assert g.flat[350] == 128
     rgb = dv.colourize(img, 0, 999, dv.tint_of('GREEN'))
     assert rgb.shape == (20, 50, 3) and rgb[..., 0].max() == 0 and rgb[..., 1].max() == 255
-    assert dv.tint_of('BLUE') == (0.2, 0.45, 1.0)     # blue, not cyan
+    assert dv.tint_of('BLUE') == (0.0, 0.0, 1.0)      # pure blue, as in the files
     assert set(dv.CHANNELS) <= set(dv.TINTS)
     bf = np.full((20, 50), 500, np.uint16)
     red = np.zeros((22, 60), np.uint16)
@@ -465,3 +465,48 @@ def test_a_cancelled_job_stops(tmp_path):
     stop.set()
     with pytest.raises(dv.Cancelled):
         dv.stitch_to_files(cat, 'BF', cancel=stop)
+
+
+def test_every_channel_has_the_colour_its_name_says(tmp_path):
+    """Owner's rule (2026-12-14): brightfield, phase contrast and darkfield
+    grey; blue, green and red each their own colour; never by order."""
+    tifffile = pytest.importorskip('tifffile')
+    import online_processing as op
+    grey, blue, green, red = (1.0, 1.0, 1.0), (0.0, 0.0, 1.0), (0.0, 1.0, 0.0), (1.0, 0.0, 0.0)
+    for names, want in ((('BF', 'Brightfield', 'PC', 'Phase', 'DF', 'darkfield', 'BF Z001'), grey),
+                        (('BLUE', 'Blue', 'DAPI', 'snap_BLUE_1200'), blue),
+                        (('GREEN', 'green', 'GFP', 'FITC', 'GREEN Z002'), green),
+                        (('RED', 'Red', 'mCherry', 'TRITC'), red)):
+        for n in names:
+            assert well_file.rgb_of(n) == want, n
+            assert dv.tint_of(n) == want, n
+            assert tuple(well_file.lut_of(n)[:, 255] / 255.0) == want, n
+    assert well_file.rgb_of('C1') == grey and well_file.channel_key('C1') is None
+    assert well_file.ome_color('GFP') == well_file.ome_color('GREEN') == 0x00FF00FF
+    # Files written by the app: the colours follow the names, in any order.
+    order = ['RED', 'BF', 'BLUE', 'GREEN']
+    path = str(tmp_path / 'stack.tiff')
+    planes = [np.full((8, 8), 100 * (i + 1), np.uint16) for i in range(len(order))]
+    op.write_hyperstack(path, iter(planes), 1, order, 8, 8, np.uint16)
+    with tifffile.TiffFile(path) as tf:
+        tops = [tuple(np.asarray(lut)[:, 255].tolist()) for lut in tf.imagej_metadata['LUTs']]
+    assert tops == [(255, 0, 0), (255, 255, 255), (0, 0, 255), (0, 255, 0)]
+    one = str(tmp_path / 'snap_PC_1.tiff')
+    well_file.write_plane(one, planes[0], 'PC')
+    with tifffile.TiffFile(one) as tf:
+        lut = np.asarray(tf.imagej_metadata['LUTs']).reshape(-1, 3, 256)[0]
+        assert lut[:, 255].tolist() == [255, 255, 255]
+    # A file that carries other colours (BF stored green, GREEN magenta, as
+    # a viewer colouring by order would): shown by the names.
+    wrong = str(tmp_path / 'wrong.tiff')
+    luts = [np.stack([np.zeros(256), np.arange(256), np.zeros(256)]).astype(np.uint8),
+            np.stack([np.arange(256), np.zeros(256), np.arange(256)]).astype(np.uint8),
+            np.stack([np.zeros(256), np.arange(256), np.arange(256)]).astype(np.uint8)]
+    tifffile.imwrite(wrong, np.stack(planes[:3]), imagej=True,
+                     metadata={'axes': 'CYX', 'mode': 'composite', 'LUTs': luts,
+                               'Labels': ['BF', 'GREEN', 'C3']})
+    pic = dv.open_path(wrong).picture
+    assert pic.channels == ['BF', 'GREEN', 'C3']
+    shown = {c: pic.tints.get(c) or dv.tint_of(c) for c in pic.channels}
+    assert shown['BF'] == grey and shown['GREEN'] == green
+    assert shown['C3'] == (0.0, 1.0, 1.0)          # a name it does not know: the file's

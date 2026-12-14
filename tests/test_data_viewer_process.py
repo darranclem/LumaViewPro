@@ -296,54 +296,6 @@ def test_the_display_tables_give_the_same_numbers():
     assert dv.eta_text(9000) == 'about 2.5 h left'
 
 
-def test_the_processed_folder_holds_stitched_then_composites_then_timelapses(tmp_path):
-    folder, cat = run_and_cat(tmp_path, timepoints=3, planes=2)
-    before = snapshot(folder)
-    out = dv.process_run(cat, str(tmp_path / 'out'), stamp='c',
-                         ranges={'BF': (500.0, 3000.0)})
-    names = files_in(out)
-    assert stitched_in(names) == [f'{w}/{w}_t{t:04d}.tiff' for w in ('B2', 'C3')
-                                  for t in (1, 2, 3)]
-    slices = sorted(n for n in names if n.startswith(dv.SLICES_DIR + '/'))
-    assert slices == sorted(f'{dv.SLICES_DIR}/t{t:04d}/{w}_z{z:02d}.tiff'
-                            for t in (1, 2, 3) for w in ('B2', 'C3') for z in (1, 2))
-    lapses = sorted(n for n in names if n.startswith(dv.TIMELAPSE_DIR + '/'))
-    assert lapses == [f'{dv.TIMELAPSE_DIR}/B2_composite_timelapse.tiff',
-                      f'{dv.TIMELAPSE_DIR}/C3_composite_timelapse.tiff']
-    # A composite slice: ONE RGB picture of the stitched, flattened colours.
-    stitched = tifffile.imread(os.path.join(out, dv.STITCHED_DIR, 'B2', 'B2_t0002.tiff'))
-    rgb = tifffile.imread(os.path.join(out, dv.SLICES_DIR, 't0002', 'B2_z02.tiff'))
-    assert rgb.dtype == np.uint8 and rgb.shape == stitched.shape[2:] + (3,)
-    doc = read_doc(out)
-    fixed = doc['composite_ranges']['B2']
-    assert fixed['BF'] == [500.0, 3000.0] and len(fixed['GREEN']) == 2
-    want = dv.composite({'BF': stitched[1, 0], 'GREEN': stitched[1, 1]},
-                        {c: tuple(v) for c, v in fixed.items()})
-    assert np.array_equal(rgb, want)
-    # The time-lapse: the middle kept plane at every timepoint, in order.
-    with tifffile.TiffFile(os.path.join(out, lapses[0])) as tf:
-        lapse = tf.asarray()
-        assert tf.imagej_metadata.get('frames') == 3
-    assert lapse.shape == (3,) + rgb.shape and lapse.dtype == np.uint8
-    mid = tifffile.imread(os.path.join(out, dv.SLICES_DIR, 't0003', 'B2_z02.tiff'))
-    assert np.array_equal(lapse[2], mid)
-    assert len(doc['composites']) == 12 and len(doc['timelapses']) == 2
-    rec = doc['timelapses'][0]
-    assert rec['axis'] == 'time' and rec['frames'] == 3 and rec['times_s'] == [60.0, 120.0, 180.0]
-    assert doc['folders'] == {'stitched': dv.STITCHED_DIR, 'composite_slices': dv.SLICES_DIR,
-                              'composite_timelapse': dv.TIMELAPSE_DIR}
-    assert snapshot(folder) == before
-    # One timepoint of a z-stack: a folder per plane, the stack as the series.
-    folder2 = make_run(tmp_path / 'data' / 'protocol_z', 'position', timepoints=1, planes=3)
-    out2 = dv.process_run(dv.open_folder(folder2), str(tmp_path / 'out'), stamp='z')
-    names2 = files_in(out2)
-    assert f'{dv.SLICES_DIR}/z01/B2.tiff' in names2 and f'{dv.SLICES_DIR}/z03/C3.tiff' in names2
-    assert f'{dv.TIMELAPSE_DIR}/B2_composite_zstack.tiff' in names2
-    # One colour: nothing to composite.
-    out3 = dv.process_run(cat, str(tmp_path / 'out'), ['GREEN'], stamp='g')
-    assert not [n for n in files_in(out3) if n.startswith((dv.SLICES_DIR, dv.TIMELAPSE_DIR))]
-
-
 @pytest.mark.parametrize('ref', ['BF', 'GREEN'])
 def test_any_channel_nominated_places_the_tiles_of_every_channel(tmp_path, ref):
     folder, cat = run_and_cat(tmp_path, timepoints=2, planes=1)
@@ -369,3 +321,103 @@ def test_any_channel_nominated_places_the_tiles_of_every_channel(tmp_path, ref):
     other = 'GREEN' if ref == 'BF' else 'BF'
     with pytest.raises(ValueError, match='other settings'):
         dv.process_run(cat, out, shading=False, ref=other, carry_on=True)
+
+
+def test_the_processed_folder_holds_stitched_composites_then_timelapses(tmp_path):
+    folder, cat = run_and_cat(tmp_path, timepoints=3, planes=2)
+    before = snapshot(folder)
+    out = dv.process_run(cat, str(tmp_path / 'out'), stamp='c',
+                         ranges={'BF': (500.0, 3000.0)})
+    names = files_in(out)
+    assert stitched_in(names) == [f'{w}/{w}_t{t:04d}.tiff' for w in ('B2', 'C3')
+                                  for t in (1, 2, 3)]
+    slices = sorted(n for n in names if n.startswith(dv.SLICES_DIR + '/'))
+    assert slices == sorted(f'{dv.SLICES_DIR}/t{t:04d}/{w}_z{z:02d}.tiff'
+                            for t in (1, 2, 3) for w in ('B2', 'C3') for z in (1, 2))
+    # One time-lapse per colour per well, then the composite made from them.
+    assert sorted(n for n in names if n.startswith(dv.TIMELAPSE_DIR + '/')) == [
+        f'{dv.TIMELAPSE_DIR}/{w}_{c}_timelapse.tif' for w in ('B2', 'C3')
+        for c in ('BF', 'GREEN')]
+    assert sorted(n for n in names if n.startswith(dv.COMPOSITE_DIR + '/')) == [
+        f'{dv.COMPOSITE_DIR}/B2_composite_timelapse.tif',
+        f'{dv.COMPOSITE_DIR}/C3_composite_timelapse.tif']
+    # A composite slice: ONE RGB picture of the stitched, flattened colours.
+    stitched = tifffile.imread(os.path.join(out, dv.STITCHED_DIR, 'B2', 'B2_t0002.tiff'))
+    rgb = tifffile.imread(os.path.join(out, dv.SLICES_DIR, 't0002', 'B2_z02.tiff'))
+    assert rgb.dtype == np.uint8 and rgb.shape == stitched.shape[2:] + (3,)
+    doc = read_doc(out)
+    fixed = doc['composite_ranges']['B2']
+    assert fixed['BF'] == [500.0, 3000.0] and len(fixed['GREEN']) == 2
+    want = dv.composite({'BF': stitched[1, 0], 'GREEN': stitched[1, 1]},
+                        {c: tuple(v) for c, v in fixed.items()})
+    assert np.array_equal(rgb, want)
+    # A colour's time-lapse: every timepoint and plane of that colour, its LUT.
+    with tifffile.TiffFile(os.path.join(out, dv.TIMELAPSE_DIR, 'B2_GREEN_timelapse.tif')) as tf:
+        green = tf.asarray()
+        meta = tf.imagej_metadata
+    assert green.shape == (3, 2) + stitched.shape[2:]
+    assert np.array_equal(green[1], stitched[:, 1])
+    lut = np.asarray(meta['LUTs']).reshape(-1, 3, 256)[0]
+    assert lut[:, 255].tolist() == [0, 255, 0] and meta['finterval'] == 60.0
+    # The composite: assembled from the colours' time-lapses, colours separate.
+    with tifffile.TiffFile(os.path.join(out, dv.COMPOSITE_DIR, 'B2_composite_timelapse.tif')) as tf:
+        comp = tf.asarray()
+        meta = tf.imagej_metadata
+        assert tf.series[0].axes == 'TZCYX'
+    assert comp.shape == (3,) + stitched.shape and np.array_equal(comp[1], stitched)
+    assert meta['mode'] == 'composite' and meta['channels'] == 2 and meta['frames'] == 3
+    assert [np.asarray(x)[:, 255].tolist() for x in meta['LUTs']] == [[255, 255, 255],
+                                                                     [0, 255, 0]]
+    assert list(meta['Ranges'][:2]) == [500.0, 3000.0]
+    assert len(doc['composites']) == 12 and len(doc['timelapses']) == 4
+    rec = [r for r in doc['timelapses'] if r['well'] == 'B2' and r['colour'] == 'BF'][0]
+    assert rec['frames'] == 3 and rec['times_s'] == [60.0, 120.0, 180.0]
+    comp_rec = [r for r in doc['composite_timelapses'] if r['well'] == 'B2'][0]
+    assert comp_rec['made_from'] == [f'{dv.TIMELAPSE_DIR}/B2_BF_timelapse.tif',
+                                     f'{dv.TIMELAPSE_DIR}/B2_GREEN_timelapse.tif']
+    assert doc['folders'] == {'stitched': dv.STITCHED_DIR, 'composite_slices': dv.SLICES_DIR,
+                              'timelapse_per_channel': dv.TIMELAPSE_DIR,
+                              'composite_timelapse': dv.COMPOSITE_DIR}
+    assert snapshot(folder) == before
+    # One timepoint of a z-stack: a folder per plane; no time-lapse.
+    folder2 = make_run(tmp_path / 'data' / 'protocol_z', 'position', timepoints=1, planes=3)
+    out2 = dv.process_run(dv.open_folder(folder2), str(tmp_path / 'out'), stamp='z')
+    names2 = files_in(out2)
+    assert f'{dv.SLICES_DIR}/z01/B2.tiff' in names2 and f'{dv.SLICES_DIR}/z03/C3.tiff' in names2
+    assert not [n for n in names2 if n.startswith((dv.TIMELAPSE_DIR, dv.COMPOSITE_DIR))]
+    # One colour: its time-lapse, and nothing to composite.
+    out3 = dv.process_run(cat, str(tmp_path / 'out'), ['GREEN'], stamp='g')
+    assert [n for n in files_in(out3)
+            if n.startswith((dv.SLICES_DIR, dv.TIMELAPSE_DIR, dv.COMPOSITE_DIR))] == [
+        f'{dv.TIMELAPSE_DIR}/B2_GREEN_timelapse.tif', f'{dv.TIMELAPSE_DIR}/C3_GREEN_timelapse.tif']
+
+
+def test_a_time_lapse_tiff_with_the_channels_separate_from_the_video_formats(tmp_path):
+    """Every timepoint in ONE TIFF, the colours kept apart with their own
+    look-up tables, so Fiji can still change them (owner's wish, 2026-12-14)."""
+    folder, cat = run_and_cat(tmp_path, timepoints=3, planes=2)
+    before = snapshot(folder)
+    out = dv.process_run(cat, str(tmp_path / 'out'), stamp='h')
+    comp = tifffile.imread(os.path.join(out, dv.COMPOSITE_DIR, 'B2_composite_timelapse.tif'))
+    # From the processed files, and stitched on the way.
+    done = dv.make_videos(cat, out, ['B2'], dv.HYPERSTACK_FMT, 10)
+    assert os.path.basename(done[0]['path']) == 'B2_10fps_channels.tif'
+    assert done[0]['from'] == 'the processed files'
+    with tifffile.TiffFile(done[0]['path']) as tf:
+        assert np.array_equal(tf.asarray(), comp) and tf.imagej_metadata['fps'] == 10.0
+    sel = dv.Selection()
+    sel.set_timepoint(1)
+    fresh = dv.make_videos(cat, str(tmp_path / 'elsewhere'), ['B2'], dv.HYPERSTACK_FMT, 2,
+                           selection=sel, channels=['GREEN'], shading=False)
+    assert fresh[0]['from'] == 'stitched for the video' and fresh[0]['frames'] == 2
+    with tifffile.TiffFile(fresh[0]['path']) as tf:
+        assert tf.imagej_metadata['frames'] == 2 and tf.imagej_metadata.get('channels', 1) == 1
+    # Too large for one ImageJ TIFF: reduced by a whole factor, and it says so.
+    old = dv.HYPERSTACK_BYTES
+    try:
+        dv.HYPERSTACK_BYTES = comp.nbytes / 3.0
+        small = dv.make_videos(cat, out, ['B2'], dv.HYPERSTACK_FMT, 5)[0]
+        assert small['reduced'] >= 2 and 'reduced' in small['note']
+    finally:
+        dv.HYPERSTACK_BYTES = old
+    assert snapshot(folder) == before

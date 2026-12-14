@@ -50,7 +50,8 @@ correction" (one flat field per channel for the whole run), "Preview (this
 well, this timepoint)" (shown, not written) and "START processing (all
 wells, all timepoints)..." (a folder is asked for; ``data_viewer.process_run`` makes
 ``<run>_processed_<time>`` in it: 1_stitched_flattened, 2_composite_slices,
-3_composite_timelapse). VIDEO has
+3_timelapse_channels (one per channel per well),
+4_composite_timelapse (assembled from those, 2 channels or more). VIDEO has
 a format, a speed, the well shown or every well, and "START video(s)..."
 (``data_viewer.make_videos``: ``<folder>/videos/<well>_<fps>fps.<ext>``).
 
@@ -109,7 +110,9 @@ PLAY_RATES = ('0.5', '1', '2', '5', '10')
 MAX_LISTED = 500            # pictures listed, at most
 MAX_SLICES = 600            # timepoint / z buttons in a row, at most
 VIDEO_SPEEDS = ('1', '2', '5', '10', '15', '25', '30')
-VIDEO_FORMATS = (('MP4', 'mp4'), ('AVI', 'avi'), ('GIF', 'gif'))
+VIDEO_FORMATS = (('MP4', 'mp4'), ('AVI', 'avi'), ('GIF', 'gif'),
+                 # every timepoint in ONE TIFF, colours kept separate (Fiji)
+                 ('TIFF, channels separate', 'hyperstack'))
 WHAT_ONE, WHAT_ALL = 'the well shown', 'every well (one video each)'
 REF_AUTO = 'Auto (all channels)'
 OUT = (0.80, 0.26, 0.22, 1)     # what is rejected
@@ -1060,15 +1063,17 @@ class DataViewer:
         act.add_widget(_row(go, height=44))
         box = act
 
-        box.add_widget(_label('VIDEO (one per well, the timepoints kept)', dim=False))
-        names = [n for n, f in VIDEO_FORMATS if f in vt.offered()] or ['-']
+        box.add_widget(_label('VIDEO or TIME-LAPSE TIFF (one per well)', dim=False))
+        names = [n for n, f in VIDEO_FORMATS
+                 if f in vt.offered() or (f == 'hyperstack' and 'tiff' in vt.offered())] or ['-']
         self.fmt_spinner = _spinner(names, names[0])
         self.fps_spinner = _spinner(VIDEO_SPEEDS, '5', size_hint_x=None, width=dp(50))
         box.add_widget(_row(_label('Format', height=28, size_hint_x=None, width=dp(44)),
-                            self.fmt_spinner,
-                            _label('Speed', height=28, size_hint_x=None, width=dp(40)),
+                            self.fmt_spinner))
+        box.add_widget(_row(_label('Speed', height=28, size_hint_x=None, width=dp(44)),
                             self.fps_spinner,
-                            _label('per s', height=28, size_hint_x=None, width=dp(34))))
+                            _label('frames per s', height=28, size_hint_x=None, width=dp(80)),
+                            Widget()))
         self.what_spinner = _spinner([WHAT_ONE, WHAT_ALL], WHAT_ONE)
         box.add_widget(_row(_label('What', height=28, size_hint_x=None, width=dp(44)),
                             self.what_spinner))
@@ -2721,10 +2726,13 @@ class DataViewer:
                 doc = dv.processed_info(folder) or {}
                 left = [f'{c}: {w}' for c, w in (doc.get('gains') or {}).items()
                         if str(w).startswith(('not corrected', 'no '))]
-                n_c, n_v = len(doc.get('composites', ())), len(doc.get('timelapses', ()))
+                n_c = len(doc.get('composites', ()))
+                n_l = len(doc.get('timelapses', ()))
+                n_v = len(doc.get('composite_timelapses', ()))
                 return (f"Processed: {len(doc.get('files', ()))} stitched files"
-                        + (f", {n_c} composite slices, {n_v} composite time-lapses"
-                           if n_c else '')
+                        + (f", {n_c} composite slices" if n_c else '')
+                        + (f", {n_l} time-lapses (one per channel per well)" if n_l else '')
+                        + (f", {n_v} composite time-lapses" if n_v else '')
                         + f" in {folder} (placed by "
                         + ('the automatic choice' if ref == 'auto' else ref) + ')'
                         + ('.  Shading ' + '; '.join(left) if left else ''))

@@ -63,7 +63,7 @@ CHANNELS = ('BF', 'PC', 'DF', 'BLUE', 'GREEN', 'RED')
 TRANSMITTED = ('BF', 'PC', 'DF')
 TINTS = {
     'BF': (1.0, 1.0, 1.0), 'PC': (1.0, 1.0, 1.0), 'DF': (1.0, 1.0, 1.0),
-    'BLUE': (0.2, 0.45, 1.0), 'GREEN': (0.0, 1.0, 0.0), 'RED': (1.0, 0.0, 0.0),
+    'BLUE': (0.0, 0.0, 1.0), 'GREEN': (0.0, 1.0, 0.0), 'RED': (1.0, 0.0, 0.0),
     'LONG': (1.0, 0.0, 1.0),
 }
 
@@ -2180,7 +2180,19 @@ def to_8bit(img: np.ndarray, lo: float, hi: float, gamma: float = 1.0) -> np.nda
 
 
 def tint_of(colour: str) -> tuple[float, float, float]:
-    return TINTS.get(str(colour).upper(), (1.0, 1.0, 1.0))
+    """A channel's colour by its name: grey for BF, PC, DF (and other names
+    of transmitted light), blue, green, red for those lights
+    (``well_file.rgb_of``), grey for a name it does not know."""
+    c = str(colour).upper()
+    if c in TINTS:
+        return TINTS[c]
+    return tuple(well_file.rgb_of(colour))
+
+
+def known_colour(name: str) -> bool:
+    """True when the channel's colour follows from its name (it is never
+    taken from where it lies in a file)."""
+    return str(name).upper() in TINTS or well_file.channel_key(name) is not None
 
 
 def colourize(img: np.ndarray, lo: float, hi: float, tint=None) -> np.ndarray:
@@ -2210,7 +2222,7 @@ def composite(planes: dict, ranges: dict, tints: dict | None = None) -> np.ndarr
     for ch, img in planes.items():
         lo, hi = ranges.get(ch) or auto_range(img)
         g = to_8bit(img[:h, :w], lo, hi).astype(np.float32) / 255.0
-        if ch.upper() in TRANSMITTED:
+        if ch.upper() in TRANSMITTED or well_file.channel_key(ch) in TRANSMITTED:
             grey.append(g)
         else:
             fluo = True
@@ -2699,9 +2711,8 @@ PROCESSED_FORMATS = ('lvp-processed-run-1', PROCESSED_FORMAT)   # read
 # The processed folder, in the order the work goes (the run itself is the data):
 STITCHED_DIR = '1_stitched_flattened'      # <well>/<well>_t0001.tiff, every colour
 SLICES_DIR = '2_composite_slices'          # t0001/<well>[_z01].tiff (z01/ for a stack)
-TIMELAPSE_DIR = '3_composite_timelapse'    # <well>_composite_timelapse.tiff
-TIMELAPSE_SIDE = 2048                      # longest side of a time-lapse frame
-TIMELAPSE_BYTES = 3.5e9                    # an ImageJ TIFF stays under 4 GB
+TIMELAPSE_DIR = '3_timelapse_channels'     # <well>_<colour>_timelapse.tif, each colour
+COMPOSITE_DIR = '4_composite_timelapse'    # <well>_composite_timelapse.tif (2+ colours)
 VIDEO_DIR = 'videos'
 VIDEO_SIDE = 2160           # a video frame is made from a picture about this size
 
@@ -2877,75 +2888,222 @@ def write_rgb(path: str, rgb: np.ndarray, um_per_px: float | None = None) -> Non
     _swap(tmp, path)
 
 
-def _composite_timelapse(folder: str, cat: Catalogue, g: str, doc: dict, guard,
-                         status_cb=None, cancel=None):
-    """``3_composite_timelapse/<well>_composite_timelapse.tiff`` from the
-    well's composite slices: the middle plane over the timepoints (over the
-    planes when there is one timepoint), reduced to ``TIMELAPSE_SIDE`` (and
-    to stay under 4 GB). None when there is a single picture."""
-    recs = [r for r in doc.get('composites', ()) if r.get('well') == g
-            and os.path.isfile(os.path.join(folder, *str(r['file']).split('/')))]
-    if not recs:
-        return None
-    ts = sorted({int(r['timepoint']) for r in recs})
-    if len(ts) > 1:
-        zs = sorted({int(r['z_plane']) for r in recs})
-        zmid = zs[len(zs) // 2]
-        picks = []
-        for t in ts:
-            at = [r for r in recs if int(r['timepoint']) == t]
-            picks.append(min(at, key=lambda r: abs(int(r['z_plane']) - zmid)))
-        axis, tag = 'T', 'timelapse'
-    else:
-        picks = sorted(recs, key=lambda r: int(r['z_plane']))
-        axis, tag = 'Z', 'zstack'
-    if len(picks) < 2:
-        return None
-    gname = _clean(cat.groups[g].name)
-    rel = f'{TIMELAPSE_DIR}/{gname}_composite_{tag}.tiff'
-    path = os.path.join(folder, *rel.split('/'))
-    guard(path)
-    first = tifffile.imread(os.path.join(folder, *str(picks[0]['file']).split('/')))
-    h, w = first.shape[:2]
-    f = max(1, int(math.ceil(max(h, w) / float(TIMELAPSE_SIDE))))
-    while (h // f) * (w // f) * 3 * len(picks) > TIMELAPSE_BYTES:
+HYPERSTACK_BYTES = 3.5e9    # a time-lapse TIFF stays an ImageJ TIFF (under 4 GB)
+
+
+def write_channel_timelapse(path: str, frames, n_t: int, *, um_per_px=None,
+                            ranges: dict | None = None, fps: float = 5.0,
+                            interval_s: float | None = None, info: str = '',
+                            cancel=None) -> dict:
+    """ONE TIFF holding every timepoint of a well with the colours kept
+    SEPARATE (owner's wish, 2026-12-14): an ImageJ hyperstack, time x z x
+    colour, each colour with its own look-up table (grey BF / PC / DF; blue,
+    green, red), opened in Fiji as a composite movie whose colours,
+    brightness and channels can still be changed, and played (``fps``).
+
+    ``frames``: ``(timepoint, seconds or None, {(z index, colour): plane})``
+    one timepoint at a time, ``n_t`` of them; the first sets the colours,
+    planes and size. The planes are reduced by a whole factor when the file
+    would pass ``HYPERSTACK_BYTES``. ``ranges``: {colour: (black, white)}
+    shown at opening (a colour without one: from the first timepoint).
+    ``interval_s``: the time between timepoints (Fiji's frame interval).
+    Written through ``.part``. Returns a record (frames, size, reduced,
+    colours, z planes, interval)."""
+    import online_processing as op
+    it = iter(frames)
+    try:
+        t0, s0, first = next(it)
+    except StopIteration:
+        raise ValueError('no timepoint to write')
+    if not first:
+        raise ValueError('the first timepoint has no picture')
+    zs = sorted({z for z, _c in first})
+    cols = list(dict.fromkeys(c for _z, c in first))     # in the order given
+    sample = next(iter(first.values()))
+    h, w = sample.shape[:2]
+    dtype = np.dtype(sample.dtype if sample.dtype in (np.uint8, np.uint16) else np.uint16)
+    per = len(zs) * len(cols) * dtype.itemsize * max(int(n_t), 1)
+    f = 1
+    while per * (h // f) * (w // f) > HYPERSTACK_BYTES:
         f += 1
     th, tw = max(h // f, 1), max(w // f, 1)
-    if status_cb is not None:
-        status_cb(f'{cat.groups[g].name}: composite {"time-lapse" if axis == "T" else "z-stack"} '
-                  f'of {len(picks)} frames...')
+    shown = {c: tuple(float(v) for v in (ranges or {}).get(c) or
+                      op.display_range(first[(zs[len(zs) // 2], c)]))
+             for c in cols}
+    count = [0]
 
-    def frames():
-        for r in picks:
+    def fit(img):
+        img = np.asarray(img)
+        if f > 1:
+            img = _reduce(img, f)
+        if img.shape[:2] != (th, tw):
+            out = np.zeros((th, tw), img.dtype)
+            hh, ww = min(th, img.shape[0]), min(tw, img.shape[1])
+            out[:hh, :ww] = img[:hh, :ww]
+            img = out
+        if img.dtype != dtype:
+            img = np.clip(img, 0, np.iinfo(dtype).max)
+        return np.ascontiguousarray(img, dtype=dtype)
+
+    def planes():
+        frame = first
+        while True:
+            for z in zs:
+                for c in cols:
+                    p = frame.get((z, c))
+                    yield fit(p) if p is not None else np.zeros((th, tw), dtype)
+            count[0] += 1
+            if count[0] >= n_t:
+                return
             _check(cancel)
-            img = tifffile.imread(os.path.join(folder, *str(r['file']).split('/')))
-            if img.ndim == 2:
-                img = np.repeat(img[..., None], 3, axis=-1)
-            img = img[..., :3]
-            if img.shape[:2] != (th, tw):
-                img = _resize(img, tw, th)
-            yield np.ascontiguousarray(img, dtype=np.uint8)
+            try:
+                _t, _s, frame = next(it)
+            except StopIteration:
+                frame = {}            # (fewer than promised: black frames)
 
-    times = [r.get('time_s') for r in picks]
-    gaps = [b - a for a, b in zip(times, times[1:]) if a is not None and b is not None]
-    um = next((x.get('um_per_px') for x in doc.get('files', ())
-               if x.get('well') == g and x.get('um_per_px')), None)
+    md = {'axes': 'TZCYX', 'mode': 'composite' if len(cols) > 1 else 'color',
+          'LUTs': [well_file.lut_of(c) for c in cols],
+          'Labels': [f'{c} t{t + 1:04d} z{z + 1:02d}' for t in range(int(n_t))
+                     for z in range(len(zs)) for c in cols],
+          'Ranges': tuple(v for c in cols for v in shown[c]),
+          'fps': float(fps), 'unit': 'um'}
+    if interval_s:
+        md['finterval'] = float(interval_s)
+    kw = {}
+    if um_per_px:
+        kw['resolution'] = (1.0 / (float(um_per_px) * f),) * 2
+    if info:
+        md['Info'] = info
     tmp = path + '.part'
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    md = {'axes': axis + 'YXS'}
-    if axis == 'T' and gaps:
-        md['finterval'] = float(np.median(gaps))
-    kw = {}
-    if um:
-        md['unit'] = 'um'
-        kw['resolution'] = (1.0 / (float(um) * f),) * 2
-    tifffile.imwrite(tmp, frames(), shape=(len(picks), th, tw, 3), dtype=np.uint8,
-                     imagej=True, photometric='rgb', metadata=md, **kw)
+    tifffile.imwrite(tmp, planes(), shape=(int(n_t), len(zs), len(cols), th, tw),
+                     dtype=dtype, imagej=True, metadata=md, **kw)
     _swap(tmp, path)
-    return {'file': rel, 'well': g, 'axis': 'time' if axis == 'T' else 'z',
-            'frames': len(picks), 'reduced': f, 'width': tw, 'height': th,
-            'from': [r['file'] for r in picks],
-            'times_s': times if axis == 'T' else None}
+    return {'path': path, 'frames': int(n_t), 'size': (tw, th), 'reduced': f,
+            'colours': cols, 'z_planes': len(zs), 'fps': float(fps),
+            'interval_s': float(interval_s) if interval_s else None,
+            'codec': 'ImageJ hyperstack TIFF, colours separate', 'note':
+            (f'reduced {f}x to stay under 4 GB' if f > 1 else '')}
+
+
+def _interval(times) -> float | None:
+    """The typical time between timepoints (median of the gaps), or None."""
+    ts = [float(v) for v in times if v is not None]
+    gaps = [b - a for a, b in zip(ts, ts[1:]) if b > a]
+    return float(np.median(gaps)) if gaps else None
+
+
+def _processed_well_frames(folder: str, doc: dict, g: str, channels=None, timepoints=None,
+                           cancel=None):
+    """A well's stitched files in a processed folder, one timepoint at a
+    time, every colour and plane: (timepoint, seconds, {(z, colour): plane})."""
+    recs = sorted((r for r in doc.get('files', ()) if r.get('well') == g),
+                  key=lambda r: int(r.get('timepoint', 0)))
+    want = None if timepoints is None else {int(t) for t in timepoints}
+    for rec in recs:
+        _check(cancel)
+        t = int(rec['timepoint']) - 1
+        if want is not None and t not in want:
+            continue
+        path = os.path.join(folder, *str(rec['file']).split('/'))
+        if not os.path.isfile(path):
+            continue
+        cols = list(rec.get('colours') or ())
+        n_z = len(rec.get('z_planes') or [1])
+        # (only the pages of the colours asked for are read: z outer, colour inner)
+        with tifffile.TiffFile(path) as tf:
+            yield t, rec.get('time_s'), {
+                (z, c): tf.pages[z * len(cols) + ci].asarray()
+                for z in range(n_z) for ci, c in enumerate(cols)
+                if channels is None or c in channels}
+
+
+def _colour_lapses(folder: str, cat: Catalogue, g: str, doc: dict, guard,
+                   ranges: dict, status_cb=None, cancel=None) -> list[dict]:
+    """``3_timelapse_channels/<well>_<colour>_timelapse.tif``: ONE time-lapse
+    per colour of the well (every timepoint and plane, the colour's LUT and
+    fixed brightness), from the well's stitched files; [] for a single
+    timepoint."""
+    recs = sorted((r for r in doc.get('files', ()) if r.get('well') == g),
+                  key=lambda r: int(r['timepoint']))
+    if len({int(r['timepoint']) for r in recs}) < 2:
+        return []
+    cols = [c for c in (recs[0].get('colours') or ())
+            if all(c in (r.get('colours') or ()) for r in recs)]
+    gname = _clean(cat.groups[g].name)
+    um = next((r.get('um_per_px') for r in recs if r.get('um_per_px')), None)
+    step = _interval([r.get('time_s') for r in recs])
+    out = []
+    for c in cols:
+        _check(cancel)
+        rel = f'{TIMELAPSE_DIR}/{gname}_{_clean(c)}_timelapse.tif'
+        path = os.path.join(folder, *rel.split('/'))
+        guard(path)
+        if status_cb is not None:
+            status_cb(f'{cat.groups[g].name}: {c} time-lapse ({len(recs)} timepoints)...')
+        rec = write_channel_timelapse(
+            path, _processed_well_frames(folder, doc, g, [c], cancel=cancel), len(recs),
+            um_per_px=um, ranges={c: ranges[c]} if c in ranges else None,
+            interval_s=step, cancel=cancel,
+            info=f'LumaViewPro: {cat.groups[g].name} {c}, every timepoint')
+        rec.pop('path', None)
+        rec.update(file=rel, well=g, colour=c,
+                   times_s=[r.get('time_s') for r in recs],
+                   timepoints=[int(r['timepoint']) for r in recs])
+        out.append(rec)
+    return out
+
+
+def _lapse_frames(folder: str, lapses: list[dict], cancel=None):
+    """The frames of several one-colour time-lapse files, timepoint by
+    timepoint: (timepoint index, seconds, {(z, colour): plane})."""
+    n_t = min(int(r['frames']) for r in lapses)
+    n_z = min(int(r['z_planes']) for r in lapses)
+    files = [tifffile.TiffFile(os.path.join(folder, *str(r['file']).split('/')))
+             for r in lapses]
+    try:
+        times = lapses[0].get('times_s') or [None] * n_t
+        for t in range(n_t):
+            _check(cancel)
+            yield t, times[t] if t < len(times) else None, {
+                (z, r['colour']): tf.pages[t * n_z + z].asarray()
+                for z in range(n_z) for r, tf in zip(lapses, files)}
+    finally:
+        for tf in files:
+            tf.close()
+
+
+def _assemble_composite(folder: str, cat: Catalogue, g: str, lapses: list[dict], guard,
+                        ranges: dict, status_cb=None, cancel=None):
+    """``4_composite_timelapse/<well>_composite_timelapse.tif`` assembled
+    from the well's one-colour time-lapses (two or more; None otherwise):
+    the colours SEPARATE in one hyperstack, each with its LUT, so Fiji can
+    still change them."""
+    if len(lapses) < 2:
+        return None
+    gname = _clean(cat.groups[g].name)
+    rel = f'{COMPOSITE_DIR}/{gname}_composite_timelapse.tif'
+    path = os.path.join(folder, *rel.split('/'))
+    guard(path)
+    if status_cb is not None:
+        status_cb(f'{cat.groups[g].name}: composite time-lapse of '
+                  + ' + '.join(r['colour'] for r in lapses) + '...')
+    first = lapses[0]
+    um = None
+    with tifffile.TiffFile(os.path.join(folder, *str(first['file']).split('/'))) as tf:
+        res = tf.pages[0].tags.get('XResolution')
+        if res is not None and res.value[0]:
+            um = res.value[1] / float(res.value[0])
+    rec = write_channel_timelapse(
+        path, _lapse_frames(folder, lapses, cancel), min(int(r['frames']) for r in lapses),
+        um_per_px=um, ranges={r['colour']: ranges[r['colour']] for r in lapses
+                              if r['colour'] in ranges} or None,
+        interval_s=first.get('interval_s'), cancel=cancel,
+        info=f'LumaViewPro: {cat.groups[g].name}, composite of '
+             + ' + '.join(r['colour'] for r in lapses) + ' (colours separate)')
+    rec.pop('path', None)
+    rec.update(file=rel, well=g, made_from=[r['file'] for r in lapses])
+    return rec
 
 
 def processed_name(run_name: str, stamp: str | None = None) -> str:
@@ -2958,7 +3116,8 @@ def process_run(cat: Catalogue, dest_root: str, channels=None, shading: bool = T
                 cancel=None, *, groups=None, run: str | None = None,
                 carry_on: bool = False, level: int = 0, max_pixels: float = FILE_PIXELS,
                 stamp: str | None = None, ref=None, composite: bool = True,
-                ranges: dict | None = None, tints: dict | None = None) -> str:
+                ranges: dict | None = None, tints: dict | None = None,
+                timelapses: bool = True) -> str:
     """Every kept well of a run at every kept timepoint, shading-corrected
     and stitched as one picture, in a NEW folder
     ``<dest_root>/<run folder's name>_processed_<YYYYmmdd_HHMM>``:
@@ -2975,9 +3134,14 @@ def process_run(cat: Catalogue, dest_root: str, channels=None, shading: bool = T
       picture (transmitted light grey, fluorescence in its colour; a single
       timepoint of a z-stack: ``z01/<well>.tiff``), black and white points
       fixed per well for the whole run (``ranges``, else from the well's
-      first timepoint), and ``3_composite_timelapse/<well>_composite_
-      timelapse.tiff``: the middle kept plane over the timepoints (over the
-      planes for a single timepoint), reduced to ``TIMELAPSE_SIDE``;
+      first timepoint);
+    - with ``timelapses`` (and two timepoints or more):
+      ``3_timelapse_channels/<well>_<colour>_timelapse.tif``: ONE time-lapse
+      per colour per well (every timepoint and plane, the colour's LUT), and
+      from those, for a well with two colours or more,
+      ``4_composite_timelapse/<well>_composite_timelapse.tif``: the colours
+      SEPARATE in one hyperstack (``write_channel_timelapse``: colours,
+      brightness and channels adjustable in Fiji, playable);
     - ``shading/gain_<colour>.npy``: the flat fields that were divided out;
     - ``processing.json``: the run it is from, the colours, the shading, the
       reference colour, what was rejected, and every file with what went
@@ -3028,6 +3192,7 @@ def process_run(cat: Catalogue, dest_root: str, channels=None, shading: bool = T
         doc['format'] = PROCESSED_FORMAT
         doc.setdefault('composites', [])
         doc.setdefault('timelapses', [])
+        doc.setdefault('composite_timelapses', [])
         doc.setdefault('composite_ranges', {})
     else:
         name = processed_name(os.path.basename(source.rstrip('\\/')) or 'run', stamp)
@@ -3048,12 +3213,15 @@ def process_run(cat: Catalogue, dest_root: str, channels=None, shading: bool = T
                              'every colour, plane and timepoint; each colour then '
                              'flattened, levelled and blended on its own',
                    folders={'stitched': STITCHED_DIR, 'composite_slices': SLICES_DIR,
-                            'composite_timelapse': TIMELAPSE_DIR},
-                   gains={}, files=[], composites=[], timelapses=[], composite_ranges={})
+                            'timelapse_per_channel': TIMELAPSE_DIR,
+                            'composite_timelapse': COMPOSITE_DIR},
+                   gains={}, files=[], composites=[], timelapses=[],
+                   composite_timelapses=[], composite_ranges={})
     os.makedirs(folder, exist_ok=True)
     side = os.path.join(folder, PROCESSED_FILE)
     mine = {str(f.get('file', '')).replace('\\', '/')
-            for key in ('files', 'composites', 'timelapses') for f in doc.get(key, ())}
+            for key in ('files', 'composites', 'timelapses', 'composite_timelapses')
+            for f in doc.get(key, ())}
 
     originals = data_folders(cat)
 
@@ -3161,13 +3329,29 @@ def process_run(cat: Catalogue, dest_root: str, channels=None, shading: bool = T
         del planes
         made += 1
         _write_json(side, doc)
-    if composite:
+    if timelapses:
+        # One time-lapse per colour per well; then, from those, the
+        # composite time-lapse of a well with two colours or more.
         for g in groups:
             _check(cancel)
-            done = _composite_timelapse(folder, cat, g, doc, guard, status_cb, cancel)
+            fixed = {c: tuple(v) for c, v in
+                     (doc.get('composite_ranges') or {}).get(g, {}).items()}
+            for r in doc.get('files', ()):
+                if r.get('well') == g:
+                    for c, v in (r.get('ranges') or {}).items():
+                        fixed.setdefault(c, tuple(v))      # (the well's first file)
+            fixed.update({c: tuple(v) for c, v in ranges_view.items()})
+            lapses = _colour_lapses(folder, cat, g, doc, guard, fixed, status_cb, cancel)
+            if not lapses:
+                continue
+            doc['timelapses'] = [r for r in doc['timelapses'] if r.get('well') != g] + lapses
+            mine.update(r['file'] for r in lapses)
+            _write_json(side, doc)
+            done = _assemble_composite(folder, cat, g, lapses, guard, fixed, status_cb, cancel)
             if done is not None:
-                doc['timelapses'] = [r for r in doc['timelapses'] if r.get('well') != g]
-                doc['timelapses'].append(done)
+                doc['composite_timelapses'] = [r for r in doc['composite_timelapses']
+                                               if r.get('well') != g] + [done]
+                mine.add(done['file'])
                 _write_json(side, doc)
     doc['ended'] = time.strftime('%Y-%m-%d %H:%M:%S')
     doc['complete'] = True
@@ -3223,6 +3407,20 @@ def video_path(dest: str, well: str, fps: float, fmt: str) -> str:
     path, k = base, 2
     while os.path.exists(path):
         path = f'{stem}_{k}{ext}'
+        k += 1
+    return path
+
+
+HYPERSTACK_FMT = 'hyperstack'    # make_videos: a TIFF with the colours separate
+HYPERSTACK_SIDE = 4096           # stitched for it: a picture about this size
+
+
+def channel_movie_path(dest: str, well: str, fps: float) -> str:
+    """``<dest>/videos/<well>_<fps>fps_channels.tif`` (``_2``, ... when taken)."""
+    base = os.path.join(dest, VIDEO_DIR, f'{_clean(well)}_{fps:g}fps_channels')
+    path, k = base + '.tif', 2
+    while os.path.exists(path):
+        path = f'{base}_{k}.tif'
         k += 1
     return path
 
@@ -3298,6 +3496,64 @@ def make_videos(cat: Catalogue, dest: str, wells, fmt: str = 'mp4', fps: float =
                 yield (t, {c: got['planes'][(mid, c)] for c in got['colours']},
                        got['um_per_px'], None)
 
+        if fmt == HYPERSTACK_FMT:
+            # Every timepoint, colour and plane, colours separate (adjustable
+            # in Fiji): from the processed files, else stitched for it.
+            path = channel_movie_path(dest, name, fps)
+            if _norm(path) in _sources(cat):
+                raise ValueError(f'{path} is one of the data files: not written over')
+            if status_cb is not None:
+                status_cb(f'Time-lapse TIFF of {name} ({n + 1} of {len(wells)})...')
+            if ready:
+                source = _processed_well_frames(dest, done_doc, g, channels, ts, cancel)
+                times = [f.get('time_s') for f in sorted(
+                    (f for f in done_doc['files'] if f.get('well') == g
+                     and int(f['timepoint']) - 1 in ts), key=lambda f: int(f['timepoint']))]
+                um = next((f.get('um_per_px') for f in done_doc['files']
+                           if f.get('well') == g and f.get('um_per_px')), None)
+                n_t = len(times)
+            else:
+                if shading:
+                    for c in channels:
+                        if c not in gains:
+                            gains[c] = process_gain(cat, c, sel, None, cancel)[0]
+                lvl = auto_level(ps, HYPERSTACK_SIDE)
+                got_um = []
+
+                def source(g=g, ts=ts, lvl=lvl, got_um=got_um):
+                    for t in ts:
+                        got = process_planes(cat, g, t, channels, gains if shading else None,
+                                             sel, level=lvl,
+                                             max_pixels=float(HYPERSTACK_SIDE) ** 2,
+                                             z='all' if z is None else z, anchor_t=ts[0],
+                                             cancel=cancel, ref=ref)
+                        if got is None:
+                            continue
+                        got_um.append(got['um_per_px'])
+                        yield (t, time_of(cat, t, g),
+                               {(k, c): got['planes'][(k, c)]
+                                for k in range(len(got['z'])) for c in got['colours']})
+                source = source()
+                times = [time_of(cat, t, g) for t in ts]
+                um = None
+                n_t = len(ts)
+            # (the pixel size of a picture stitched on the way is known after
+            # its first timepoint: the first frame is taken before writing)
+            first = next(source, None)
+            if first is None:
+                continue
+            if um is None and not ready:
+                um = got_um[0] if got_um else None
+            import itertools
+            info = write_channel_timelapse(
+                path, itertools.chain([first], source), n_t, um_per_px=um,
+                ranges={c: v for c, v in fixed.items() if c in channels} or None, fps=fps,
+                interval_s=_interval(times), cancel=cancel,
+                info=f'LumaViewPro: {name}, every timepoint kept, colours separate')
+            info.update(well=g, **{'from': 'the processed files' if ready
+                                   else 'stitched for the video'})
+            out.append(info)
+            continue
         path = video_path(dest, _clean(name), fps, fmt)
         if _norm(path) in _sources(cat):
             raise ValueError(f'{path} is one of the data files: not written over')
@@ -3484,7 +3740,9 @@ class Picture:
                 names = [one or 'C1'] if n_c == 1 else [f'C{i + 1}' for i in range(n_c)]
             self.channels = [str(n) for n in names]
             for i, c in enumerate(self.channels):
-                if c.upper() not in TINTS and c not in self.tints and n_c > 1:
+                if known_colour(c):
+                    self.tints.pop(c, None)     # its name decides (owner's rule)
+                elif c not in self.tints and n_c > 1:
                     self.tints[c] = _FREE_TINTS[i % len(_FREE_TINTS)]
         self.n_z = self._size('Z')
         self.n_t = self._size('T')
@@ -3577,6 +3835,8 @@ class Picture:
         luts = meta.get('LUTs')
         if names and luts is not None and len(luts) >= n_c:
             for name, lut in zip(names, luts):
+                if known_colour(name):
+                    continue        # its name decides its colour
                 try:
                     top = np.asarray(lut)[:, -1].astype(np.float32) / 255.0
                     self.tints[name] = (float(top[0]), float(top[1]), float(top[2]))
@@ -3620,7 +3880,7 @@ class Picture:
             name = ch.get('Name') or f'C{i + 1}'
             names.append(name)
             col = _num(ch.get('Color'))
-            if col is not None and name.upper() not in TINTS:
+            if col is not None and not known_colour(name):
                 v = int(col) & 0xFFFFFFFF
                 rgb = ((v >> 24) & 255, (v >> 16) & 255, (v >> 8) & 255)
                 if any(rgb):

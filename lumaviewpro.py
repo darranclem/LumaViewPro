@@ -146,8 +146,8 @@ CHANNEL_LUTS = {
     'BF': (1.0, 1.0, 1.0),
     'PC': (1.0, 1.0, 1.0),
     'DF': (1.0, 1.0, 1.0),
-    'BLUE': (0.2, 0.45, 1.0),  # ~420 nm emission -> blue (a little
-                               # lighter than pure blue, to show on black)
+    'BLUE': (0.0, 0.0, 1.0),   # ~420 nm emission -> blue (pure blue, as in
+                               # the files: owner's rule 2026-12-14)
     'GREEN': (0.0, 1.0, 0.0),  # 500 nm+ -> green
     'RED': (1.0, 0.0, 0.0),    # 560-650 nm -> red
     'LONG': (1.0, 0.0, 1.0),   # longer ex/em (if fitted) -> magenta
@@ -307,6 +307,12 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
     af_binning_text = StringProperty('2x2')  # its binning, for the spinners
     bit_depth_options = ListProperty(['8-bit'])
     bit_depth = StringProperty('8-bit')
+    # The camera's bit depth wanted (owner's wish, 2026-12-14): 12 bits by
+    # default, the most the sensor gives (the Lumascope's Basler camera has
+    # Mono8 and Mono12, no Mono16; 12-bit images are kept in 16-bit files).
+    # The stock driver puts the camera in Mono8 at every connect, so it is
+    # set again after connecting; the choice is kept in the settings.
+    bit_depth_wanted = NumericProperty(12)
     binning = StringProperty('1')
     crosshair_on = BooleanProperty(False)
     autoscale_on = BooleanProperty(True)
@@ -1004,9 +1010,22 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                 try:
                     formats = [f for f in cam.get_supported_pixel_formats()
                                if f.startswith('Mono') and f[4:].isdigit()]
-                    opts = [f'{int(f[4:])}-bit' for f in formats]
+                    opts = sorted({f'{int(f[4:])}-bit' for f in formats},
+                                  key=lambda o: -int(o.split('-')[0]))
                     cur_bits = int(''.join(c for c in cam.get_pixel_format()
                                            if c.isdigit()) or 8)
+                    # The depth wanted (12 by default), else the most the
+                    # camera has.
+                    have = sorted(int(f[4:]) for f in formats)
+                    want = int(self.bit_depth_wanted or 12)
+                    if have and want not in have:
+                        want = max(b for b in have if b <= max(want, have[0]))
+                    if have and want != cur_bits:
+                        try:
+                            if cam.set_pixel_format(f'Mono{want}'):
+                                cur_bits = want
+                        except Exception:
+                            pass
                     def _apply(dt, o=opts, b=cur_bits):
                         self.bit_depth_options = o or ['8-bit']
                         self.bit_depth = f'{b}-bit'
@@ -3807,16 +3826,26 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
     # ---------------------------------------------------- camera controls
 
     def set_bit_depth(self, label: str):
+        bits = int(''.join(c for c in label if c.isdigit()) or 8)
         cam = self.hw.camera
         if cam is None or not self.camera_connected:
             return
-        bits = int(''.join(c for c in label if c.isdigit()) or 8)
+        if bits == int(self.significant_bits or 0):
+            return       # (also the spinner showing what the camera has)
+        if self.settings_locked('The bit depth'):
+            Clock.schedule_once(lambda dt: setattr(
+                self, 'bit_depth', f'{int(self.significant_bits)}-bit'), 0)
+            return
+        self.bit_depth_wanted = bits
+        self._persist()
         def _apply():
             try:
                 ok = cam.set_pixel_format(f'Mono{bits}')
                 if ok:
                     self.significant_bits = bits
-                    self._set_status(f'Pixel format: Mono{bits}')
+                    self._set_status(f'Pixel format: Mono{bits} ({bits}-bit images'
+                                     + (', kept in 16-bit files' if bits > 8 else '')
+                                     + ')')
                 else:
                     self._set_status(f'Mono{bits} not supported by camera')
             except Exception as e:
@@ -8237,6 +8266,7 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
             'stitch_on': bool(self.stitch_on),
             'run_shading': self.run_shading,
             'stitch_ref': self.stitch_ref,
+            'bit_depth': int(self.bit_depth_wanted),
             'live_design': self.live_to_settings(),
             'field_flatten': self.flat_to_settings(),
         }
@@ -8383,6 +8413,8 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                 self.run_shading = d['run_shading']
             if d.get('stitch_ref') in list(acq.CHANNELS) + ['auto']:
                 self.stitch_ref = d['stitch_ref']
+            if d.get('bit_depth') in (8, 10, 12, 16):
+                self.bit_depth_wanted = int(d['bit_depth'])
             # Every launch starts with an empty plate: no selected wells,
             # positions, z-stack opt-outs or focus map from the last run.
             # (Instrument settings and the plate calibration are kept; a

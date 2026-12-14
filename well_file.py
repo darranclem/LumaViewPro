@@ -88,6 +88,41 @@ CHANNEL_RGB = {
     'BF': (1.0, 1.0, 1.0), 'PC': (1.0, 1.0, 1.0), 'DF': (1.0, 1.0, 1.0),
     'BLUE': (0.0, 0.0, 1.0), 'GREEN': (0.0, 1.0, 0.0), 'RED': (1.0, 0.0, 0.0),
 }
+# The same rule for other names of the same light (owner's rule,
+# 2026-12-14: everything from brightfield, phase contrast and darkfield
+# grey; blue, green and red each their own colour), so that a channel is
+# never coloured by its place in a file.
+CHANNEL_ALIASES = {
+    'BF': ('BF', 'BRIGHTFIELD', 'BRIGHT', 'TRANS', 'TRANSMITTED', 'TL', 'DIC'),
+    'PC': ('PC', 'PHASE', 'PH'),
+    'DF': ('DF', 'DARKFIELD', 'DARK'),
+    'BLUE': ('BLUE', 'DAPI', 'HOECHST', 'BFP', '405'),
+    'GREEN': ('GREEN', 'GFP', 'EGFP', 'FITC', '488'),
+    'RED': ('RED', 'RFP', 'TRITC', 'MCHERRY', 'CY3', 'TXRED', '561'),
+}
+_ALIAS = {a: k for k, names in CHANNEL_ALIASES.items() for a in names}
+
+
+def channel_key(name: str | None) -> str | None:
+    """'BF', 'PC', 'DF', 'BLUE', 'GREEN' or 'RED' for a channel name
+    ('GREEN', 'Green', 'GFP', 'BF Z001', 'snap_RED', ...), else None."""
+    s = str(name or '').upper().strip()
+    if not s:
+        return None
+    if s in _ALIAS:
+        return _ALIAS[s]
+    import re
+    for tok in re.split(r'[^A-Z0-9]+', s):
+        if tok in _ALIAS:
+            return _ALIAS[tok]
+    return None
+
+
+def rgb_of(name: str | None, default=(1.0, 1.0, 1.0)):
+    """The colour of a channel by its name (``channel_key``); ``default``
+    (grey) for a name it does not know."""
+    k = channel_key(name)
+    return CHANNEL_RGB[k] if k else default
 
 
 # How long a write that fails is tried again before the error is passed
@@ -592,7 +627,7 @@ class WellWriter:
                        f'SignificantBits="{bits}" BigEndian="false" Interleaved="false" '
                        f'SizeX="{w}" SizeY="{h}" SizeZ="{n_z}" SizeC="{n_c}" SizeT="{n_t}"{phys}>')
             for ci, ch in enumerate(self.channels):
-                r, g, b = CHANNEL_RGB.get(ch.upper(), (1.0, 1.0, 1.0))
+                r, g, b = rgb_of(ch)
                 rgba = (int(r * 255) << 24) | (int(g * 255) << 16) | (int(b * 255) << 8) | 255
                 if rgba >= 1 << 31:
                     rgba -= 1 << 32
@@ -713,7 +748,7 @@ class WellWriter:
                                  'datasets': datasets}],
                 'omero': {'channels': [
                     {'label': ch, 'active': True,
-                     'color': '%02X%02X%02X' % tuple(int(v * 255) for v in CHANNEL_RGB.get(ch.upper(), (1.0, 1.0, 1.0))),
+                     'color': '%02X%02X%02X' % tuple(int(v * 255) for v in rgb_of(ch)),
                      'window': {'start': 0, 'end': 255 if self.dtype == np.uint8 else 4095,
                                 'min': 0, 'max': 255 if self.dtype == np.uint8 else 65535}}
                     for ch in self.channels]},
@@ -794,7 +829,8 @@ def _write_single(path: str, img) -> None:
 
 # On screen (live view, viewer, composites, videos) blue is drawn a little
 # lighter than the file's pure blue, which is hard to see on black.
-DISPLAY_RGB = dict(CHANNEL_RGB, BLUE=(0.2, 0.45, 1.0))
+# On screen the same colours as in the files (blue is pure blue).
+DISPLAY_RGB = dict(CHANNEL_RGB)
 
 
 def channel_of_name(path: str) -> str | None:
@@ -812,14 +848,14 @@ def channel_of_name(path: str) -> str | None:
 def lut_of(channel: str | None) -> np.ndarray:
     """The colour's look-up table for an ImageJ TIFF: (3, 256) uint8;
     grey for transmitted light and for anything unknown."""
-    rgb = CHANNEL_RGB.get((channel or '').upper(), (1.0, 1.0, 1.0))
+    rgb = rgb_of(channel)
     ramp = np.arange(256, dtype=np.float32)
     return np.stack([(ramp * t).astype(np.uint8) for t in rgb])
 
 
 def ome_color(channel: str | None) -> int:
     """The colour as OME's signed RGBA integer."""
-    r, g, b = CHANNEL_RGB.get((channel or '').upper(), (1.0, 1.0, 1.0))
+    r, g, b = rgb_of(channel)
     rgba = (int(r * 255) << 24) | (int(g * 255) << 16) | (int(b * 255) << 8) | 255
     return rgba - (1 << 32) if rgba >= 1 << 31 else rgba
 
@@ -839,7 +875,7 @@ def write_plane(path: str, img, channel: str | None = None,
     if um_per_px and um_per_px > 0:
         kw['resolution'] = (1.0 / um_per_px, 1.0 / um_per_px)
     big = img.nbytes > 3.8e9
-    if (img.ndim == 2 and channel in CHANNEL_RGB and not big
+    if (img.ndim == 2 and channel_key(channel) and not big
             and img.dtype in (np.uint8, np.uint16, np.float32)):
         meta = {'unit': 'um', 'mode': 'color', 'LUTs': [lut_of(channel)],
                 'Labels': [channel]}
