@@ -1,7 +1,8 @@
 from __future__ import annotations
 import math
 import numpy as np
-from kivy.graphics import (Color, Ellipse, Line, Rectangle, Mesh,
+from kivy.graphics import (PushMatrix, PopMatrix, Rotate,
+                           Color, Ellipse, Line, Rectangle, Mesh,
                            StencilPush, StencilUse, StencilUnUse, StencilPop)
 from kivy.graphics.texture import Texture
 from kivy.properties import BooleanProperty, NumericProperty, StringProperty
@@ -194,6 +195,11 @@ class ZoomPanCameraWidget(Image):
     # The region-of-interest tool the mouse draws with now (one of
     # roi.TOOLS), '' = none: the mouse is for centering as usual.
     roi_tool = StringProperty('')
+    # The picture shown turned by 180 degrees, so that right and up on the
+    # screen are right and up on the plate map (the app sets it from the
+    # measured directions). Regions, the crosshair, double-clicks and the
+    # wheel's position stay in the picture's own coordinates.
+    turned = BooleanProperty(False)
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -212,9 +218,23 @@ class ZoomPanCameraWidget(Image):
         self._frame_px_w = 0
         self._frame_px_h = 0
         self.set_standby_texture()
+        # The picture is DRAWN turned by 180 degrees when ``turned`` (the
+        # texture stays as the camera gives it; the overlays, drawn after
+        # the matrix is put back, are not turned).
+        with self.canvas.before:
+            PushMatrix()
+            self._turn = Rotate(angle=0, origin=self.center)
         self.bind(pos=self._redraw_overlay, size=self._redraw_overlay,
                   show_crosshair=self._redraw_overlay,
                   roi_tool=self._roi_tool_changed)
+        self.bind(pos=self._set_turn, size=self._set_turn,
+                  turned=self._set_turn)
+        self._redraw_overlay()
+
+    def _set_turn(self, *args):
+        self._turn.origin = self.center
+        self._turn.angle = 180 if self.turned else 0
+        self._redraw_overlay()
 
     def set_standby_texture(self):
         h, w = 480, 640
@@ -324,6 +344,8 @@ class ZoomPanCameraWidget(Image):
 
     def _redraw_overlay(self, *args):
         self.canvas.after.clear()
+        with self.canvas.after:
+            PopMatrix()         # ends the turn of the picture (canvas.before)
         x, y, w, h = self._display_rect()
         if self.show_crosshair:
             # The middle of the whole frame (the optical axis), also when
@@ -375,6 +397,8 @@ class ZoomPanCameraWidget(Image):
         vx0, vy0, vx1, vy1 = self.roi_view
         u = (fx - vx0) / max(vx1 - vx0, 1e-9)
         v = (fy - vy0) / max(vy1 - vy0, 1e-9)
+        if self.turned:
+            u, v = 1.0 - u, 1.0 - v
         return x + u * w, y + (1.0 - v) * h
 
     def _widget_to_frac(self, px: float, py: float) -> tuple[float, float]:
@@ -382,6 +406,8 @@ class ZoomPanCameraWidget(Image):
         vx0, vy0, vx1, vy1 = self.roi_view
         u = min(max((px - x) / max(w, 1e-9), 0.0), 1.0)
         v = min(max(1.0 - (py - y) / max(h, 1e-9), 0.0), 1.0)
+        if self.turned:
+            u, v = 1.0 - u, 1.0 - v
         return vx0 + u * (vx1 - vx0), vy0 + v * (vy1 - vy0)
 
     def _in_image(self, px: float, py: float) -> bool:
@@ -494,9 +520,10 @@ class ZoomPanCameraWidget(Image):
                 # Where in the picture the mouse is (fractions, y down):
                 # for a view that zooms about it.
                 x, y, w, h = self._display_rect()
-                self.scroll_frac = (
-                    min(max((touch.x - x) / max(w, 1e-9), 0.0), 1.0),
-                    min(max(1.0 - (touch.y - y) / max(h, 1e-9), 0.0), 1.0))
+                sf = (min(max((touch.x - x) / max(w, 1e-9), 0.0), 1.0),
+                      min(max(1.0 - (touch.y - y) / max(h, 1e-9), 0.0), 1.0))
+                self.scroll_frac = (1.0 - sf[0], 1.0 - sf[1]) \
+                    if self.turned else sf
                 if self.on_focus_scroll:
                     self.on_focus_scroll(1 if touch.button == 'scrolldown' else -1)
                 return True
@@ -511,6 +538,8 @@ class ZoomPanCameraWidget(Image):
                         dx_px = fx * self._frame_px_w
                         # Screen +y is up; image rows grow downward.
                         dy_px = -fy * self._frame_px_h
+                        if self.turned:     # in the picture's own pixels
+                            dx_px, dy_px = -dx_px, -dy_px
                         if self.on_image_double_click:
                             self.on_image_double_click(dx_px, dy_px)
                         return True

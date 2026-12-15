@@ -2619,6 +2619,31 @@ class CalTarget:
     marked_stage_um: tuple[float, float] | None = None
 
 
+# The Lumascope's stage against a plate in its holder (as the stock
+# software has it: "plate coordinates from top left, stage coordinates
+# from bottom right"): stage +X goes toward column 1 and stage +Y toward
+# row A, so A1 is at the HIGH-X, HIGH-Y corner of the travel.
+STAGE_AXES = (-1.0, -1.0)
+# The camera picture against the stage: when the stage moves +X the
+# picture's content moves toward -x, and the same in y (measured with the
+# 4x and the 10x; the image-motion calibration gives it for the lens in use).
+IMAGE_AXES = (-1.0, -1.0)
+
+
+def view_turned(image_axes, plate_axes) -> bool:
+    """Whether the camera picture is the plate seen turned by 180 degrees.
+
+    ``image_axes``: the signs of the picture's shift for stage +X and +Y;
+    ``plate_axes``: the signs of the stage move for plate +x (toward the
+    last column) and +y (toward the last row). Going toward the last
+    column the stage moves by plate_axes[0], the picture's content by
+    image_axes[0] * plate_axes[0], and the view the other way: when that
+    product is positive the view pans LEFT in the picture while it goes
+    RIGHT on the plate (and the same in y)."""
+    return image_axes[0] * plate_axes[0] > 0 and \
+        image_axes[1] * plate_axes[1] > 0
+
+
 class PlateCalibration:
     """LAS X-style plate calibration.
 
@@ -2914,6 +2939,37 @@ class PlateCalibration:
         lw = self.labware
         return (float(rel[0]) + lw.a1_offset_x_mm,
                 float(rel[1]) + lw.a1_offset_y_mm)
+
+    def backwards(self) -> bool:
+        """Whether this calibration has the plate the wrong way round for
+        the Lumascope's stage (``STAGE_AXES``): the last column toward
+        stage +X and the last row toward stage +Y. That is what a guided
+        calibration gave while the guide went to the wrong corner: the
+        well it called A1 was the last well of the last row."""
+        if self.matrix is None:
+            return False
+        M = np.asarray(self.matrix, dtype=np.float64)
+        return bool(M[0, 0] * STAGE_AXES[0] < 0 and M[1, 1] * STAGE_AXES[1] < 0)
+
+    def turn_180(self) -> None:
+        """The same measured plate with its wells named the other way
+        round: what was called A1 is the last well of the last row, and
+        the other way about. The marks are dropped (they were of wells
+        under their old names)."""
+        if self.matrix is None or self.a1_center_stage_um is None:
+            return
+        lw = self.labware
+        M = np.asarray(self.matrix, dtype=np.float64)
+        span = np.array([(lw.cols - 1) * lw.spacing_x_mm,
+                         (lw.rows - 1) * lw.spacing_y_mm], dtype=np.float64)
+        a1 = np.asarray(self.a1_center_stage_um, dtype=np.float64) + M @ span
+        self.a1_center_stage_um = (float(a1[0]), float(a1[1]))
+        M = -M
+        self.matrix = [[float(M[0, 0]), float(M[0, 1])],
+                       [float(M[1, 0]), float(M[1, 1])]]
+        for t in self.targets:
+            t.marked_stage_um = None
+        self.index = 0
 
     def to_dict(self) -> dict:
         return {

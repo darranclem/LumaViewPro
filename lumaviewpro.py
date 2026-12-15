@@ -358,6 +358,8 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
     acq_plan = StringProperty('')
     acq_info = StringProperty('')
     acq_in_memory = BooleanProperty(False)
+    # The camera view drawn turned by 180 degrees (see _refresh_view_turned).
+    view_turned = BooleanProperty(False)
     # The last acquisition shown as ONE image in the camera view (all
     # its tiles), with its shading divided out or not.
     acq_review_on = BooleanProperty(False)
@@ -476,8 +478,10 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
 
         # Stage/plate mapping calibration
         self.a1_stage_um: tuple[float, float] | None = None
-        self.plate_sign_x = 1.0    # +1: stage +X moves toward column 12
-        self.plate_sign_y = 1.0    # +1: stage +Y moves toward row H
+        # The stage against the plate (acq.STAGE_AXES: on the Lumascope
+        # stage +X goes toward column 1 and +Y toward row A; +1 would be
+        # toward column 12 / row H).
+        self.plate_sign_x, self.plate_sign_y = acq.STAGE_AXES
         self.base_um_per_px = DEFAULT_UM_PER_PX
         self.img_sign_x = 1.0      # double-click-to-center direction trims
         self.img_sign_y = 1.0
@@ -554,6 +558,9 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
             Clock.schedule_once(self._bring_to_front, delay)
         self.root_widget = self.root
         Clock.schedule_interval(self.acq_refresh, 1.0)
+        self._fix_old_a1_anchor()
+        Clock.schedule_interval(self._refresh_view_turned, 1.0)
+        Clock.schedule_once(self._refresh_view_turned, 0)
         viewport = self.root.ids.get('main_camera_viewport')
         if viewport:
             viewport.on_image_double_click = self._viewport_double_click
@@ -975,10 +982,11 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
             return True
         mult = 10.0 if 'shift' in (modifiers or []) else 1.0
         s = self.xy_step_um * mult
-        if key == 276:    self.jog('X', -s)
-        elif key == 275:  self.jog('X', s)
-        elif key == 273:  self.jog('Y', s)
-        elif key == 274:  self.jog('Y', -s)
+        # The arrows move the view the way they point on the plate map.
+        if key == 276:    self.jog_view(-1, 0, s)
+        elif key == 275:  self.jog_view(1, 0, s)
+        elif key == 273:  self.jog_view(0, 1, s)
+        elif key == 274:  self.jog_view(0, -1, s)
         elif key == 280:  self.jog('Z', 10.0 * mult)
         elif key == 281:  self.jog('Z', -10.0 * mult)
         else:
@@ -1475,6 +1483,76 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
             plate.zoom_to_stage()
 
     # -------------------------------------------- plate <-> stage transform
+
+    def _fix_old_a1_anchor(self):
+        """A "Set A1 = here" anchor saved while the plate was taken to lie
+        the other way round was at the last well of the last row: move it
+        to where A1 really is (once, after the labware is known)."""
+        old = getattr(self, '_a1_was_last_well', None)
+        self._a1_was_last_well = None
+        if not old or not self.a1_stage_um:
+            return
+        lw = self.current_labware
+        self.a1_stage_um = (
+            self.a1_stage_um[0] + old[0] * (lw.cols - 1) * lw.spacing_x_mm * 1000.0,
+            self.a1_stage_um[1] + old[1] * (lw.rows - 1) * lw.spacing_y_mm * 1000.0)
+        self._plate_turned_note = True
+
+    def plate_axes(self) -> tuple[float, float]:
+        """The signs of the stage move toward the last column and toward
+        the last row: from the plate calibration when there is one, else
+        the directions set."""
+        if self.plate_cal is not None and self.plate_cal.matrix is not None:
+            M = self.plate_cal.matrix
+            return (1.0 if M[0][0] >= 0 else -1.0,
+                    1.0 if M[1][1] >= 0 else -1.0)
+        return (1.0 if self.plate_sign_x >= 0 else -1.0,
+                1.0 if self.plate_sign_y >= 0 else -1.0)
+
+    def _refresh_view_turned(self, *_):
+        """Whether the camera view is drawn turned by 180 degrees, so that
+        right and up in it are right and up on the plate map: from the
+        measured image motion (else the camera's usual directions) and the
+        plate's directions."""
+        if getattr(self, '_plate_turned_note', False) and self.root:
+            self._plate_turned_note = False
+            self._set_status(
+                'PLATE ORIENTATION CORRECTED: A1 is at the far corner of the '
+                'stage (it used to land on the last well). The saved plate '
+                'calibration was turned to match; positions and protocols '
+                'saved before are at the wells they were taken at, under '
+                'their old names: generate them again.')
+            self._persist()
+        try:
+            A = self._img_cal_matrix(True)
+        except Exception:
+            A = None
+        image = acq.IMAGE_AXES if A is None else (
+            1.0 if A[0][0] >= 0 else -1.0, 1.0 if A[1][1] >= 0 else -1.0)
+        turned = acq.view_turned(image, self.plate_axes())
+        if self.map_flip_x:
+            turned = False      # a mirrored map: no turn makes them agree
+        if turned != self.view_turned:
+            self.view_turned = turned
+
+    def jog_view(self, right: int, up: int, um: float | None = None):
+        """Jog the way the arrows point ON THE PLATE MAP (and in the camera
+        view, which is drawn the same way round): right is toward the last
+        column, up toward row A, whatever way the stage's own axes run."""
+        if not self.stage_connected:
+            return
+        step = float(self.xy_step_um if um is None else um)
+        sx, sy = self.plate_axes()
+        if self.map_flip_x:
+            right = -right
+        dx = right * sx * step          # toward the last column
+        dy = -up * sy * step            # up = toward the first row
+        if dx and dy:
+            self.jog_xy(dx, dy)
+        elif dx:
+            self.jog('X', dx)
+        elif dy:
+            self.jog('Y', dy)
 
     def _default_a1_stage(self) -> tuple[float, float]:
         """Approximate A1 position assuming the plate is centered on the
@@ -8202,6 +8280,7 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
         payload = {
             'channel_settings': acq.channel_settings_to_dict(self.channel_settings),
             'a1_stage_um': self.a1_stage_um,
+            'plate_axes_v2': True,
             'plate_sign_x': self.plate_sign_x,
             'plate_sign_y': self.plate_sign_y,
             'base_um_per_px': self.base_um_per_px,
@@ -8361,8 +8440,18 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                                      bool(d.get('af_each_cycle_on', True)))
             a1 = d.get('a1_stage_um')
             self.a1_stage_um = tuple(a1) if a1 else None
-            self.plate_sign_x = float(d.get('plate_sign_x', 1.0))
-            self.plate_sign_y = float(d.get('plate_sign_y', 1.0))
+            if d.get('plate_axes_v2'):
+                self.plate_sign_x = float(d.get('plate_sign_x', acq.STAGE_AXES[0]))
+                self.plate_sign_y = float(d.get('plate_sign_y', acq.STAGE_AXES[1]))
+            else:
+                # Saved before 2026-12-15, when the plate was taken to lie
+                # the other way round on the stage (A1 landed on H12): the
+                # Lumascope's directions, and a "Set A1 = here" anchor,
+                # which was really the last well, moved to the real A1.
+                old = (float(d.get('plate_sign_x', 1.0)),
+                       float(d.get('plate_sign_y', 1.0)))
+                self.plate_sign_x, self.plate_sign_y = acq.STAGE_AXES
+                self._a1_was_last_well = old if self.a1_stage_um else None
             self.base_um_per_px = float(d.get('base_um_per_px', DEFAULT_UM_PER_PX))
             if d.get('objective_name') in self.objectives:
                 self.objective_name = d['objective_name']
@@ -8390,6 +8479,17 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                 # solution; one that cannot be right is not used.
                 if pc.complete:
                     pc.solve()
+                if pc.backwards():
+                    # Made while the guide went to the wrong corner: the
+                    # well it called A1 was the last well of the last row.
+                    pc.turn_180()
+                    self._cal_log(
+                        'stored calibration TURNED BY 180 DEGREES at launch: '
+                        'the well it called A1 is the last well of the last '
+                        'row on this stage; A1 is now at stage '
+                        f'({pc.a1_center_stage_um[0]:.0f}, '
+                        f'{pc.a1_center_stage_um[1]:.0f}) um')
+                    self._plate_turned_note = True
                 if pc.scale_ok():
                     self.plate_cal = pc
                 else:

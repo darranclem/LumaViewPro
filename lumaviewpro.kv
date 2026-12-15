@@ -1745,6 +1745,7 @@ LumaViewProMainLayout:
                 ZoomPanCameraWidget:
                     id: main_camera_viewport
                     show_crosshair: app.crosshair_on
+                    turned: app.view_turned
                     roi_tool: app.roi_tool
                 # The plate map moves in here when it is shown large
                 # (app.set_map_big); the camera view then has no width.
@@ -3214,7 +3215,7 @@ LumaViewProMainLayout:
                             background_color: ACCENT if app.xy_step_um == 5000 else PANEL2
                             on_press: app.xy_step_um = 5000
                     PanelLabel:
-                        text: 'XY step (um) - arrow keys jog too, Shift = 10x'
+                        text: 'XY step (um). Buttons and arrow keys move the view as on the plate map; Shift = 10x'
                     GridLayout:
                         cols: 3
                         spacing: '3dp'
@@ -3222,22 +3223,22 @@ LumaViewProMainLayout:
                         height: '96dp'
                         Widget:
                         FlatButton:
-                            text: 'Y +'
-                            on_press: app.jog('Y', app.xy_step_um)
+                            text: 'Up'
+                            on_press: app.jog_view(0, 1)
                         Widget:
                         FlatButton:
-                            text: 'X -'
-                            on_press: app.jog('X', -app.xy_step_um)
+                            text: 'Left'
+                            on_press: app.jog_view(-1, 0)
                         FlatButton:
                             text: 'Center'
                             on_press: app.goto_center()
                         FlatButton:
-                            text: 'X +'
-                            on_press: app.jog('X', app.xy_step_um)
+                            text: 'Right'
+                            on_press: app.jog_view(1, 0)
                         Widget:
                         FlatButton:
-                            text: 'Y -'
-                            on_press: app.jog('Y', -app.xy_step_um)
+                            text: 'Down'
+                            on_press: app.jog_view(0, -1)
                         Widget:
                     GridLayout:
                         cols: 4
