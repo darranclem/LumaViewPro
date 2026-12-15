@@ -167,16 +167,16 @@ class ExperimentWizardMixin:
             self.set_view_mode('plate')
         self.wiz_active = True
         self._wiz_goto(0)
-        # The window arranged for the wizard: the plate map on the left,
-        # the camera in the middle, the wizard (with the colour controls)
-        # on the right (wizard_layout.py).
+        # The window stays as it is (controls left, plate map / camera in
+        # the middle, the wizard right); its column is made wide enough
+        # (wizard_layout.py).
         self.wiz_layout(True)
 
     def wiz_open_tool(self, key: str):
         """Open one wizard step by itself, for manual work: its tools
         appear in the wizard panel without going through the steps before
-        it, in the wizard's layout (wizard_layout.py: plate map on the
-        left, the other panels folded). Close ends it as usual."""
+        it. The window stays as it is (wizard_layout.py). Close ends it as
+        usual."""
         index = next((i for i, s in enumerate(WIZARD_STEPS) if s[0] == key),
                      None)
         if index is None:

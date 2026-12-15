@@ -1433,10 +1433,6 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
         if None in (plate, home, holder, viewport) or \
                 bool(big) == self.map_big:
             return
-        if getattr(self, 'wiz_layout_on', False):
-            # The wizard has the plate map on the left, the camera in the
-            # middle (wizard_layout.py).
-            return
         plate = getattr(plate, '__self__', plate)   # keep it alive unparented
         if plate.parent is not None:
             plate.parent.remove_widget(plate)
