@@ -421,3 +421,56 @@ def test_a_time_lapse_tiff_with_the_channels_separate_from_the_video_formats(tmp
     finally:
         dv.HYPERSTACK_BYTES = old
     assert snapshot(folder) == before
+
+
+def test_only_the_products_asked_for_are_kept(tmp_path):
+    """Owner's rule, 2026-12-15: the raw data is safe in the run; the
+    processing gives exactly the products ticked, no product a second copy
+    of another; everything by default."""
+    folder, cat = run_and_cat(tmp_path, timepoints=3, planes=1)
+    before = snapshot(folder)
+    lapses = [f'{dv.TIMELAPSE_DIR}/{w}_{c}_timelapse.tif'
+              for w in ('B2', 'C3') for c in ('BF', 'GREEN')]
+    # Time-lapses only: the stitched pictures are a working step, removed.
+    out = dv.process_run(cat, str(tmp_path / 'out'), stamp='a', stitched=False,
+                         composite=False, composite_timelapses=False)
+    names = files_in(out)
+    assert sorted(n for n in names if not n.startswith('shading/')
+                  and n != dv.PROCESSED_FILE) == lapses
+    doc = read_doc(out)
+    assert doc['keep_stitched'] is False and len(doc['files']) == 6
+    assert all(r['removed'] for r in doc['files'])
+    with tifffile.TiffFile(os.path.join(out, lapses[0])) as tf:
+        assert tf.asarray().shape[0] == 3                      # every timepoint
+    # carried on: nothing is stitched again (they were removed on purpose)
+    again = dv.process_run(cat, out, carry_on=True, stitched=False, composite=False,
+                           composite_timelapses=False)
+    assert again == out and files_in(out) == names
+    # Composite slices only.
+    out = dv.process_run(cat, str(tmp_path / 'out'), stamp='b', stitched=False,
+                         timelapses=False)
+    names = files_in(out)
+    assert not stitched_in(names) and not [n for n in names if n.startswith(
+        (dv.TIMELAPSE_DIR, dv.COMPOSITE_DIR))]
+    assert len([n for n in names if n.startswith(dv.SLICES_DIR + '/')]) == 6
+    # The channel time-lapses without the composite one.
+    out = dv.process_run(cat, str(tmp_path / 'out'), stamp='c', composite=False,
+                         composite_timelapses=False)
+    names = files_in(out)
+    assert len(stitched_in(names)) == 6 and not [n for n in names if n.startswith(
+        (dv.SLICES_DIR, dv.COMPOSITE_DIR))]
+    # Channels left out: only GREEN, so nothing to composite.
+    out = dv.process_run(cat, str(tmp_path / 'out'), ['GREEN'], stamp='d')
+    doc = read_doc(out)
+    assert doc['channels'] == ['GREEN']
+    assert all(r['colours'] == ['GREEN'] for r in doc['files'])
+    # Nothing asked for: refused, nothing made.
+    with pytest.raises(ValueError, match='nothing to make'):
+        dv.process_run(cat, str(tmp_path / 'out'), stamp='e', stitched=False,
+                       composite=False, timelapses=False)
+    # A single timepoint has no time-lapse: its stitched picture is kept.
+    folder1 = make_run(tmp_path / 'data' / 'protocol_one', 'position', timepoints=1)
+    out = dv.process_run(dv.open_folder(folder1), str(tmp_path / 'out'), stamp='f',
+                         stitched=False, composite=False)
+    assert len(stitched_in(files_in(out))) == 2
+    assert snapshot(folder) == before

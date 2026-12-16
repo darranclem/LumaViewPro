@@ -774,6 +774,13 @@ class DataViewer:
         self._colours: list = []
         self.max_proj = False
         self.shade_on = True            # PROCESS: one flat field per channel divided out
+        # PROCESS: which products are made (all by default; the stitched
+        # pictures always, the others are made from them).
+        self.out_stitched = True        # 1_stitched_flattened kept
+        self.out_composite = True       # 2_composite_slices
+        self.out_lapses = True          # 3_timelapse_channels
+        self.out_composite_lapse = True  # 4_composite_timelapse
+        self._proc_chan_btns: dict = {}
         self.stitch_ref = 'auto'        # PROCESS: the colour the tiles are placed by
         self._last_out = ''             # the folder last processed into / videos went to
         self._seen: set = set()         # wells already shown stitched (no quick view first)
@@ -1047,6 +1054,12 @@ class DataViewer:
                  size=lambda w, v: (setattr(line, 'size', (v[0], dp(2))),
                                     setattr(line, 'pos', (w.x, w.y + v[1] - dp(2)))))
         act.add_widget(_label('PROCESS (new files, in a folder you choose)', dim=False))
+        # The channels it takes: every channel unless unticked here (the
+        # same ticks as the channel list above).
+        act.add_widget(_label('Channels in it (all unless unticked):'))
+        self.proc_chan_row = GridLayout(cols=3, size_hint_y=None, height=dp(28),
+                                        spacing=dp(2))
+        act.add_widget(self.proc_chan_row)
         self.chan_label = _label('', wrap=True)
         act.add_widget(self.chan_label)
         self.ref_spinner = _spinner([REF_AUTO], REF_AUTO, self._ref_picked)
@@ -1056,6 +1069,24 @@ class DataViewer:
         self.shade_btn = _toggle('Shading correction', lambda b: self._shade(b.state == 'down'),
                                  state='down')
         act.add_widget(self.shade_btn)
+        # What is made: the stitched pictures always (the rest is made from
+        # them); each of the others can be left out.
+        act.add_widget(_label('Made (all unless switched off; the raw data is never changed):'))
+        self.out_stitch_btn = _toggle('1  Stitched picture per well and timepoint',
+                                      lambda b: self._outputs(stitched=b.state == 'down'),
+                                      state='down')
+        act.add_widget(self.out_stitch_btn)
+        self.out_comp_btn = _toggle('2  Composite slices (2+ channels)',
+                                    lambda b: self._outputs(composite=b.state == 'down'),
+                                    state='down')
+        self.out_lapse_btn = _toggle('3  Time-lapse per channel per well',
+                                     lambda b: self._outputs(lapses=b.state == 'down'),
+                                     state='down')
+        self.out_clapse_btn = _toggle('4  Composite time-lapse (2+ channels)',
+                                      lambda b: self._outputs(clapse=b.state == 'down'),
+                                      state='down')
+        for b in (self.out_comp_btn, self.out_lapse_btn, self.out_clapse_btn):
+            act.add_widget(b)
         act.add_widget(_row(_button('Preview (this well, this timepoint)', self.preview)))
         go = _button('START processing\n(all wells, all timepoints)...', self.process_all,
                      accent=True, height=dp(44), halign='center', valign='middle')
@@ -1280,6 +1311,15 @@ class DataViewer:
             self._chan_btns[c] = b
             self.comp_row.add_widget(b)
         self.comp_row.height = dp(30) * max((len(colours) + 2) // 3, 1)
+        # The same ticks in PROCESS, beside its START button.
+        self.proc_chan_row.clear_widgets()
+        self._proc_chan_btns = {}
+        for c in colours:
+            b = _toggle(c, lambda b, c=c: self._tick(c, b.state == 'down'),
+                        state='normal' if c in sel.colours else 'down')
+            self._proc_chan_btns[c] = b
+            self.proc_chan_row.add_widget(b)
+        self.proc_chan_row.height = dp(30) * max((len(colours) + 2) // 3, 1)
         # (the reference channel stays when the new data has it)
         self.ref_spinner.values = [REF_AUTO] + colours
         if self.stitch_ref not in colours:
@@ -1416,12 +1456,12 @@ class DataViewer:
             self._paint_tick(b, key in self.sel.wells)
         for (group, site), b in self._site_ticks.items():
             self._paint_tick(b, self.sel.tile_rejected(group, site))
-        for c, b in self._chan_btns.items():
+        for c, b in list(self._chan_btns.items()) + list(self._proc_chan_btns.items()):
             b.state = 'normal' if c in sel.colours else 'down'
         kept = sel.keep_colours(self._colours)
         self.chan_label.text = (f'{len(kept)} of {len(self._colours)} channels: '
-                                + (' '.join(kept) or 'none ticked')
-                                + ' (the channel ticks above)')
+                                + (' '.join(kept) or 'NONE: tick at least one'))
+        self._outputs()
 
     @staticmethod
     def _paint_tick(b, rejected: bool):
@@ -1812,6 +1852,31 @@ class DataViewer:
     def _shading_picked(self, text):
         self.shading = next((m for m, t in dv.SHADING_LABELS.items() if t == text), 'none')
         self.request(keep_view=True)
+
+    def _outputs(self, composite=None, lapses=None, clapse=None, stitched=None):
+        """Which products PROCESS makes; only those are kept. The composite
+        ones need two channels or more; the composite time-lapse is
+        assembled from the one-channel ones, so it goes when they go."""
+        if stitched is not None:
+            self.out_stitched = stitched
+        if composite is not None:
+            self.out_composite = composite
+        if lapses is not None:
+            self.out_lapses = lapses
+        if clapse is not None:
+            self.out_composite_lapse = clapse
+        if not hasattr(self, 'out_comp_btn'):
+            return
+        n = len(self._selection().keep_colours(getattr(self, '_colours', [])))
+        many = n > 1
+        self.out_comp_btn.disabled = not many
+        self.out_lapse_btn.disabled = False
+        self.out_clapse_btn.disabled = not (many and self.out_lapses)
+        self.out_stitch_btn.state = 'down' if self.out_stitched else 'normal'
+        self.out_comp_btn.state = 'down' if self.out_composite else 'normal'
+        self.out_lapse_btn.state = 'down' if self.out_lapses else 'normal'
+        self.out_clapse_btn.state = 'down' if (self.out_composite_lapse
+                                               and self.out_lapses) else 'normal'
 
     def _shade(self, on: bool):
         self.shade_on = on
@@ -2715,13 +2780,21 @@ class DataViewer:
         shade = self.shade_on
         ref = self.stitch_ref
         ranges = {c: v for c, v in self.ranges.items() if c in channels}
+        many = len(channels) > 1
+        outputs = dict(stitched=self.out_stitched,
+                       composite=self.out_composite and many,
+                       timelapses=self.out_lapses,
+                       composite_timelapses=self.out_lapses and self.out_composite_lapse)
+        if not (outputs['stitched'] or outputs['composite'] or outputs['timelapses']):
+            self.say_job('Nothing to make: switch on at least one of 1 - 4')
+            return
 
         def go(dest, carry):
             def fn(cancel):
                 folder = dv.process_run(cat, dest, channels, shade, sel,
                                         status_cb=self.say_job, cancel=cancel,
                                         groups=groups, run=label, carry_on=carry,
-                                        ref=ref, ranges=ranges)
+                                        ref=ref, ranges=ranges, **outputs)
                 self._last_out = folder
                 doc = dv.processed_info(folder) or {}
                 left = [f'{c}: {w}' for c, w in (doc.get('gains') or {}).items()

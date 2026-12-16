@@ -2997,7 +2997,8 @@ def _processed_well_frames(folder: str, doc: dict, g: str, channels=None, timepo
                            cancel=None):
     """A well's stitched files in a processed folder, one timepoint at a
     time, every colour and plane: (timepoint, seconds, {(z, colour): plane})."""
-    recs = sorted((r for r in doc.get('files', ()) if r.get('well') == g),
+    recs = sorted((r for r in doc.get('files', ())
+                   if r.get('well') == g and not r.get('removed')),
                   key=lambda r: int(r.get('timepoint', 0)))
     want = None if timepoints is None else {int(t) for t in timepoints}
     for rec in recs:
@@ -3018,13 +3019,38 @@ def _processed_well_frames(folder: str, doc: dict, g: str, channels=None, timepo
                 if channels is None or c in channels}
 
 
+def _drop_stitched(folder: str, doc: dict, g: str) -> None:
+    """Remove well ``g``'s stitched pictures that were only a working step
+    (they stay listed, with ``removed``), and its folder when it is empty."""
+    gone_dirs = set()
+    for r in doc.get('files', ()):
+        if r.get('well') != g or r.get('removed'):
+            continue
+        path = os.path.join(folder, *str(r['file']).split('/'))
+        try:
+            if os.path.exists(path):
+                os.remove(path)
+            r['removed'] = 'working step of the time-lapses'
+            gone_dirs.add(os.path.dirname(path))
+        except OSError:
+            pass
+    for d in gone_dirs:
+        for x in (d, os.path.dirname(d)):
+            try:
+                if os.path.basename(x) and not os.listdir(x):
+                    os.rmdir(x)
+            except OSError:
+                pass
+
+
 def _colour_lapses(folder: str, cat: Catalogue, g: str, doc: dict, guard,
                    ranges: dict, status_cb=None, cancel=None) -> list[dict]:
     """``3_timelapse_channels/<well>_<colour>_timelapse.tif``: ONE time-lapse
     per colour of the well (every timepoint and plane, the colour's LUT and
     fixed brightness), from the well's stitched files; [] for a single
     timepoint."""
-    recs = sorted((r for r in doc.get('files', ()) if r.get('well') == g),
+    recs = sorted((r for r in doc.get('files', ())
+                   if r.get('well') == g and not r.get('removed')),
                   key=lambda r: int(r['timepoint']))
     if len({int(r['timepoint']) for r in recs}) < 2:
         return []
@@ -3117,7 +3143,8 @@ def process_run(cat: Catalogue, dest_root: str, channels=None, shading: bool = T
                 carry_on: bool = False, level: int = 0, max_pixels: float = FILE_PIXELS,
                 stamp: str | None = None, ref=None, composite: bool = True,
                 ranges: dict | None = None, tints: dict | None = None,
-                timelapses: bool = True) -> str:
+                timelapses: bool = True, composite_timelapses: bool = True,
+                stitched: bool = True) -> str:
     """Every kept well of a run at every kept timepoint, shading-corrected
     and stitched as one picture, in a NEW folder
     ``<dest_root>/<run folder's name>_processed_<YYYYmmdd_HHMM>``:
@@ -3142,6 +3169,14 @@ def process_run(cat: Catalogue, dest_root: str, channels=None, shading: bool = T
       ``4_composite_timelapse/<well>_composite_timelapse.tif``: the colours
       SEPARATE in one hyperstack (``write_channel_timelapse``: colours,
       brightness and channels adjustable in Fiji, playable);
+      (``composite_timelapses`` False: the one-colour time-lapses only);
+    - only what is asked for is kept (owner's rule, 2026-12-15: the raw data
+      is safe in the run, so no product is a second copy of another).
+      ``stitched`` False: the stitched pictures of 1_stitched_flattened are
+      not kept. When a time-lapse is made from them they are written as a
+      working step and removed once the well's time-lapses are written
+      (``processing.json`` lists them with ``removed``); a well with one
+      timepoint has no time-lapse, so its stitched picture is kept;
     - ``shading/gain_<colour>.npy``: the flat fields that were divided out;
     - ``processing.json``: the run it is from, the colours, the shading, the
       reference colour, what was rejected, and every file with what went
@@ -3173,10 +3208,21 @@ def process_run(cat: Catalogue, dest_root: str, channels=None, shading: bool = T
         raise ValueError('every well is rejected')
     reference = stitch_ref_of(cat, ref)
     composite = bool(composite) and len(channels) > 1
+    timelapses = bool(timelapses)
+    composite_timelapses = timelapses and bool(composite_timelapses) and len(channels) > 1
+    stitched = bool(stitched)
+    if not (stitched or composite or timelapses):
+        raise ValueError('nothing to make: switch on at least one product')
     settings = {'channels': list(channels), 'shading': bool(shading), 'level': int(level),
                 'rejected': sel.to_json()['rejected'], 'stitch_reference': reference,
-                'composite': composite}
-    defaults = {'stitch_reference': 'auto', 'composite': False}
+                'composite': composite, 'timelapse_channels': timelapses,
+                'timelapse_composite': composite_timelapses,
+                'keep_stitched': stitched}
+    # (folders made before these were switches had them on)
+    defaults = {'stitch_reference': 'auto', 'composite': False,
+                'timelapse_channels': True,
+                'timelapse_composite': len(channels) > 1,
+                'keep_stitched': True}
     ranges_view = dict(ranges or {})        # (``ranges`` is the file's below)
     sources = _sources(cat)
     if carry_on:
@@ -3272,7 +3318,8 @@ def process_run(cat: Catalogue, dest_root: str, channels=None, shading: bool = T
         gname = _clean(cat.groups[g].name)
         rel = f'{STITCHED_DIR}/{gname}/{gname}_t{int(t) + 1:04d}.tiff'
         path = os.path.join(folder, *rel.split('/'))
-        if rel in mine and os.path.exists(path):
+        rec_done = next((r for r in doc['files'] if r.get('file') == rel), None)
+        if rel in mine and (os.path.exists(path) or (rec_done or {}).get('removed')):
             continue                    # carried on: done already
         if status_cb is not None:
             left = (f' ... {eta_text((time.monotonic() - t_start) / made * (len(jobs) - n))}'
@@ -3291,21 +3338,26 @@ def process_run(cat: Catalogue, dest_root: str, channels=None, shading: bool = T
         have, zlist, planes = got['colours'], got['z'], got['planes']
         first = planes[(0, have[0])]
         ranges = {c: op.display_range(planes[(len(zlist) // 2, c)]) for c in have}
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = path + '.part'
-        op.write_hyperstack(tmp, (planes[(i, c)] for i in range(len(zlist)) for c in have),
-                            len(zlist), have, first.shape[0], first.shape[1], first.dtype,
-                            ranges=ranges, um_per_px=got['um_per_px'] or 0.0,
-                            info='LumaViewPro processed: '
-                                 + '; '.join(f'{c}: {got["how"][c]}' for c in have))
-        _swap(tmp, path)
+        # Written when it is kept, or as the working step of a time-lapse.
+        write_it = stitched or timelapses
+        if write_it:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = path + '.part'
+            op.write_hyperstack(tmp, (planes[(i, c)] for i in range(len(zlist)) for c in have),
+                                len(zlist), have, first.shape[0], first.shape[1], first.dtype,
+                                ranges=ranges, um_per_px=got['um_per_px'] or 0.0,
+                                info='LumaViewPro processed: '
+                                     + '; '.join(f'{c}: {got["how"][c]}' for c in have))
+            _swap(tmp, path)
+        doc['files'] = [r for r in doc['files'] if r.get('file') != rel]
         doc['files'].append({'file': rel, 'well': g, 'timepoint': int(t) + 1,
                              'time_s': time_of(cat, t, g), 'colours': have,
                              'z_planes': [z + 1 for z in zlist], 'tiles_used': got['tiles'],
                              'um_per_px': got['um_per_px'],
                              'width': int(first.shape[1]), 'height': int(first.shape[0]),
                              'ranges': {c: [float(v) for v in ranges[c]] for c in have},
-                             'stitch_reference': reference, 'how': got['how']})
+                             'stitch_reference': reference, 'how': got['how'],
+                             **({} if write_it else {'removed': 'not asked for'})})
         mine.add(rel)
         if composite and len(have) > 1:
             fixed = doc['composite_ranges'].setdefault(g, {})
@@ -3347,11 +3399,18 @@ def process_run(cat: Catalogue, dest_root: str, channels=None, shading: bool = T
             doc['timelapses'] = [r for r in doc['timelapses'] if r.get('well') != g] + lapses
             mine.update(r['file'] for r in lapses)
             _write_json(side, doc)
-            done = _assemble_composite(folder, cat, g, lapses, guard, fixed, status_cb, cancel)
-            if done is not None:
-                doc['composite_timelapses'] = [r for r in doc['composite_timelapses']
-                                               if r.get('well') != g] + [done]
-                mine.add(done['file'])
+            if composite_timelapses:
+                done = _assemble_composite(folder, cat, g, lapses, guard, fixed, status_cb,
+                                           cancel)
+                if done is not None:
+                    doc['composite_timelapses'] = [r for r in doc['composite_timelapses']
+                                                   if r.get('well') != g] + [done]
+                    mine.add(done['file'])
+                    _write_json(side, doc)
+            if not stitched:
+                # The stitched pictures were the working step of these
+                # time-lapses: not kept (the time-lapses hold every frame).
+                _drop_stitched(folder, doc, g)
                 _write_json(side, doc)
     doc['ended'] = time.strftime('%Y-%m-%d %H:%M:%S')
     doc['complete'] = True
@@ -3369,7 +3428,8 @@ def processed_frames(folder: str, well: str, channels=None, timepoints=None, z=N
     by a whole factor; ``z``: the plane wanted (from 0; None: the middle of
     those in the file)."""
     doc = processed_info(folder) or {}
-    files = sorted((f for f in doc.get('files', ()) if f.get('well') == well),
+    files = sorted((f for f in doc.get('files', ())
+                    if f.get('well') == well and not f.get('removed')),
                    key=lambda f: f.get('timepoint', 0))
     want_t = None if timepoints is None else {int(t) for t in timepoints}
     for rec in files:
@@ -3456,7 +3516,10 @@ def make_videos(cat: Catalogue, dest: str, wells, fmt: str = 'mp4', fps: float =
         ps = [p for p in cat.groups[g].positions.values() if p.site not in sel.tiles_of(g)]
         ts = sel.timepoints(sorted({t for p in ps for t in p.parts}))
         fixed = dict(ranges or {})
-        ready = done_doc is not None and any(f.get('well') == g for f in done_doc['files'])
+        # (a processed folder whose stitched pictures were not kept is
+        # stitched again for the video)
+        ready = done_doc is not None and any(f.get('well') == g and not f.get('removed')
+                                             for f in done_doc['files'])
 
         def frames(g=g, name=name, ts=ts, fixed=fixed, ready=ready):
             if ready:
@@ -3508,6 +3571,7 @@ def make_videos(cat: Catalogue, dest: str, wells, fmt: str = 'mp4', fps: float =
                 source = _processed_well_frames(dest, done_doc, g, channels, ts, cancel)
                 times = [f.get('time_s') for f in sorted(
                     (f for f in done_doc['files'] if f.get('well') == g
+                     and not f.get('removed')
                      and int(f['timepoint']) - 1 in ts), key=lambda f: int(f['timepoint']))]
                 um = next((f.get('um_per_px') for f in done_doc['files']
                            if f.get('well') == g and f.get('um_per_px')), None)
