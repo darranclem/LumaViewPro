@@ -740,3 +740,38 @@ def test_the_autofocus_range_is_searched_around_the_point_z():
     assert (w.step_um, w.channel) == (2, 'GREEN')
     low = acq.af_window(20.0, cfg)            # never below the bottom of travel
     assert (low.z_bottom_um, low.z_top_um) == (0.0, 100.0)
+
+
+def test_round_time_is_exposures_plus_ten_percent():
+    import experiment as ex
+    # 4 positions x (BF 20 ms + GREEN 3 planes x 100 ms)
+    exp = ([20.0] + [100.0] * 3) * 4
+    assert abs(ex.round_time_s(exp) - 1.28 * 1.1) < 1e-9
+    assert ex.round_time_s([]) == 0.0
+    t = ex.round_time_text(16, 120.0, interval_s=60.0, cycles=5)
+    assert 'LONGER' in t and '16 images' in t
+    t = ex.round_time_text(16, 30.0, interval_s=60.0, cycles=5)
+    assert 'Shortest interval' in t
+    assert 'no images' in ex.round_time_text(0, 0.0)
+
+
+def test_the_focus_moves_only_where_it_has_to():
+    """Owner's wish, 2026-12-17: the objective is lowered for a move only
+    when the well changes; within a position only a colour's offset or a
+    z-stack moves it."""
+    import experiment as ex
+
+    def pos(well, x=0.0, y=0.0):
+        return {'well': well, 'x_um': x, 'y_um': y}
+    assert ex.needs_clearance(None, pos('B2'))                 # from the AF point
+    assert not ex.needs_clearance(pos('B2'), pos('B2', 900.0))  # next tile
+    assert ex.needs_clearance(pos('B2'), pos('B3', 9000.0))     # next well
+    assert ex.needs_clearance(pos('B2'), pos(None))
+    assert not ex.needs_clearance(pos(None), pos(None, 1000.0, 1000.0))
+    assert ex.needs_clearance(pos(None), pos(None, 5000.0))
+    # one focus height for every colour: no move after arriving there
+    assert ex.focus_moves([100.0, 100.0, 100.0], start=100.0) == 0
+    # BF at the focus, GREEN 3 um above: one move per position
+    assert ex.focus_moves([100.0, 103.0], start=100.0) == 1
+    assert ex.focus_moves([100.0, 100.02], start=100.0) == 0   # below tolerance
+    assert ex.focus_moves([1.0, 2.0, 3.0]) == 3

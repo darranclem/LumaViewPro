@@ -191,6 +191,7 @@ AF_TEMPLATE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
 # logs/errors.log (see run_guard).
 import run_guard
 run_guard.install(LOGS_DIR)
+import post_process
 import run_mirror
 import run_space
 import fast_timelapse
@@ -405,6 +406,8 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
     buffer_gb = NumericProperty(300.0)
     buffer_delete_on = BooleanProperty(True)
     buffer_info = StringProperty('')
+    # One round of the protocol with no gaps (round_text, kept up once a s).
+    round_info = StringProperty('')
     lens_pos_info = StringProperty('')    # work position of the lens in use
     work_at_start_on = BooleanProperty(True)   # raise to it after homing
     # The plate map is drawn as a plate is always drawn: A1 top left. (It
@@ -561,6 +564,7 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
         self._fix_old_a1_anchor()
         Clock.schedule_interval(self._refresh_view_turned, 1.0)
         Clock.schedule_once(self._refresh_view_turned, 0)
+        Clock.schedule_interval(self._refresh_round_info, 1.0)
         viewport = self.root.ids.get('main_camera_viewport')
         if viewport:
             viewport.on_image_double_click = self._viewport_double_click
@@ -4426,6 +4430,83 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                                       self.use_z_offsets_on))
         return images, images * plane_mb / 1024.0
 
+    def round_estimate(self) -> tuple[int, float]:
+        """(images, seconds) of one round of the protocol as it is set up
+        now, with no gaps: every image's exposure (positions x colours x
+        planes) plus 10 % for the autofocus and the moves."""
+        channels = [ch for ch in CHANNELS if self.channel_settings[ch].enabled]
+        exposures = []
+        for p in (self.protocol_positions or []):
+            opt = self.zstack_optout.get(p.get('well') or '', ())
+            for ch in channels:
+                cs = self.channel_settings[ch]
+                n = 1 if ('*' in opt or ch in opt) else len(
+                    acq.zstack_planes(0.0, cs, self.use_z_offsets_on))
+                exposures += [cs.exposure_ms] * n
+        return len(exposures), experiment.round_time_s(exposures)
+
+    def round_text(self, *_) -> str:
+        """The round time for the PROTOCOL panel and the wizard."""
+        try:
+            ids = self.root.ids
+            cycles = max(int(self._f(ids.protocol_cycles_input.text, 1)), 1)
+            interval_s = max(self._f(ids.protocol_interval_input.text, 5.0),
+                             0.0) * 60.0
+            images, secs = self.round_estimate()
+            return experiment.round_time_text(images, secs, interval_s, cycles)
+        except Exception as e:
+            return f'(round time: {e})'
+
+    def _post_process_later(self, run_dir: str, mirror, run_log,
+                            video: bool):
+        """Processing after the run (post_process.py), on a thread of its
+        own: once the copying to the run's final folder is through (a run
+        written straight there: at once)."""
+        ref = self.stitch_ref
+
+        def work():
+            if mirror is not None:
+                mirror.wait()
+                if not mirror.complete:
+                    msg = ('PROCESSING AFTER THE RUN not done: the run is '
+                           'not all on the drive yet (process it in DATA '
+                           'VIEWER once it is)')
+                    self._set_status(msg)
+                    try:
+                        run_log.write(msg)
+                    except Exception:
+                        pass
+                    return
+
+            def log(text):
+                # run.log of the run's final folder (the local one is no
+                # longer copied once the copying is through)
+                try:
+                    with open(os.path.join(run_dir, 'run.log'), 'a',
+                              encoding='utf-8') as f:
+                        f.write(time.strftime('%Y-%m-%d %H:%M:%S')
+                                + f'  {text}\n')
+                except Exception:
+                    pass
+            res = post_process.run_after(
+                run_dir, video=video, ref=ref, status_cb=self._set_status,
+                log_cb=log)
+            if res['error'] is None:
+                self._set_status(
+                    f'PROCESSING AFTER THE RUN finished in '
+                    f'{experiment.duration_text(res["seconds"])}: '
+                    f'{res["folder"]}')
+            else:
+                run_guard.log_error(f'processing after the run: '
+                                    f'{res["error"]}')
+        threading.Thread(target=work, name='post-process',
+                         daemon=True).start()
+
+    def _refresh_round_info(self, *_):
+        text = self.round_text()
+        if text != self.round_info:
+            self.round_info = text
+
     def refresh_buffer_info(self, *_):
         """What the local buffer does for the folders and protocol as they
         are set now (shown under the buffer settings)."""
@@ -4975,6 +5056,8 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
             'stitch_on': bool(self.stitch_on),
             'run_shading': self.run_shading,
             'stitch_ref': self.stitch_ref,
+            'post_process_on': bool(self.post_process_on),
+            'post_video_on': bool(self.post_video_on),
             # What 'flatten' does (SHADING / FIELD FLATTENING): the shape,
             # the strength and the colours.
             'field_flatten': {k: v for k, v in self.flat_to_settings().items()
@@ -5096,6 +5179,8 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                 self.run_shading = d['run_shading']
             if d.get('stitch_ref') in list(acq.CHANNELS) + ['auto']:
                 self.stitch_ref = d['stitch_ref']
+            self.post_process_on = bool(d.get('post_process_on', True))
+            self.post_video_on = bool(d.get('post_video_on', True))
             # (A protocol from before it has none: the panel is left as it is.)
             self.flat_from_settings({'field_flatten': d.get('field_flatten')})
             self.positions_objective = (d.get('positions_objective')
@@ -7824,6 +7909,9 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                     'stopped by the user' if cancel.is_set() else 'finished'),
                     keep_active=bool(ending))
                 self._active_run = None
+                if self.post_process_on and not ending:
+                    self._post_process_later(keep_dir, mirror, run_log,
+                                             bool(self.post_video_on))
                 if mirror is not None:
                     if proc is None or not state.get('proc_told'):
                         # Nothing more is written to the run folder.
@@ -7840,6 +7928,7 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
             """One position went wrong: log it and go on with the next,
             unless it keeps happening or the disk is full."""
             state['failed'] += 1
+            zmoves['z'] = None      # where the focus is: not known now
             state['log'].error(what, exc)
             try:
                 self.hw.leds_off()
@@ -7873,6 +7962,10 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
         # which follows the focus found there: a slow drift over a long
         # run does not walk out of it.
         af_state = {'missed': 0}
+        # Focus moves of the current timepoint (_position): the position
+        # imaged last, the height the focus was last sent to (None: unknown,
+        # e.g. after the autofocus), moves made, moves with the clearance.
+        zmoves = {'prev': None, 'z': None, 'n': 0, 'cleared': 0}
 
         def _wait_next(cyc, t0) -> bool:
             """Wait until the next timepoint is due; False if stopped."""
@@ -8083,6 +8176,7 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                         break
 
                 drift = self.surface.drift_um
+                zmoves.update(prev=None, z=None, n=0, cleared=0)
                 for pi, p in enumerate(positions):
                     if cancel.is_set():
                         break
@@ -8140,6 +8234,11 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                         state['log'].write(f'{where}: {taken} images')
                 self._persist()
                 self.watchdog.rest('run')
+                state['log'].write(
+                    f'timepoint {cyc + 1}: {zmoves["n"]} focus moves for '
+                    f'{len(positions)} positions ({zmoves["cleared"]} with '
+                    f'the objective lowered for the move: first position and '
+                    f'changes of well)')
                 if not cancel.is_set():
                     state['taken_tp'] += 1
                 state['cut'] = False
@@ -8174,23 +8273,44 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                 base_z = p['z_um'] + drift
             self._set_status(f'Timepoint {cyc + 1}/{cycles}: '
                              f'{p["name"]}...')
-            self._safe_goto(p['x_um'], p['y_um'], base_z)
-            at_z = base_z
+            # Every colour's planes first: the z-stack, centered on the
+            # focus (plus the colour's offset) and taken from the top of
+            # the range down - or that one center plane where the well
+            # opted out.
+            plan = []
+            opt = self.zstack_optout.get(p['well'] or '', ())
             for ch in channels:
-                if cancel.is_set():
-                    break
                 cs = self.channel_settings[ch]
-                # The channel's z-stack, centered on the focus
-                # surface (plus the chromatic offset) and taken
-                # from the top of the range down - or that one
-                # center plane where the well opted out.
-                opt = self.zstack_optout.get(p['well'] or '', ())
                 if '*' in opt or ch in opt:
                     planes = [base_z + (cs.z_offset_um if
                                         self.use_z_offsets_on else 0.0)]
                 else:
                     planes = acq.zstack_planes(
                         base_z, cs, self.use_z_offsets_on)[::-1]
+                plan.append((ch, cs, [max(float(z), 0.0) for z in planes]))
+            # The focus moves only where it has to (owner's wish,
+            # 2026-12-17): the objective is lowered for the move only when
+            # the well changes (experiment.needs_clearance), goes straight
+            # to the first image's height, and then moves only where a
+            # colour's offset or a z-stack asks for another height.
+            first_z = plan[0][2][0] if plan and plan[0][2] else base_z
+            at_z = zmoves['z']        # where the run last sent the focus
+            if at_z is None or experiment.needs_clearance(zmoves['prev'], p):
+                self._safe_goto(p['x_um'], p['y_um'], first_z)
+                zmoves['n'] += 2 if self.travel_clearance_um > 0 else 1
+                zmoves['cleared'] += 1
+                at_z = first_z
+            else:
+                self.hw.move_xy(p['x_um'], p['y_um'])
+                if at_z is None or abs(first_z - at_z) > experiment.FOCUS_TOL_UM:
+                    self.hw.move_z(first_z)
+                    zmoves['n'] += 1
+                    at_z = first_z
+            zmoves['prev'] = p
+            zmoves['z'] = at_z
+            for ch, cs, planes in plan:
+                if cancel.is_set():
+                    break
                 self.hw.set_channel(ch, cs)
                 # Field flattening ('flatten'): the colour's correction is
                 # measured from its first plane here, with the light off
@@ -8203,10 +8323,10 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                         break
                     self.watchdog.beat('run', 600.0, f'{p["name"]} {ch} '
                                        f'plane {zi}, timepoint {cyc + 1}')
-                    z = max(float(z), 0.0)
-                    if abs(z - at_z) > 0.01:
+                    if abs(z - at_z) > experiment.FOCUS_TOL_UM:
                         self.hw.move_z(z)
-                        at_z = z
+                        zmoves['n'] += 1
+                        at_z = zmoves['z'] = z
                     settle = 0.2 if zi == 1 else 0.1
                     if relight:
                         self.hw.set_channel(ch, cs)
@@ -8341,6 +8461,8 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
             'stitch_on': bool(self.stitch_on),
             'run_shading': self.run_shading,
             'stitch_ref': self.stitch_ref,
+            'post_process_on': bool(self.post_process_on),
+            'post_video_on': bool(self.post_video_on),
             'bit_depth': int(self.bit_depth_wanted),
             'live_design': self.live_to_settings(),
             'field_flatten': self.flat_to_settings(),
@@ -8509,6 +8631,8 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                 self.run_shading = d['run_shading']
             if d.get('stitch_ref') in list(acq.CHANNELS) + ['auto']:
                 self.stitch_ref = d['stitch_ref']
+            self.post_process_on = bool(d.get('post_process_on', True))
+            self.post_video_on = bool(d.get('post_video_on', True))
             if d.get('bit_depth') in (8, 10, 12, 16):
                 self.bit_depth_wanted = int(d['bit_depth'])
             # Every launch starts with an empty plate: no selected wells,

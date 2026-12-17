@@ -14,7 +14,7 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 def test_time_lapse_is_a_step_of_its_own_between_z_stack_and_save():
     keys = [s[0] for s in ew.WIZARD_STEPS]
-    assert keys[-3:] == ['acquire', 'timelapse', 'save']
+    assert keys[-4:] == ['acquire', 'timelapse', 'process', 'save']
     titles = {s[0]: s[1] for s in ew.WIZARD_STEPS}
     assert titles['timelapse'].startswith('Time-lapse')
     assert 'lapse' not in titles['acquire'].lower()

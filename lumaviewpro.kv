@@ -1562,6 +1562,8 @@ LumaViewProMainLayout:
                             SmallInput:
                                 id: protocol_interval_input
                                 text: '5'
+                        WrapLabel:
+                            text: app.round_info
                         FlatButton:
                             text: ('AF every cycle' if app.af_every_n <= 1 else 'AF every %d cycles' % app.af_every_n) + (': ON' if app.af_each_cycle_on else ': off')
                             background_color: ACCENT if app.af_each_cycle_on else PANEL2
@@ -1593,6 +1595,16 @@ LumaViewProMainLayout:
                                 text: app.stitch_ref_label(app.stitch_ref)
                                 values: app.stitch_ref_labels
                                 on_text: app.set_stitch_ref(self.text)
+                        FieldRow:
+                            FlatButton:
+                                text: 'After the run: process ' + ('ON' if app.post_process_on else 'off')
+                                background_color: ACCENT if app.post_process_on else PANEL2
+                                on_press: app.toggle_post_process('all')
+                            FlatButton:
+                                disabled: not app.post_process_on
+                                text: ('[X]' if app.post_video_on else '[  ]') + ' MP4 videos'
+                                background_color: ACCENT if (app.post_video_on and app.post_process_on) else PANEL2
+                                on_press: app.toggle_post_process('video')
                         FlatButton:
                             text: 'Save as: ' + app.save_format_label(app.save_format)
                             on_press: app.cycle_save_format()
@@ -2056,7 +2068,7 @@ LumaViewProMainLayout:
                                     show_header: False
                                     open: app.wiz_active
                                     GridLayout:
-                                        cols: 10
+                                        cols: 11
                                         spacing: '2dp'
                                         size_hint_y: None
                                         height: '24dp'
@@ -2120,6 +2132,12 @@ LumaViewProMainLayout:
                                             bold: app.wiz_step == 9
                                             background_color: ACCENT if app.wiz_step == 9 else PANEL2
                                             on_press: app.wiz_jump(9)
+                                        FlatButton:
+                                            text: '11'
+                                            height: '24dp'
+                                            bold: app.wiz_step == 10
+                                            background_color: ACCENT if app.wiz_step == 10 else PANEL2
+                                            on_press: app.wiz_jump(10)
                                     Label:
                                         text: app.wiz_title
                                         color: (0.3, 0.85, 1.0, 1)
@@ -2703,7 +2721,25 @@ LumaViewProMainLayout:
                                                     id: wiz_af_every
                                                     text: '1'
 
-                                    # ---- 10 save
+                                    # ---- 10 processing after the run
+                                    Collapsible:
+                                        show_header: False
+                                        open: app.wiz_key == 'process'
+                                        AccentButton:
+                                            text: 'Process after the run (flatten, stitch, composite, time-lapse per well): ' + ('ON' if app.post_process_on else 'off')
+                                            height: '32dp'
+                                            background_color: ACCENT if app.post_process_on else PANEL2
+                                            on_press: app.toggle_post_process('all')
+                                        FlatButton:
+                                            disabled: not app.post_process_on
+                                            opacity: 1 if app.post_process_on else 0.35
+                                            text: ('[X]' if app.post_video_on else '[  ]') + '  Videos: one MP4 per well'
+                                            background_color: ACCENT if app.post_video_on else PANEL2
+                                            on_press: app.toggle_post_process('video')
+                                        WrapLabel:
+                                            text: 'After the run: ' + app.post_process_text() + ('.' if not app.post_process_on else '. Into <folder the run is in>/<run>_processed_<date time>/ (videos in its videos/ folder). The raw data is kept as taken.') + ' ' + str(app.post_video_on)[:0]
+
+                                    # ---- 11 save
                                     Collapsible:
                                         show_header: False
                                         open: app.wiz_key == 'save'

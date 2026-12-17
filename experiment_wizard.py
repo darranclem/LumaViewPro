@@ -96,6 +96,14 @@ WIZARD_STEPS = [
      'Autofocus can re-run at the one AF point (every timepoint, or '
      'every N timepoints); if focus has drifted, the whole focus surface '
      'moves up or down by that amount, so every position follows.'),
+    ('process', 'Processing after the run',
+     'When the run has ended and its files are all in their final folder, '
+     'every well is made automatically: flattened (one flat field per '
+     'colour for the whole run), stitched as one picture, composited and '
+     'made into a time-lapse, and an MP4 video per well (untick "Videos" '
+     'when MP4 / AVI videos are not needed). It all goes into a new folder '
+     'beside the run, <run>_processed_<date time>; the raw data is never '
+     'changed. It runs in the background; the live view can be used.'),
     ('save', 'Check, save and run',
      'Online compositing and stitching run while the experiment goes on: '
      'a position is composited when all its colours and planes are in, a '
@@ -146,6 +154,11 @@ class ExperimentWizardMixin:
     # own. 'auto': up to three colours together, transmitted light first.
     # Used by the online stitches of protocol runs, tile scans and START.
     stitch_ref = StringProperty('auto')
+    # Processing after a protocol run (post_process.py; owner's wish,
+    # 2026-12-16): flatten, stitch, composite and time-lapse per well, on by
+    # default; the videos (MP4) can be left out.
+    post_process_on = BooleanProperty(True)
+    post_video_on = BooleanProperty(True)
     STITCH_REF_AUTO = 'Auto (all channels)'
     stitch_ref_labels = [STITCH_REF_AUTO] + list(acq.CHANNELS)
 
@@ -1729,10 +1742,16 @@ class ExperimentWizardMixin:
         if not self.root:
             return
         ids = self.root.ids
-        self.wiz_timelapse_text = self.timelapse_text(
-            bool(self.wiz_timelapse_on),
-            max(int(self._f(ids.wiz_cycles.text, 1)), 1),
-            max(self._f(ids.wiz_interval.text, 5.0), 0.0))
+        on = bool(self.wiz_timelapse_on)
+        cycles = max(int(self._f(ids.wiz_cycles.text, 1)), 1)
+        interval = max(self._f(ids.wiz_interval.text, 5.0), 0.0)
+        self.wiz_timelapse_text = self.timelapse_text(on, cycles, interval)
+        try:
+            images, secs = self.round_estimate()
+            self.wiz_timelapse_text += '\n' + experiment.round_time_text(
+                images, secs, interval * 60.0, cycles if on else 1)
+        except Exception:
+            pass
         if self.wiz_key == 'timelapse':
             self.wiz_info = self.wiz_timelapse_text
 
@@ -2004,7 +2023,24 @@ class ExperimentWizardMixin:
                 f'{surf}\n'
                 f'Online processing: {self._online_text(cycles)}\n'
                 f'Shading correction: {self._shading_text()}\n'
-                f'Images in total: {images}')
+                f'After the run: {self.post_process_text()}\n'
+                f'Images in total: {images}\n'
+                f'{self.round_text()}')
+
+    def post_process_text(self) -> str:
+        if not self.post_process_on:
+            return 'nothing (process it in DATA VIEWER)'
+        return ('flatten, stitch, composite, time-lapse per well'
+                + (' + MP4 video per well' if self.post_video_on
+                   else ', no videos'))
+
+    def toggle_post_process(self, what: str):
+        if what == 'video':
+            self.post_video_on = not self.post_video_on
+        else:
+            self.post_process_on = not self.post_process_on
+        self._persist()
+        self._set_status('After the run: ' + self.post_process_text())
 
     def _wiz_use_typed_dirs(self):
         """Folders typed in the last step count without Enter."""

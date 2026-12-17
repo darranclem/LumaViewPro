@@ -624,6 +624,75 @@ def duration_text(seconds: float) -> str:
     return f'{m // 60} h {m % 60:02d} min'
 
 
+FOCUS_TOL_UM = 0.05     # a focus change smaller than this is not made
+NEAR_UM = 3000.0        # outside wells: a move this short keeps the focus
+
+
+def needs_clearance(prev: dict | None, cur: dict,
+                    near_um: float = NEAR_UM) -> bool:
+    """Whether the objective is lowered by the travel clearance for the move
+    from position ``prev`` to ``cur`` in a run (owner's wish, 2026-12-17:
+    only the focus movements that are required). Not between positions of
+    the same well (tiles, fields), nor between positions in no well less
+    than ``near_um`` apart; always for the first position of a timepoint
+    (``prev`` None: the stage comes from the AF point) and when the well
+    changes."""
+    if prev is None:
+        return True
+    if prev.get('well') or cur.get('well'):
+        return prev.get('well') != cur.get('well')
+    return math.hypot(cur['x_um'] - prev['x_um'],
+                      cur['y_um'] - prev['y_um']) > near_um
+
+
+def focus_moves(heights, start: float | None = None,
+                tol_um: float = FOCUS_TOL_UM) -> int:
+    """How many focus moves taking images at ``heights`` (in order) needs,
+    starting at ``start``: a move only where the height changes."""
+    n, at = 0, start
+    for z in heights:
+        if at is None or abs(float(z) - at) > tol_um:
+            n += 1
+            at = float(z)
+    return n
+
+
+ROUND_OVERHEAD = 0.10   # autofocus and moving between positions
+
+
+def round_time_s(exposures_ms, overhead: float = ROUND_OVERHEAD) -> float:
+    """Time one round (timepoint) takes with no gaps: the exposures of every
+    image of it, given one per image in ms, plus ``overhead`` (a fraction)
+    for the autofocus step and the moves between positions."""
+    return sum(max(float(e), 0.0) for e in exposures_ms) / 1000.0 \
+        * (1.0 + max(float(overhead), 0.0))
+
+
+def round_time_text(images: int, seconds: float,
+                    interval_s: float | None = None,
+                    cycles: int = 1) -> str:
+    """The round time in words, with what it means for the interval."""
+    if images <= 0:
+        return 'One round: no images (no positions or colours switched on).'
+    text = (f'One round: {images} images, about {duration_text(seconds)} '
+            f'with no gaps (exposures + {ROUND_OVERHEAD:.0%} for autofocus '
+            f'and moves).')
+    if cycles > 1 and interval_s is not None:
+        if interval_s <= 0:
+            text += (f' {cycles} rounds back to back: about '
+                     f'{duration_text(cycles * seconds)}.')
+        elif seconds > interval_s:
+            text += (f' LONGER than the interval ({duration_text(interval_s)})'
+                     f': each round starts when the last has finished, '
+                     f'about {duration_text(seconds)} apart. Set at least '
+                     f'{duration_text(seconds)} or image less.')
+        else:
+            text += (f' Shortest interval possible: about '
+                     f'{duration_text(seconds)}; {duration_text(interval_s - seconds)}'
+                     f' to spare in each.')
+    return text
+
+
 def time_left_s(done: int, total: int, cycle: int, cycles: int,
                 cycle_done: int, cycle_total: int, cycle_elapsed_s: float,
                 interval_s: float) -> float | None:

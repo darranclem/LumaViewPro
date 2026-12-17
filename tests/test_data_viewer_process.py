@@ -474,3 +474,31 @@ def test_only_the_products_asked_for_are_kept(tmp_path):
                          stitched=False, composite=False)
     assert len(stitched_in(files_in(out))) == 2
     assert snapshot(folder) == before
+
+
+def test_processing_after_the_run_makes_everything_beside_the_run(tmp_path):
+    """post_process.run_after (owner's wish, 2026-12-16): flattened,
+    stitched, composited, time-lapses and (unless left out) videos, in a new
+    folder beside the run; the run is not changed."""
+    import post_process
+    folder, _ = run_and_cat(tmp_path, timepoints=3, planes=1)
+    before = snapshot(folder)
+    lines = []
+    res = post_process.run_after(folder, video=False, log_cb=lines.append)
+    assert res['error'] is None, res
+    out = res['folder']
+    assert os.path.dirname(out) == os.path.dirname(folder)
+    assert os.path.basename(out).startswith(os.path.basename(folder) + '_processed_')
+    names = files_in(out)
+    assert stitched_in(names)
+    assert [n for n in names if n.startswith(dv.SLICES_DIR + '/')]
+    assert [n for n in names if n.startswith(dv.TIMELAPSE_DIR + '/')]
+    assert [n for n in names if n.startswith(dv.COMPOSITE_DIR + '/')]
+    assert not [n for n in names if n.startswith('videos/')]
+    assert res['videos'] == [] and any('time-lapses' in s for s in lines)
+    assert snapshot(folder) == before
+    # a folder with nothing in it: said, nothing raised
+    empty = tmp_path / 'data' / 'protocol_empty'
+    empty.mkdir()
+    res = post_process.run_after(str(empty), video=False)
+    assert res['error'] and res['folder'] is None
