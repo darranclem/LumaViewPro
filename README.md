@@ -1,253 +1,235 @@
-# LumaViewPro
+# LumaViewPro Navigator
 
-> **PRE-RELEASE API**: the Lumascope SDK + REST API exposed by LumaViewPro 4.0.0 is subject to breaking changes in 4.1 / 4.1.5 / 4.2. Do not build production integrations against the API yet. If you intend to use it, contact Etaluma support so we know to consult you before structural changes.
+A control application for **Etaluma Lumascope** microscopes, built on top of Etaluma's
+[LumaViewPro](https://github.com/EtalumaSupport/LumaViewPro) and its stock hardware drivers.
+This fork is aimed at long, unattended multi-well experiments: plan them on a plate map, check
+the settings before the run starts, keep the run going for days, then stitch, flatten and review
+the data without leaving the application.
 
-LumaViewPro is an open-source fluorescence microscope control application written in Python. Sponsored by [Etaluma, Inc.](https://www.etaluma.com/), it provides a full-featured GUI and a Python API for controlling Etaluma Lumascope microscopes.
+![LumaViewPro Navigator: the experiment wizard choosing a 3 x 3 tile array in four wells of a 24-well plate](docs/images/navigator_wizard.png)
 
-**Current version:** 4.0.0-beta
+*The plate map fills the middle of the window and the live image is drawn on it at its real
+size and position. Here the experiment wizard (right) has four wells selected, each with a
+3 x 3 tile array around its centre point (magenta handle). Microscope controls are on the left.
+Screenshot from the built-in simulator.*
 
-<img width="1920" height="1038" alt="850System" src="https://github.com/user-attachments/assets/e402a4b3-ea5d-4f4b-847e-8dc5b9784ad0" />
+## What this fork adds to the stock software
 
-## Hardware Overview
+### Plate navigator and experiment wizard
+- **Two views**, switched in the top bar. **PLATE** (the default) shows the plate map with the
+  live image on it. **SINGLE VIEW** shows the camera image full size, with the live-experiment
+  designer.
+- **Plate map:** click wells to add them, drag a box to select a group, and double-click to move
+  the stage there. The mouse wheel focuses; Ctrl + wheel zooms the map. The plate is drawn the
+  right way round for the Lumascope's stage, with guided plate calibration or "Set A1 = here".
+- **Labware:** built-in plates, plus your own plates, dishes and slides from the labware designer.
+- **Experiment wizard:** a ten-step guide through plate, calibration, autofocus, wells, colours,
+  sampling, focus map, z-stack, time-lapse and saving.
+  - Every selected well gets its positions at once: one field or a tile array (rows x columns,
+    up to 30 a side), drawn on the map.
+  - A well's **centre point** can be dragged anywhere inside that well. Its tiles follow, and
+    the positions keep the well's name.
+  - Random fields and a coverage percentage are also offered.
+- **Focus map:** autofocus runs in its own conditions (light, exposure, binning). You then walk
+  the focus points in the imaging colour, and every position follows the focus surface.
 
-LumaViewPro controls the **Etaluma Lumascope** family of inverted fluorescence microscopes and Etaluma OEM optics modules.
+### Acquisition
+- **Protocol runs:** many wells, colours, tiles, z-stacks and timepoints. With online processing
+  on, composites and stitched wells are made while the run goes on.
+- **START:** a multidimensional acquisition at the stage position (colours, z-stack, tile grid,
+  timepoints). Afterwards it is shown as one stitched picture you can zoom into.
+- **Tile scans** and **spiral overview scans**.
+- **Fast time-lapse:** one colour at full camera speed. It can be limited to a strip of camera
+  lines or a drawn region (rectangle, ellipse, polygon, freehand).
+- **Live experiments** (FRAP, photoactivation, optogenetics): a designer of imaging, stimulus
+  and wait phases on one clock, with a timeline file and a recovery plot.
+- **Autofocus** in a channel of its own, with its own light, exposure, gain, LED current and
+  binning. No imaging colour's settings are ever changed by it.
 
-### Microscope Models
+### Settings checked before every run
+- At the start of **every** acquisition the camera's own auto exposure and auto gain are switched
+  off and read back. If they will not stay off, the acquisition is refused.
+- **Pre-run review:** protocol runs and START first show each colour live with the exact settings
+  the run will use. For each colour you see the maximum, mean and % saturated, with warnings for
+  saturation or a very dim image, and you confirm it before the run starts. The record is saved
+  with the run.
+- While a job runs, exposure, gain, LED current and bit depth cannot be changed.
+- **12-bit imaging by default** (the camera's sensor is 12-bit; images are stored in 16-bit
+  files). 8-bit can be chosen in the top bar, and the choice is remembered.
 
-| Model | Stage | Turret | Description |
-|-------|-------|--------|-------------|
-| **Lumi** | Z only | No | Luminescence-only imager |
-| **LS820** | Z only | No | Fixed-stage fluorescence microscope |
-| **LS850** | XYZ | No | Motorized XY stage |
-| **LS850T** | XYZ + Turret | 4-position | Full-featured with objective turret |
-| **OEM Modules** | Configurable | Configurable | Etaluma optics modules for integration into custom instruments |
+### Long unattended runs
+- **Local first:** a run whose data folder is on a network or USB drive is written to an internal
+  disk. A background copier then moves every finished file across and checks it. A drive that
+  stops answering is waited for; the acquisition never touches it.
+- **Space:** the only space reason a run stops is the destination being full. If the local disk
+  runs low, a timepoint is skipped (the schedule is kept) and online processing is switched off.
+  Each timepoint, `run.log` forecasts how many more timepoints each disk can hold.
+- **Staying up:** Windows is kept awake and an ordinary log off or restart is refused while a run
+  goes on. The acquisition runs at raised priority. An error at one position is logged and the
+  run carries on. Storage dropouts are retried for up to 30 minutes.
+- **Interrupted runs** can be carried on at the next start: same folder, original schedule,
+  missed timepoints logged (for the per-position and single-page save formats).
+- **Safe stop:** if the application ends without parking (crash, killed), a separate guard
+  process lowers the objective and centres the stage.
 
-### Capabilities
+### Stitching and shading
+- **Tiles as one picture:** tiles are placed by their overlaps and levelled against each other,
+  per colour, so that a well looks as if it were taken in a single shot. Overlaps are blended.
+- **Reference channel:** you choose the channel the tiles are placed by, and every other
+  channel uses the same positions, so channels cannot shift against each other. Each channel
+  is then flattened on its own. "Auto" matches on up to three channels together.
+- **Shading correction:**
+  - reference images per lens, with your own named sets;
+  - shading measured from overlapping fields;
+  - field flattening of any picture (meniscus, lens vignetting, hot spot);
+  - BaSiC shading from a folder of tiles;
+  - a live view flattened frame by frame;
+  - a shading corrector for fitting a model to one image.
+- Stitching and flat-field correction use the compiled **Quark** module where it is installed
+  (see [Quark module](#quark-module)). Without it, everything still works with this fork's own
+  methods.
 
-- **LED Illumination** -- Up to 6 channels: Blue, Green, Red fluorescence; Brightfield, Phase Contrast, Darkfield; Luminescence mode
-- **Motion Control** -- Motorized X/Y stage, Z focus, and 4-position objective turret (model-dependent)
-- **Camera** -- Basler (Pylon) camera with 12-bit depth, configurable ROI, binning, gain, and exposure
+### Files and colours
+- **Save formats:** one OME-TIFF per position and timepoint (the default), one file per well, one
+  file per run (OME plate), Zarr, or the stock single-page TIFFs. Every frame carries reduced
+  copies for fast viewing and its stage position. A `.json` beside each file describes the
+  settings.
+- **Folders:** each well has a folder of its own, and the whole protocol is in `experiment.json`.
+- **Colours always follow the channel's name**, in every file and on screen: grey for
+  brightfield, phase contrast and darkfield, and blue, green and red for the fluorescence
+  channels. Other names of the same light are recognised (DAPI, GFP, mCherry, ...).
 
-## Software Overview
+### Data viewer
+Open from **DATA VIEWER** in the top bar. It opens protocol runs (in every save format, finished
+or not), tile scans, START acquisitions, fast time-lapses, live experiments and any TIFF,
+OME-TIFF or ImageJ hyperstack. A file or folder can be dropped onto the window.
 
-- **GUI** with live image display, protocol editor, and full microscope controls
-- **Protocol Engine** for automated multi-well, multi-channel, time-lapse, Z-stack, and video capture
-- **Autofocus** with frame-based settling
-- **Simulate Mode** -- run without hardware using `python lumaviewpro.py --simulate`
-- **Python API** -- `lumascope_api.py` provides headless microscope control for scripting and automation
+- **Views:** Plate (every well's tiles at their stage positions), Well (stitched) and Image (one
+  tile), with colour, composite, timepoint, z plane and brightness controls.
+- **Inspect:** the value under the pointer, a histogram, statistics for a region, a profile along
+  a measuring line, and an Info panel with everything recorded about a position. Time-lapses play.
+- **Reject** tiles, wells, z planes, timepoints and channels. Rejections are kept beside the run;
+  the data itself is never changed.
+- **Process** (all wells, all timepoints, into a folder you choose; never over the original data):
+  1. stitched, flattened picture per well and timepoint;
+  2. composite slices;
+  3. a time-lapse per channel per well;
+  4. a composite time-lapse assembled from those, with the channels kept separate (ImageJ
+     hyperstack with each channel's LUT, so colours and brightness can still be changed in Fiji).
 
-API documentation and example scripts are in the `docs/` folder.
+  A preview of one well and timepoint shows the result before anything is written.
+- **Videos:** MP4, AVI, GIF, or a TIFF with the channels separate, per well, at a chosen speed,
+  with time stamp and scale bar.
 
-## Getting Started
+## Requirements
 
-The easiest way to run LumaViewPro is to use the Windows installer, which includes the application, camera driver, and all dependencies. Download the latest release from the [GitHub Releases](https://github.com/EtalumaSupport/LumaViewPro/releases) page.
+- Windows 10 or 11, 64-bit.
+- Python 3.12 or 3.13, in a virtual environment `.venv` in the program folder.
+- The stock Etaluma **LumaViewPro** installed in `C:\Program Files (x86)\Etaluma\LumaViewPro` or
+  `C:\Program Files (x86)\LumaViewPro-stock`. Its camera, LED board and stage drivers are used.
+- The Basler **pylon** runtime (installed with the stock LumaViewPro).
+- Python packages: `requirements.txt` (Kivy, NumPy, SciPy, OpenCV, tifffile, pypylon, ...).
 
-To run from source on any platform (Windows, macOS, or Linux), use the install scripts or follow the manual instructions below.
+## Installation
 
-## Troubleshooting
-
-**"No camera found" or camera not detected**
-- Make sure the Basler Pylon Runtime is installed (the Windows installer includes it; for source installs, download from [Basler](https://docs.baslerweb.com/pylon-software-suite))
-- Verify the camera is connected via USB 3.0 (not USB 2.0)
-- On Linux, check that your user is in the `dialout` group: `groups $USER`
-
-**"Python not found" or wrong version**
-- LumaViewPro requires Python 3.12 or 3.13
-- On Windows, make sure "Add python.exe to PATH" was checked during installation
-- On macOS/Linux, try `python3 --version` to check your installed version
-
-**Application crashes on startup**
-- Try running from the command line to see error messages: `python lumaviewpro.py`
-- Try simulate mode to rule out hardware issues: `python lumaviewpro.py --simulate`
-
-**Permission denied on Linux (serial port)**
-```bash
-sudo usermod -a -G dialout $USER
-# Log out and back in
 ```
-
-## Support
-
-To report bugs or request features, please open an issue on [GitHub Issues](https://github.com/EtalumaSupport/LumaViewPro/issues). Please include your LumaViewPro version and, if possible, attach a zipped copy of your logs folder:
-- **Windows (installed):** `Documents\LumaViewPro {version}\logs\`
-- **Running from source:** `logs\` in the LumaViewPro folder
-
-## Requirements (running from source)
-
-- **Python**: 3.12 or 3.13
-- **Camera SDK**: [Basler Pylon](https://docs.baslerweb.com/pylon-software-suite) (included in the Windows installer, must be installed separately when running from source)
-- **OS**: Windows 10/11, macOS, Linux (see note below)
-
-**macOS note:** pypylon 4.0.0 wheels are limited to macOS 14 (Sonoma) on Apple Silicon (ARM64) — macOS 15 (Sequoia) and later are **not yet supported**. Intel Macs support macOS 11+. Check the [Basler Pylon page](https://www.baslerweb.com/en-us/software/pylon/) for the latest compatibility information.
-
-## Installation from Source
-
-### Quick Install
-
-Install scripts are provided in the `scripts/` folder. They check your Python version and install all dependencies:
-
-| Platform | Script | Usage |
-|----------|--------|-------|
-| Windows | `scripts\install_windows.bat` | Double-click or run from Command Prompt |
-| macOS | `scripts/install_mac.sh` | `bash scripts/install_mac.sh` |
-| Linux | `scripts/install_linux.sh` | `bash scripts/install_linux.sh` |
-
-The macOS and Linux scripts always install into a virtual environment (`venv/`). On Windows, add `--venv` to install in a virtual environment instead of system Python (`scripts\install_windows.bat --venv`).
-
-**Note:** Camera SDK (Basler Pylon) must still be installed separately -- see platform instructions below.
-
-### Manual Install: Windows
-
-1. **Install Python 3.12+** from [python.org](https://www.python.org/downloads/)
-   - Check "Add python.exe to PATH"
-   - Check "Install launcher for all users"
-   - Click "Install Now"
-   - Restart your computer after installation
-
-2. **Install camera SDK**
-   - [Basler Pylon](https://docs.baslerweb.com/pylon-software-suite)
-   - [IDS Peak](https://en.ids-imaging.com/ids-peak.html) (if using an IDS camera)
-
-3. **Download LumaViewPro**
-   - Download the ZIP from GitHub and extract it, or:
-   ```
-   git clone https://github.com/EtalumaSupport/LumaViewPro.git
-   ```
-
-4. **Install Python dependencies**
-   - Open Command Prompt and navigate to the LumaViewPro folder:
-   ```
-   cd path\to\LumaViewPro
-   pip install -r requirements.txt
-   ```
-
-5. **Run LumaViewPro**
-   ```
-   python lumaviewpro.py
-   ```
-
-### Manual Install: macOS
-
-1. **Install Python 3.12+**
-   - Download from [python.org](https://www.python.org/downloads/macos/), or:
-   ```bash
-   brew install python@3.13
-   ```
-   To profile LumaViewPro or dump the stacks of a hung one on a Mac
-   (`tools/profiling/`, py-spy, austin), start it from a Homebrew Python:
-   macOS refuses a profiler's attach, even under `sudo`, to the python.org
-   build, which is signed with the hardened runtime.
-
-2. **Install camera SDK**
-   - [Basler Pylon for macOS](https://docs.baslerweb.com/pylon-software-suite)
-   - [IDS Peak for macOS](https://en.ids-imaging.com/ids-peak.html) (if using an IDS camera)
-   - For an LS560, LS620 or LS720, nothing extra: the USB library comes with the Python requirements.
-
-3. **Download LumaViewPro**
-   ```bash
-   git clone https://github.com/EtalumaSupport/LumaViewPro.git
-   cd LumaViewPro
-   ```
-
-4. **Install Python dependencies**
-   ```bash
-   pip install -r requirements.txt
-   ```
-
-   Or use a virtual environment:
-   ```bash
-   python3 -m venv venv
-   source venv/bin/activate
-   pip install -r requirements.txt
-   ```
-
-5. **Run LumaViewPro**
-   ```bash
-   python lumaviewpro.py
-   ```
-
-### Manual Install: Linux
-
-1. **Install Python 3.12+ and system dependencies**
-
-   Ubuntu/Debian:
-   ```bash
-   sudo apt-get update
-   sudo apt-get install python3 python3-pip python3-venv
-   ```
-
-   Fedora:
-   ```bash
-   sudo dnf install python3 python3-pip
-   ```
-
-   Kivy may require additional system packages:
-   ```bash
-   # Ubuntu/Debian
-   sudo apt-get install libsdl2-dev libsdl2-image-dev libsdl2-mixer-dev libsdl2-ttf-dev
-   ```
-
-2. **Install camera SDK**
-   - [Basler Pylon for Linux](https://docs.baslerweb.com/pylon-software-suite)
-   - [IDS Peak for Linux](https://en.ids-imaging.com/ids-peak.html) (if using an IDS camera)
-
-3. **Download LumaViewPro**
-   ```bash
-   git clone https://github.com/EtalumaSupport/LumaViewPro.git
-   cd LumaViewPro
-   ```
-
-4. **Install Python dependencies**
-   ```bash
-   pip install -r requirements.txt
-   ```
-
-   Or use a virtual environment:
-   ```bash
-   python3 -m venv venv
-   source venv/bin/activate
-   pip install -r requirements.txt
-   ```
-
-5. **USB device permissions** (required for microscope communication)
-   ```bash
-   sudo usermod -a -G dialout $USER
-   # Log out and back in for the change to take effect
-   ```
-
-6. **Run LumaViewPro**
-   ```bash
-   python lumaviewpro.py
-   ```
-
-## Development
-
-To run the test suite or build release packages, install the development dependencies:
-
-```bash
-pip install -r requirements-dev.txt
-pytest tests/
-```
-
-## Updating
-
-**Windows installer:** Download and run the latest installer from the [GitHub Releases](https://github.com/EtalumaSupport/LumaViewPro/releases) page.
-
-**From source (git):**
-```bash
+git clone https://github.com/darranclem/LumaViewPro.git
 cd LumaViewPro
-git pull
-pip install -r requirements.txt
+py -3.13 -m venv .venv
+.venv\Scripts\python -m pip install -r requirements.txt
 ```
 
-**From source (ZIP):** Download and extract the latest version from GitHub and re-run `pip install -r requirements.txt`.
+Start it with **`LumaViewPro.bat`** (or `.venv\Scripts\python lumaviewpro.py`).
 
-## License
+> **The application connects to the real stage, LEDs and camera and homes the stage at start.**
+> Make sure the stage is clear before starting it on the microscope PC.
 
-Copyright 2023-2026, Etaluma, Inc. MIT License. See [docs/LICENSE](docs/LICENSE) for details.
+**Several Windows accounts:** each account has its own settings in
+`%APPDATA%\LumaViewPro\settings.json`. To let other accounts start the application, the account
+that owns the program folder runs `tools\setup_all_users.ps1` once. It makes the Python
+environment usable by all accounts and creates a "LumaViewPro Navigator" shortcut in the program
+folder. Run it again after recreating `.venv`.
 
-**Third-party dependencies:** LumaViewPro bundles and uses software under several licenses. Full per-library attribution, license texts, and upstream source pointers are in [docs/THIRD_PARTY_NOTICES.md](docs/THIRD_PARTY_NOTICES.md). Summary:
+**Updating:** `git pull` in the program folder, then
+`.venv\Scripts\python -m pip install -r requirements.txt` if `requirements.txt` changed.
 
-- **Permissive (MIT / BSD / Apache-2.0):** Kivy, NumPy, SciPy, pandas, scikit-image, OpenCV, Matplotlib, tifffile, imagecodecs, pyserial, psutil — all compatible with LVP's MIT license.
-- **LGPL-2.1 (FFmpeg via PyAV):** The video I/O path links dynamically against FFmpeg's LGPL-licensed shared libraries, which are bundled alongside the application. FFmpeg source is available at https://ffmpeg.org/download.html and the LGPL-2.1 text is at `docs/licenses/LICENSE.LGPL-2.1.txt`.
-- **Proprietary camera SDKs (Basler Pylon, IDS Peak):** Separately installed by the user or chained via the Windows installer; each surfaces its own EULA during install. The `pypylon` and `ids-peak` Python wrappers are BSD-3.
+## Trying it without a microscope
+
+```
+.venv\Scripts\python luma_sim.py
+```
+
+The simulator replaces the camera, stage and LED board with a simulated microscope and a plate
+of cells, including focus and photobleaching. It runs everything the application does:
+
+- live view and the plate navigator;
+- autofocus and the focus map;
+- protocol runs, START, the fast time-lapse and live experiments.
+
+It uses the settings file `data\lvp_custom_settings.json` beside it, never your account's own.
+That file holds absolute paths for the protocol and data folders, so run the simulator from a
+**copy** of the program folder and point those paths into the copy. Its logs and shading
+references stay in `sim_data\`.
+
+## Logs
+
+When something goes wrong, look here first:
+
+| File | What it records |
+|---|---|
+| `logs\LVP_Log\lumaviewpro.log` | every stage move and LED / camera call from the stock drivers |
+| `logs\errors.log` | exceptions, watchdog stalls, the report on a run that died |
+| `logs\crash.log` | stacks of all threads at a native crash or a stall |
+| `logs\calibration.log` | every plate-calibration step |
+| `logs\park_guard.log` | parking by the guard process, and how the application ended |
+| `<run folder>\run.log` | every position of a run, memory and disk space, errors, how the run ended |
+
+## Quark module
+
+`lib\quark\quark_tiles.pyd` is a compiled module of **Quark** (image stitching and flat-field
+correction), built with PyO3. It is proprietary, included here only for use with this
+application, and **not** covered by this repository's licence. See
+[lib/quark/README.md](lib/quark/README.md). Without it, LumaViewPro still runs, and tiles are
+stitched by this fork's own methods or by stage position.
+
+## Tests
+
+```
+.venv\Scripts\python -m pip install pytest pytest-xdist pyflakes
+.venv\Scripts\python -m pytest --noconftest tests/test_seamless.py
+```
+
+The `tests\` folder holds the upstream suite as well. Run the files for the code you changed
+rather than the whole suite, and pass `--noconftest`. This fork's own tests are listed in
+[CLAUDE.md](CLAUDE.md) (for example `test_data_viewer_process.py`, `test_run_space.py`,
+`test_wizard_centres.py`).
+
+## Where the code is
+
+| File | What it does |
+|---|---|
+| `lumaviewpro.py`, `lumaviewpro.kv` | the application and its layout |
+| `acquisition.py` | hardware wrapper, autofocus, shading correction, tile scans, z-stacks |
+| `plate_navigator.py`, `labware_defs.py`, `labware.py` | plate map and labware definitions |
+| `experiment.py`, `experiment_wizard.py` | experiment planning and the wizard |
+| `multi_acquire.py` | START (multidimensional acquisition) |
+| `run_review.py`, `run_review_ui.py` | settings checked before a run |
+| `well_file.py`, `run_mirror.py`, `run_space.py`, `run_guard.py` | files, local-first copying, disk space, staying up through long runs |
+| `online_processing.py`, `seamless.py`, `quark_stitch.py` | composites and stitching during and after runs |
+| `data_viewer.py`, `data_viewer_ui.py`, `video_tools.py` | the data viewer, processing and videos |
+| `fast_timelapse.py`, `live_experiment.py`, `live_experiment_ui.py` | fast time-lapse and live experiments |
+| `park_guard.py` | lowers the objective and centres the stage if the application ends unexpectedly |
+| `luma_sim.py`, `sim_hardware.py` | the simulator |
+
+`modules\`, `drivers\`, `ui\`, `rest\` and `scripts\` come from upstream LumaViewPro.
+
+## Upstream and licence
+
+Based on [LumaViewPro](https://github.com/EtalumaSupport/LumaViewPro) by Etaluma, Inc., an
+open-source microscope control application. For the stock application, its installer, its
+Python API and support for other platforms, see the upstream repository.
+
+LumaViewPro is Copyright 2023-2026, Etaluma, Inc., MIT License; see
+[docs/LICENSE](docs/LICENSE). Third-party licences are listed in
+[docs/THIRD_PARTY_NOTICES.md](docs/THIRD_PARTY_NOTICES.md). The Quark module is excluded from
+this licence (see above).
