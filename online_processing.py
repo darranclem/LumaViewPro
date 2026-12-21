@@ -71,7 +71,7 @@ TRANSMITTED = ('BF', 'PC', 'DF')
 # Colours by the channel's name (well_file.rgb_of), the same in the files'
 # look-up tables, rendered pictures, videos and on screen: grey for BF, PC,
 # DF; pure blue, green, red.
-from well_file import ome_color, rgb_of
+from well_file import composite_weights, ome_color, rgb_of, weighted_ranges
 
 # A stitched plane larger than this is made at reduced resolution (the
 # raw tiles keep full resolution).
@@ -212,30 +212,26 @@ def render_rgb(planes: dict[str, np.ndarray],
                max_side: int = PREVIEW_MAX_SIDE) -> np.ndarray:
     """8-bit RGB picture of one plane per channel (height and width made
     even for the video encoder). Fluorescence is added in its colour; a
-    transmitted-light channel is drawn in grey underneath, dimmed when
-    fluorescence is shown on top of it."""
+    transmitted-light channel is drawn in grey; the channels' shares are
+    set so that the sum cannot saturate (``composite_weights``)."""
     first = next(iter(planes.values()))
     h, w = first.shape[:2]
     f = max(h, w) / float(max_side)
     if f > 1.0:
         w, h = int(round(w / f)), int(round(h / f))
     w, h = max(w - w % 2, 2), max(h - h % 2, 2)
-    grey, colour = [], np.zeros((h, w, 3), dtype=np.float32)
-    has_colour = False
+    colour = np.zeros((h, w, 3), dtype=np.float32)
+    # Each channel's share (well_file.composite_weights): for each of red,
+    # green and blue the channels adding to it cannot sum over white.
+    weights = composite_weights(list(planes))
     for ch, img in planes.items():
         small = cv2.resize(img, (w, h), interpolation=cv2.INTER_AREA)
         lo, hi = ranges[ch]
         norm = np.clip((small.astype(np.float32) - lo) / (hi - lo), 0.0, 1.0)
-        if ch in TRANSMITTED or rgb_of(ch) == (1.0, 1.0, 1.0):
-            grey.append(norm)
-        else:
-            has_colour = True
-            for k, t in enumerate(rgb_of(ch)):
-                if t:
-                    colour[..., k] += norm * t
-    if grey:
-        g = np.mean(grey, axis=0) * (0.6 if has_colour else 1.0)
-        colour += g[..., None]
+        norm *= weights[ch]
+        for k, t in enumerate(rgb_of(ch)):
+            if t:
+                colour[..., k] += norm * t
     return (np.clip(colour, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
 
 
@@ -377,8 +373,13 @@ def write_hyperstack(path: str, planes, n_z: int, channels: list[str],
         if z_step_um > 0:
             meta['spacing'] = float(z_step_um)
         if ranges:
+            shown = {ch: ranges.get(ch, (0.0, 255.0)) for ch in channels}
+            if n_c > 1:
+                # (Fiji adds the channels of a composite: each white point
+                # widened by the channel's share, so the sum cannot saturate)
+                shown = weighted_ranges(shown, composite_weights(channels))
             meta['Ranges'] = tuple(float(v) for ch in channels
-                                   for v in ranges.get(ch, (0.0, 255.0)))
+                                   for v in shown[ch])
         if info:
             meta['Info'] = info
     with tifffile.TiffWriter(path, bigtiff=big, imagej=not big,

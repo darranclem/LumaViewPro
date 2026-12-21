@@ -124,8 +124,8 @@ def test_rgb_puts_fluorescence_in_colour_over_dimmed_brightfield():
     rgb = op.render_rgb({'BF': bf, 'GREEN': green},
                         {'BF': (0, 1000), 'GREEN': (0, 500)})
     assert rgb.shape == (40, 60, 3) and rgb.dtype == np.uint8
-    assert tuple(rgb[5, 5]) == (153, 153, 153)        # 0.6 grey
-    assert tuple(rgb[5, 50]) == (153, 255, 153)       # + green
+    assert tuple(rgb[5, 5]) == (128, 128, 128)        # half grey (fluorescence shown)
+    assert tuple(rgb[5, 50]) == (128, 255, 128)       # + green, not over full
     odd = op.render_rgb({'BF': np.zeros((41, 61), np.uint8)}, {'BF': (0, 1)})
     assert odd.shape[0] % 2 == 0 and odd.shape[1] % 2 == 0
 

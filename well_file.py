@@ -125,6 +125,62 @@ def rgb_of(name: str | None, default=(1.0, 1.0, 1.0)):
     return CHANNEL_RGB[k] if k else default
 
 
+TRANSMITTED_KEYS = ('BF', 'PC', 'DF')
+# Of a composite with fluorescence, the part the transmitted-light channels
+# share between them (the fluorescence colours have the rest).
+TRANSMITTED_SHARE = 0.5
+
+
+def is_transmitted(name: str | None, tint=None) -> bool:
+    """Brightfield, phase contrast or darkfield (by its name), or a channel
+    drawn in grey."""
+    if channel_key(name) in TRANSMITTED_KEYS:
+        return True
+    rgb = tuple(tint) if tint is not None else rgb_of(name)
+    return len(rgb) == 3 and rgb[0] == rgb[1] == rgb[2]
+
+
+def composite_weights(names, tints: dict | None = None,
+                      transmitted_share: float = TRANSMITTED_SHARE) -> dict:
+    """How much of each channel a composite adds, so that it can NEVER
+    saturate (owner's rule, 2026-12-21: two or three transmitted-light
+    channels with a wide range, and fluorescence over them, saturated a
+    composite easily): for each of red, green and blue the weights of the
+    channels adding to it sum to 1 at most, so with every channel between
+    its black (0) and white (1) point the sum stays within range.
+
+    The transmitted-light channels (grey) share ``transmitted_share`` of
+    the range between them when there is fluorescence (all of it when
+    there is none), in equal parts; each fluorescence colour has the rest
+    in its own colour. Two channels of one colour, or tints that overlap,
+    are scaled down together until no colour sums over 1. ``tints``:
+    {name: (r, g, b)} for names whose colour is given (else ``rgb_of``)."""
+    names = [n for n in names]
+    tint = {n: tuple((tints or {}).get(n) or rgb_of(n)) for n in names}
+    grey = [n for n in names if is_transmitted(n, tint[n])]
+    fluo = [n for n in names if n not in grey]
+    share = min(max(float(transmitted_share), 0.0), 1.0) if (grey and fluo) else 1.0
+    w = {n: share / len(grey) for n in grey}
+    for n in fluo:
+        w[n] = (1.0 - share) if grey else 1.0
+    load = max([sum(tint[n][c] * w[n] for n in names) for c in range(3)] or [0.0])
+    if load > 1.0:
+        w = {n: v / load for n, v in w.items()}
+    return w
+
+
+def weighted_ranges(ranges: dict, weights: dict) -> dict:
+    """Display ranges (black, white) widened so that each channel adds only
+    its weight at its white point: Fiji's composite (which adds the
+    channels) then cannot saturate. The stored values are not changed."""
+    out = {}
+    for n, (lo, hi) in ranges.items():
+        w = float(weights.get(n, 1.0))
+        lo, hi = float(lo), float(hi)
+        out[n] = (lo, lo + (hi - lo) / w) if 0.0 < w < 1.0 else (lo, hi)
+    return out
+
+
 # How long a write that fails is tried again before the error is passed
 # on (seconds). A run waits rather than stops: the stage and the lamps are
 # idle meanwhile.

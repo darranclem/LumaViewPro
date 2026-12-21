@@ -1247,8 +1247,26 @@ class WellRect:
 
 
 @dataclass
+class GridWell:
+    """One well of the plate in an overview: where it is (output pixels),
+    its name on the plate, and whether it was imaged."""
+    name: str
+    row: int
+    col: int
+    cx: float
+    cy: float
+    w: float
+    h: float
+    shape: str = 'round'
+    imaged: bool = False
+    file_name: str = ''             # the name in the files, when it differs
+
+
+@dataclass
 class Overview(Mosaic):
     wells: list = field(default_factory=list)
+    grid: list = field(default_factory=list)      # GridWell: every well of the plate
+    plate_note: str = ''
 
     def well_at(self, px: float, py: float):
         hits = [w for w in self.wells if w.contains(px, py)]
@@ -1259,6 +1277,180 @@ class Overview(Mosaic):
             cx, cy = w.x + w.w / 2.0, w.y + w.h / 2.0
             return (cx - px) ** 2 + (cy - py) ** 2
         return min(hits, key=dist)
+
+
+# The Lumascope's stage against the plate and the camera picture against
+# the stage (the same as acquisition.STAGE_AXES and IMAGE_AXES): stage +X
+# goes toward column 1, +Y toward row A, and the picture's content moves
+# toward -x, -y when the stage moves +X, +Y. Laid out by the stage, a run's
+# tiles show the plate turned by 180 degrees (A1 at the bottom right), as
+# the camera sees it; the viewer draws them turned back, as the app's
+# camera view and plate map do, so that A1 is at the top left (owner's
+# rule, 2026-12-21: A1 top left, rows A, B, C down, columns 1, 2, 3
+# across, the same well under the same name in the acquisition and here).
+STAGE_AXES = (-1.0, -1.0)
+IMAGE_AXES = (-1.0, -1.0)
+_WELL = re.compile(r'^([A-Za-z]{1,2})(\d{1,3})$')
+
+
+def view_turned(cat=None) -> bool:
+    """Whether pictures of runs are drawn turned by 180 degrees (the
+    camera sees the plate the other way round). Pictures that are not of a
+    run (no catalogue, or one without runs) are drawn as they are."""
+    if cat is not None and not getattr(cat, 'runs', None):
+        return False
+    return IMAGE_AXES[0] * STAGE_AXES[0] > 0 and IMAGE_AXES[1] * STAGE_AXES[1] > 0
+
+
+def turn_180(img: np.ndarray) -> np.ndarray:
+    """A copy of a picture turned by 180 degrees (as it is drawn)."""
+    return np.ascontiguousarray(np.asarray(img)[::-1, ::-1])
+
+
+def turn_rects(tiles, wells, width: float, height: float):
+    """Tile and well rectangles of a picture of ``width`` x ``height`` px,
+    moved to where they are once the picture is turned by 180 degrees."""
+    import dataclasses
+
+    def box(r):
+        return dataclasses.replace(r, x=width - r.x - r.w, y=height - r.y - r.h)
+    new_wells = None
+    if wells is not None:
+        new_wells = []
+        for w in wells:
+            o = w.outline
+            if o is not None:
+                o = (width - o[0], height - o[1]) + tuple(o[2:])
+            new_wells.append(dataclasses.replace(box(w), outline=o))
+    return [box(t) for t in tiles], new_wells
+
+
+def well_rc(name: str):
+    """(row, column) from 0 of a well name ('A1' -> (0, 0), 'C12' -> (2, 11),
+    'AB3' -> (27, 2)), else None."""
+    m = _WELL.match(str(name or '').strip())
+    if not m:
+        return None
+    letters, num = m.group(1).upper(), int(m.group(2))
+    if num < 1:
+        return None
+    row = ord(letters[-1]) - 65
+    if len(letters) == 2:
+        row += 26 * (ord(letters[0]) - 64)
+    return row, num - 1
+
+
+def _well_name(row: int, col: int) -> str:
+    prefix = chr(65 + row) if row < 26 else chr(64 + row // 26) + chr(65 + row % 26)
+    return f'{prefix}{col + 1}'
+
+
+@dataclass
+class PlateFit:
+    """Where the plate lay on the stage in a run, found from the wells that
+    were imaged (their names and stage positions) and the labware.
+
+    ``names_turned``: the files' well names follow the plate turned by 180
+    degrees (runs planned before the plate orientation was corrected on
+    2026-12-15: the well saved as A1 is the last well of the plate);
+    ``true_name`` gives a file's well its name on the plate."""
+    rows: int
+    cols: int
+    pitch_x_um: float
+    pitch_y_um: float
+    size_x_um: float
+    size_y_um: float
+    shape: str
+    x0_um: float                    # stage position of A1's centre
+    y0_um: float
+    sx: float                       # stage step toward the next column (+1 / -1)
+    sy: float                       # ... toward the next row
+    names_turned: bool = False
+    residual_um: float = 0.0
+    words: str = ''
+
+    def centre_um(self, row: int, col: int) -> tuple[float, float]:
+        return (self.x0_um + self.sx * col * self.pitch_x_um,
+                self.y0_um + self.sy * row * self.pitch_y_um)
+
+    def true_name(self, name: str) -> str:
+        rc = well_rc(name)
+        if rc is None or not self.names_turned:
+            return name
+        return _well_name(self.rows - 1 - rc[0], self.cols - 1 - rc[1])
+
+
+def fit_plate(cat: 'Catalogue', run: str | None = None) -> PlateFit | None:
+    """Where the plate lay in a run (``PlateFit``), or None without a plate
+    definition or wells to go by."""
+    runs = getattr(cat, 'runs', {}) or {}
+    if run is None:
+        run = next((r for r in runs if runs[r].labware is not None), None)
+    lw = runs[run].labware if run in runs else None
+    if lw is None or int(getattr(lw, 'rows', 1)) * int(getattr(lw, 'cols', 1)) < 2:
+        return None
+    rows, cols = int(lw.rows), int(lw.cols)
+    px, py = 1000.0 * float(lw.spacing_x_mm), 1000.0 * float(lw.spacing_y_mm)
+    pts = []
+    for g in cat.groups.values():
+        if g.run != run or not g.is_well:
+            continue
+        rc = well_rc(g.name)
+        ps = [p for p in g.positions.values() if p.xy_known]
+        if rc is None or not ps or rc[0] >= rows or rc[1] >= cols:
+            continue
+        pts.append((rc[0], rc[1], float(np.median([p.x_um for p in ps])),
+                    float(np.median([p.y_um for p in ps]))))
+    if not pts:
+        return None
+    a = np.array(pts, dtype=np.float64)
+
+    def sign(idx, val, pitch, physical):
+        """The stage step per well index the names follow, with how far the
+        wells are from it; the physical direction when it cannot be told."""
+        if len(set(idx.tolist())) < 2:
+            return physical, None
+        best = None
+        for s in (1.0, -1.0):
+            off = val - s * idx * pitch
+            res = float(np.median(np.abs(off - np.median(off))))
+            if best is None or res < best[1]:
+                best = (s, res)
+        return best
+
+    nx, rx = sign(a[:, 1], a[:, 2], px, STAGE_AXES[0])
+    ny, ry = sign(a[:, 0], a[:, 3], py, STAGE_AXES[1])
+    # A run that recorded which way the plate lay (from 2026-12-21) is
+    # named by it: nothing is guessed.
+    rec = ((runs[run].info or {}).get('run') or {}).get('plate_axes') \
+        if isinstance(getattr(runs[run], 'info', None), dict) else None
+    if rec and len(rec) == 2:
+        nx, ny = float(rec[0]), float(rec[1])
+        rx = ry = 0.0
+    told = [(n, p) for n, p, r in ((nx, STAGE_AXES[0], rx), (ny, STAGE_AXES[1], ry))
+            if r is not None]
+    turned = bool(told) and all(n != p for n, p in told)
+    mirrored = bool(told) and not turned and any(n != p for n, p in told)
+    r_idx = (rows - 1 - a[:, 0]) if turned else a[:, 0]
+    c_idx = (cols - 1 - a[:, 1]) if turned else a[:, 1]
+    sx = nx if mirrored else STAGE_AXES[0]
+    sy = ny if mirrored else STAGE_AXES[1]
+    offx = a[:, 2] - sx * c_idx * px
+    offy = a[:, 3] - sy * r_idx * py
+    x0, y0 = float(np.median(offx)), float(np.median(offy))
+    res = float(np.median(np.hypot(offx - x0, offy - y0)))
+    words = ''
+    if turned:
+        words = ('the well names in this run follow the plate turned by 180 degrees '
+                 '(planned before the plate orientation was corrected on 15 Dec 2026): '
+                 'each well is shown under its name on the plate, the files\' name beside it')
+    elif mirrored:
+        words = 'the well names in this run follow a plate map mirrored on one side'
+    return PlateFit(rows=rows, cols=cols, pitch_x_um=px, pitch_y_um=py,
+                    size_x_um=1000.0 * float(lw.well_size_x_mm),
+                    size_y_um=1000.0 * float(lw.well_size_y_mm),
+                    shape=str(getattr(lw, 'shape', 'round')), x0_um=x0, y0_um=y0,
+                    sx=sx, sy=sy, names_turned=turned, residual_um=res, words=words)
 
 
 def _layout(positions: list[Position], A=None) -> list[tuple[float, float, float, float]]:
@@ -1366,10 +1558,11 @@ def _assemble(positions, read, px_scale: float, level_for, A=None, cancel=None,
 
 # ----------------------------------------------------------------- shading
 
-SHADING_MODES = ('none', 'tiles', 'flatten')
+SHADING_MODES = ('none', 'tiles', 'flatten', 'petals')
 SHADING_LABELS = {'none': 'as stored',
                   'tiles': 'shading measured from the tiles',
-                  'flatten': 'each field flattened (Quark)'}
+                  'flatten': 'each field flattened (Quark)',
+                  'petals': 'darkfield petals subtracted'}
 
 
 def _sample(items: list, n: int) -> list:
@@ -1471,8 +1664,16 @@ def _shader(cat, colour, shading, groups, t, z, cancel, model=None, skip=()):
     if isinstance(shading, np.ndarray):
         return ((lambda img: shading_models.divide(img, shading)),
                 'one flat field of the run divided out')
+    if callable(shading):
+        # (the run's corrections of a tile, ``tile_fix``)
+        return shading, getattr(shading, 'words', "the run's corrections of every tile")
     if shading in (None, '', 'none'):
         return None, ''
+    if shading == 'petals':
+        pet, words = process_petals(cat, colour, None, groups, cancel)
+        if pet is None:
+            return None, words
+        return pet.apply, words
     if shading == 'tiles':
         gain, how = measure_gain(cat, colour, groups, t, z, cancel=cancel, skip=skip)
         return (lambda img: shading_models.divide(img, gain)), f'shading divided out ({how})'
@@ -2107,6 +2308,12 @@ def plate_overview(cat: Catalogue, colour: str, t: int = 0, z=None,
         labware = _labware_of({'labware_name': labware})
     wells = []
     um_out = ref_um * px_scale if A is None else None
+    p0 = positions[0]
+    fit = fit_plate(cat, run if run in cat.runs else None) if um_out else None
+
+    def to_px(x_um, y_um):
+        return (((x_um - p0.x_um) / ref_um - origin[0]) / px_scale,
+                ((y_um - p0.y_um) / ref_um - origin[1]) / px_scale)
     for k in groups:
         g = cat.groups[k]
         mine = [r for r in rects if r.group == k]
@@ -2127,17 +2334,46 @@ def plate_overview(cat: Catalogue, colour: str, t: int = 0, z=None,
             elif well_spacing_um:
                 s = float(well_spacing_um) / um_out
                 outline = (cx, cy, s, s, 'square')
-        wells.append(WellRect(name=g.name, x=x0, y=y0, w=x1 - x0, h=y1 - y0,
+        name = g.name
+        if fit is not None and g.is_well and well_rc(g.name) is not None:
+            true = fit.true_name(g.name)
+            rc = well_rc(true)
+            if rc is not None and rc[0] < fit.rows and rc[1] < fit.cols:
+                ccx, ccy = to_px(*fit.centre_um(*rc))
+                outline = (ccx, ccy, fit.size_x_um / um_out, fit.size_y_um / um_out,
+                           fit.shape)
+            if true != g.name:
+                name = f'{true} (files: {g.name})'
+        wells.append(WellRect(name=name, x=x0, y=y0, w=x1 - x0, h=y1 - y0,
                               outline=outline, key=k, rejected=k in gone_wells))
-    p0 = positions[0]
+    # Every well of the plate, under its name on the plate.
+    grid = []
+    if fit is not None:
+        imaged = {}
+        for k in groups:
+            g = cat.groups[k]
+            if g.is_well and well_rc(g.name) is not None:
+                imaged[fit.true_name(g.name)] = g.name
+        for r in range(fit.rows):
+            for c in range(fit.cols):
+                nm = _well_name(r, c)
+                cx, cy = to_px(*fit.centre_um(r, c))
+                fname = imaged.get(nm, '')
+                grid.append(GridWell(name=nm, row=r, col=c, cx=cx, cy=cy,
+                                     w=fit.size_x_um / um_out, h=fit.size_y_um / um_out,
+                                     shape=fit.shape, imaged=nm in imaged,
+                                     file_name=fname if fname != nm else ''))
     n = sum(1 for r in rects if not r.missing)
     how = (f'{len(wells)} wells / groups, {n} tiles at their stage positions, '
            f'{ref_um * px_scale:.2f} um per pixel' + (f'; {shade_words}' if shade_words else '')
            + (f'; {len(skip)} rejected tiles left out' if skip else '')
            + (f'; {_z_words(z)}' if _z_words(z) else ''))
+    if fit is not None and fit.words:
+        how += '; ' + fit.words
     return Overview(image=canvas.result(), tiles=rects, px_scale=px_scale, origin_px=origin,
                     ref=(p0.x_um, p0.y_um, p0.um), how=how,
-                    level=level if level is not None else -1, A=A, wells=wells)
+                    level=level if level is not None else -1, A=A, wells=wells,
+                    grid=grid, plate_note=fit.words if fit is not None else '')
 
 
 # ---------------------------------------------------------------- display
@@ -2206,32 +2442,29 @@ def colourize(img: np.ndarray, lo: float, hi: float, tint=None) -> np.ndarray:
                      for c in tint], axis=-1)
 
 
-def composite(planes: dict, ranges: dict, tints: dict | None = None) -> np.ndarray:
-    """Several colours of one place as ONE RGB picture (8-bit): fluorescence
-    added in its tint, transmitted light (BF, PC, DF) in grey underneath,
-    dimmed when fluorescence is on top of it (as the online composites).
-    Pictures of different sizes are cut to the smallest."""
+def composite(planes: dict, ranges: dict, tints: dict | None = None,
+              transmitted_share: float | None = None) -> np.ndarray:
+    """Several colours of one place as ONE RGB picture (8-bit) that cannot
+    saturate (``well_file.composite_weights``: for each of red, green and
+    blue the channels adding to it sum to its white point at most): the
+    transmitted-light channels (BF, PC, DF) in grey, sharing their part,
+    fluorescence in its tint. Pictures of different sizes are cut to the
+    smallest."""
     planes = {k: np.asarray(v) for k, v in planes.items() if v is not None}
     if not planes:
         raise ValueError('no picture')
     h = min(v.shape[0] for v in planes.values())
     w = min(v.shape[1] for v in planes.values())
+    tint = {ch: tuple((tints or {}).get(ch) or tint_of(ch)) for ch in planes}
+    share = well_file.TRANSMITTED_SHARE if transmitted_share is None else transmitted_share
+    weights = well_file.composite_weights(list(planes), tint, share)
     out = np.zeros((h, w, 3), dtype=np.float32)
-    grey = []
-    fluo = False
     for ch, img in planes.items():
         lo, hi = ranges.get(ch) or auto_range(img)
-        g = to_8bit(img[:h, :w], lo, hi).astype(np.float32) / 255.0
-        if ch.upper() in TRANSMITTED or well_file.channel_key(ch) in TRANSMITTED:
-            grey.append(g)
-        else:
-            fluo = True
-            tint = (tints or {}).get(ch) or tint_of(ch)
-            for k in range(3):
-                if tint[k]:
-                    out[..., k] += g * float(tint[k])
-    if grey:
-        out += (np.mean(grey, axis=0) * (0.6 if fluo else 1.0))[..., None]
+        g = to_8bit(img[:h, :w], lo, hi).astype(np.float32) * (weights[ch] / 255.0)
+        for k in range(3):
+            if tint[ch][k]:
+                out[..., k] += g * float(tint[ch][k])
     return (np.clip(out, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
 
 
@@ -2812,19 +3045,163 @@ def process_gain(cat: Catalogue, colour: str, selection: Selection | None = None
     return gain, f'{how}, from timepoint {ts[0] + 1}'
 
 
+def process_petals(cat: Catalogue, colour: str, selection: Selection | None = None,
+                   groups=None, cancel=None):
+    """ONE darkfield petal pattern of ``colour`` for the whole run (owner's
+    wish, 2026-12-21: the darkfield ring light's regular highlights taken
+    out WITHOUT changing the data): measured from the kept tiles of all kept
+    wells at the first kept timepoint that has the colour (each pixel's low
+    value over the fields, ``even_out.petals``; with fewer than
+    ``even_out.PETAL_FIELDS`` fields, from one field). Returns (``Petals``,
+    words) or (None, why). Kept with the catalogue."""
+    import even_out
+    sel = selection if selection is not None else Selection()
+    groups = sel.groups(list(cat.groups) if groups is None else list(groups))
+    skip = sel.pairs()
+    ps = [p for p in cat.positions(groups) if (p.group, p.site) not in skip]
+    ts = sel.timepoints(sorted({t for p in ps for t in p.parts if p.has(colour, t)}))
+    if not ts:
+        return None, f'no {colour} images kept'
+    key = (colour, tuple(groups), ts[0], skip)
+    store = cat.__dict__.setdefault('_petals', {})
+    if key in store:
+        return store[key]
+    try:
+        frames, _used, _level = _fields(cat, colour, groups, ts[0], None, 64, cancel, skip)
+        pet = even_out.petals(frames)
+        out = (pet, f'{pet.words}, from timepoint {ts[0] + 1}')
+    except Cancelled:
+        raise
+    except Exception as e:
+        out = (None, f'darkfield petals not measured ({e})')
+    store[key] = out
+    return out
+
+
+def is_darkfield(colour: str) -> bool:
+    return well_file.channel_key(colour) == 'DF'
+
+
+def even_mode(colour: str) -> str | None:
+    """How a stitched well of this colour is evened out: 'divide'
+    (brightfield, phase contrast, other grey channels), 'subtract'
+    (darkfield: what lies above the dark level) or None (fluorescence: its
+    dark background is left as it is)."""
+    if is_darkfield(colour):
+        return 'subtract'
+    return 'divide' if well_file.is_transmitted(colour) else None
+
+
+def tile_fix(gain=None, petals=None):
+    """One correction of every tile of a colour: the darkfield petals
+    subtracted, then the flat field divided out (either may be None).
+    Returns the gain itself when there are no petals (None: nothing)."""
+    if petals is None:
+        return gain
+    import shading_models
+
+    def fix(img):
+        img = petals.apply(img)
+        return shading_models.divide(img, gain) if gain is not None else img
+    fix.words = petals.words + ('; one flat field of the run divided out'
+                                if gain is not None else '')
+    return fix
+
+
+def run_fixes(cat: Catalogue, channels, selection: Selection | None = None, groups=None,
+              shading: bool = True, petals: bool = True, cancel=None) -> dict:
+    """Each colour's correction of every tile for the whole run, as the
+    processing makes it: {colour: ``tile_fix`` or None} (darkfield: its
+    petals subtracted instead of a flat field; others: the flat field)."""
+    out = {}
+    for c in channels:
+        pet = process_petals(cat, c, selection, groups, cancel)[0] \
+            if petals and is_darkfield(c) else None
+        gain = process_gain(cat, c, selection, groups, cancel)[0] \
+            if shading and pet is None else None
+        out[c] = tile_fix(gain, pet)
+    return out
+
+
+def well_evenings(cat: Catalogue, group: str, channels, selection: Selection | None = None,
+                  anchor_t: int | None = None, fixes: dict | None = None, ref=None,
+                  cancel=None, status_cb=None) -> dict:
+    """{colour: ``Evening``} of a well's transmitted-light colours
+    (``well_evening``; colours that cannot be evened out are left out)."""
+    out = {}
+    for c in channels:
+        if even_mode(c) is None:
+            continue
+        ev, _words = well_evening(cat, group, c, selection, anchor_t, (fixes or {}).get(c),
+                                  ref, cancel, status_cb)
+        if ev is not None:
+            out[c] = ev
+    return out
+
+
+def well_evening(cat: Catalogue, group: str, colour: str, selection: Selection | None = None,
+                 anchor_t: int | None = None, fix=None, ref=None, cancel=None,
+                 status_cb=None):
+    """How a well of ``colour`` is evened out (owner's wish, 2026-12-21: a
+    stitched well showed two meniscus centres; any number of hot spots,
+    rings and slopes): the uneven background of the well stitched at
+    ``anchor_t`` (its first kept timepoint; the middle plane), measured
+    without a model (``even_out.measure_well``) and used for EVERY
+    timepoint and plane, so a time-lapse keeps its brightness. ``fix``: the
+    tiles' correction (``tile_fix``) used for the measurement. Returns
+    (``Evening``, words), or (None, why). Kept with the catalogue."""
+    import even_out
+    mode = even_mode(colour)
+    if mode is None:
+        return None, f'{colour}: fluorescence is not evened out'
+    sel = selection if selection is not None else Selection()
+    gone = sel.tiles_of(group)
+    ps = [p for p in cat.groups[group].positions.values() if p.site not in gone]
+    ts = sel.timepoints(sorted({t for p in ps for t in p.parts if p.has(colour, t)}))
+    if anchor_t is None:
+        if not ts:
+            return None, f'no {colour} images kept'
+        anchor_t = ts[0]
+    key = (group, colour, int(anchor_t), tuple(sorted(gone)), stitch_ref_of(cat, ref),
+           id(fix) if fix is not None else None)
+    store = cat.__dict__.setdefault('_evens', {})
+    if key in store:
+        return store[key]
+    try:
+        if status_cb is not None:
+            status_cb(f'{cat.groups[group].name} {colour}: measuring how the well is lit...')
+        m = well_mosaic(cat, group, colour, int(anchor_t), None, None, method='seamless',
+                        shading='none' if fix is None else fix,
+                        max_pixels=2048.0 * 2048.0, cancel=cancel, exclude=gone,
+                        anchor=(int(anchor_t), None), ref=ref)
+        top = 255.0 if m.image.dtype == np.uint8 else display_top(m.image)
+        ev = even_out.measure_well(m.image, mode, top=top)
+        out = (ev, ev.words)
+    except Cancelled:
+        raise
+    except Exception as e:
+        out = (None, f'not evened out ({e})')
+    if len(store) > 256:
+        store.clear()
+    store[key] = out
+    return out
+
+
 def process_planes(cat: Catalogue, group: str, t: int, channels, gains: dict | None = None,
                    selection: Selection | None = None, *, level: int | None = 0,
                    max_pixels: float = FILE_PIXELS, z='all', anchor_t: int | None = None,
-                   cancel=None, status_cb=None, ref=None):
+                   cancel=None, status_cb=None, ref=None, evening: dict | None = None):
     """One well at one timepoint as the processing makes it: each colour's
-    flat field (``gains``: {colour: map or None}) divided out of every kept
-    tile, then the tiles stitched as one picture (placed by the overlaps at
+    flat field (``gains``: {colour: map, ``tile_fix`` or None}) divided out
+    of every kept tile, then the tiles stitched as one picture (placed by the overlaps at
     ``anchor_t``, the same for every colour and plane, levelled and blended
     per colour; the places from the reference colour ``ref``, see
     ``well_mosaic``). ``z``: 'all' (every plane not rejected) or one plane.
     Returns ``{'planes': {(k, colour): picture}, 'colours', 'z' (planes from
     0), 'um_per_px', 'how': {colour: words}, 'tiles': sites used,
-    'geometry': a Mosaic}``, or None when no colour has all its tiles."""
+    'geometry': a Mosaic}``, or None when no colour has all its tiles.
+    ``evening``: {colour: ``Evening``}: the well of that colour evened out
+    afterwards (``well_evening``), every plane the same way."""
     sel = selection if selection is not None else Selection()
     gone = sel.tiles_of(group)
     ps = [p for p in cat.groups[group].positions.values() if p.site not in gone]
@@ -2846,11 +3223,15 @@ def process_planes(cat: Catalogue, group: str, t: int, channels, gains: dict | N
                             method='seamless', shading='none' if gain is None else gain,
                             max_pixels=max_pixels, cancel=cancel, status_cb=status_cb,
                             exclude=gone, anchor=anchor, ref=ref)
-            planes[(k, c)] = m.image
+            img = m.image
+            ev = (evening or {}).get(c)
+            if ev is not None:
+                img = ev.apply(img)
+            planes[(k, c)] = img
             um = m.um_per_px
             geometry = geometry or m
             if k == len(zlist) // 2:
-                hows[c] = m.how
+                hows[c] = m.how + (f'; {ev.words}' if ev is not None else '')
     hh = min(v.shape[0] for v in planes.values())
     ww = min(v.shape[1] for v in planes.values())
     planes = {k: v[:hh, :ww] for k, v in planes.items()}
@@ -2930,6 +3311,10 @@ def write_channel_timelapse(path: str, frames, n_t: int, *, um_per_px=None,
     shown = {c: tuple(float(v) for v in (ranges or {}).get(c) or
                       op.display_range(first[(zs[len(zs) // 2], c)]))
              for c in cols}
+    if len(cols) > 1:
+        # Fiji adds the colours of a composite: each one's white point
+        # widened by its share, so that the sum cannot saturate.
+        shown = well_file.weighted_ranges(shown, well_file.composite_weights(cols))
     count = [0]
 
     def fit(img):
@@ -3144,7 +3529,7 @@ def process_run(cat: Catalogue, dest_root: str, channels=None, shading: bool = T
                 stamp: str | None = None, ref=None, composite: bool = True,
                 ranges: dict | None = None, tints: dict | None = None,
                 timelapses: bool = True, composite_timelapses: bool = True,
-                stitched: bool = True) -> str:
+                stitched: bool = True, even: bool = True, petals: bool = True) -> str:
     """Every kept well of a run at every kept timepoint, shading-corrected
     and stitched as one picture, in a NEW folder
     ``<dest_root>/<run folder's name>_processed_<YYYYmmdd_HHMM>``:
@@ -3185,7 +3570,13 @@ def process_run(cat: Catalogue, dest_root: str, channels=None, shading: bool = T
     ``shading``: one flat field per colour for the whole run
     (``process_gain``), divided out of every tile before stitching; a colour
     whose measurement is refused is left as stored and it is said. Off:
-    stitching only. ``channels`` None: the colours not rejected.
+    stitching only. ``petals``: darkfield colours have the ring light's
+    petal pattern subtracted from every tile instead (``process_petals``,
+    one for the run). ``even``: each well of a transmitted-light colour
+    evened out after stitching (meniscus: any number of hot spots and
+    rings; ``well_evening``, measured once per well at its first kept
+    timepoint, the same for every timepoint and plane). The raw data is
+    never changed. ``channels`` None: the colours not rejected.
     ``carry_on``: ``dest_root`` IS a processed folder of this run made with
     the same settings; its finished files are left and the rest are made.
 
@@ -3217,12 +3608,13 @@ def process_run(cat: Catalogue, dest_root: str, channels=None, shading: bool = T
                 'rejected': sel.to_json()['rejected'], 'stitch_reference': reference,
                 'composite': composite, 'timelapse_channels': timelapses,
                 'timelapse_composite': composite_timelapses,
-                'keep_stitched': stitched}
+                'keep_stitched': stitched, 'even_out': bool(even),
+                'darkfield_petals': bool(petals)}
     # (folders made before these were switches had them on)
     defaults = {'stitch_reference': 'auto', 'composite': False,
                 'timelapse_channels': True,
                 'timelapse_composite': len(channels) > 1,
-                'keep_stitched': True}
+                'keep_stitched': True, 'even_out': False, 'darkfield_petals': False}
     ranges_view = dict(ranges or {})        # (``ranges`` is the file's below)
     sources = _sources(cat)
     if carry_on:
@@ -3240,6 +3632,8 @@ def process_run(cat: Catalogue, dest_root: str, channels=None, shading: bool = T
         doc.setdefault('timelapses', [])
         doc.setdefault('composite_timelapses', [])
         doc.setdefault('composite_ranges', {})
+        doc.setdefault('petals', {})
+        doc.setdefault('evened', {})
     else:
         name = processed_name(os.path.basename(source.rstrip('\\/')) or 'run', stamp)
         folder = os.path.join(dest_root, name)
@@ -3261,8 +3655,8 @@ def process_run(cat: Catalogue, dest_root: str, channels=None, shading: bool = T
                    folders={'stitched': STITCHED_DIR, 'composite_slices': SLICES_DIR,
                             'timelapse_per_channel': TIMELAPSE_DIR,
                             'composite_timelapse': COMPOSITE_DIR},
-                   gains={}, files=[], composites=[], timelapses=[],
-                   composite_timelapses=[], composite_ranges={})
+                   gains={}, petals={}, evened={}, files=[], composites=[],
+                   timelapses=[], composite_timelapses=[], composite_ranges={})
     os.makedirs(folder, exist_ok=True)
     side = os.path.join(folder, PROCESSED_FILE)
     mine = {str(f.get('file', '')).replace('\\', '/')
@@ -3282,9 +3676,38 @@ def process_run(cat: Catalogue, dest_root: str, channels=None, shading: bool = T
 
     # The flat fields: measured once, the same for every timepoint.
     gains: dict = {}
+    pets: dict = {}
+    if petals:
+        import even_out
+        for c in channels:
+            if not is_darkfield(c):
+                continue
+            _check(cancel)
+            ppath = os.path.join(folder, 'shading', f'petals_{_clean(c)}.npy')
+            if carry_on and c in doc.get('petals', {}):
+                pets[c] = (even_out.Petals(excess=np.load(ppath), fields=0,
+                                           words=doc['petals'][c])
+                           if os.path.exists(ppath) else None)
+                continue
+            if status_cb is not None:
+                status_cb(f'Measuring the darkfield petals of {c} from the kept tiles...')
+            pet, how = process_petals(cat, c, sel, groups, cancel)
+            pets[c] = pet
+            doc['petals'][c] = how
+            if pet is not None:
+                guard(ppath)
+                os.makedirs(os.path.dirname(ppath), exist_ok=True)
+                with open(ppath + '.part', 'wb') as f:
+                    np.save(f, pet.excess)
+                _swap(ppath + '.part', ppath)
     if shading:
         for c in channels:
             _check(cancel)
+            if pets.get(c) is not None:
+                gains[c] = None         # (darkfield: the petals instead)
+                doc['gains'].setdefault(c, 'not used: the darkfield petals are subtracted '
+                                           'instead')
+                continue
             gpath = os.path.join(folder, 'shading', f'gain_{_clean(c)}.npy')
             if carry_on and c in doc.get('gains', {}):
                 gains[c] = np.load(gpath) if os.path.exists(gpath) else None
@@ -3301,6 +3724,39 @@ def process_run(cat: Catalogue, dest_root: str, channels=None, shading: bool = T
                     np.save(f, gain)
                 _swap(gpath + '.part', gpath)
     _write_json(side, doc)
+    fixes = {c: tile_fix(gains.get(c), pets.get(c)) for c in channels}
+    evens: dict = {}
+
+    def evening_of(g, t0):
+        """{colour: Evening} of a well: measured at its first kept timepoint
+        (or loaded, carried on), the same for all its timepoints."""
+        if not even:
+            return None
+        if g in evens:
+            return evens[g]
+        import even_out
+        out = {}
+        for c in channels:
+            if even_mode(c) is None:
+                continue
+            _check(cancel)
+            epath = os.path.join(folder, 'shading', f'even_{_clean(cat.groups[g].name)}_'
+                                                    f'{_clean(c)}.npz')
+            words = (doc.get('evened') or {}).get(g, {}).get(c)
+            if carry_on and words is not None:
+                out[c] = even_out.load_evening(epath) if os.path.exists(epath) else None
+                continue
+            ev, words = well_evening(cat, g, c, sel, t0, fixes.get(c), reference, cancel,
+                                     status_cb)
+            out[c] = ev
+            doc.setdefault('evened', {}).setdefault(g, {})[c] = words
+            if ev is not None:
+                guard(epath)
+                os.makedirs(os.path.dirname(epath), exist_ok=True)
+                even_out.save_evening(epath + '.part', ev)
+                _swap(epath + '.part', epath)
+        evens[g] = {c: v for c, v in out.items() if v is not None}
+        return evens[g]
 
     jobs = []
     for g in groups:
@@ -3327,9 +3783,9 @@ def process_run(cat: Catalogue, dest_root: str, channels=None, shading: bool = T
             status_cb(f'{cat.groups[g].name} t{k:02d} of {of} ({n + 1} of {len(jobs)} files)'
                       + left)
         guard(path)
-        got = process_planes(cat, g, t, channels, gains, sel, level=level,
+        got = process_planes(cat, g, t, channels, fixes, sel, level=level,
                              max_pixels=max_pixels, anchor_t=t0, cancel=cancel,
-                             ref=reference)
+                             ref=reference, evening=evening_of(g, t0))
         if got is None:
             if status_cb is not None:
                 status_cb(f'{cat.groups[g].name} t{int(t) + 1}: not all tiles were taken; '
@@ -3488,14 +3944,16 @@ def channel_movie_path(dest: str, well: str, fps: float) -> str:
 def make_videos(cat: Catalogue, dest: str, wells, fmt: str = 'mp4', fps: float = 5.0, *,
                 channels=None, shading: bool = True, selection: Selection | None = None,
                 ranges: dict | None = None, tints: dict | None = None, z=None,
-                size='1080p', status_cb=None, cancel=None, ref=None) -> list[dict]:
+                size='1080p', status_cb=None, cancel=None, ref=None, even: bool = True,
+                petals: bool = True) -> list[dict]:
     """One video per well in ``<dest>/videos/<well>_<fps>fps.<ext>``: the kept
     timepoints, the kept channels as a composite with fixed brightness
     (``ranges``; a colour without one: from the first frame), fitted to
     ``size``, the well's name and the time since the run started top left, a
     scale bar bottom right. When ``dest`` is a processed folder of this run
     the frames come from its files; otherwise each frame is stitched (and
-    shading-corrected, ``shading``) as ``process_run`` would. Never inside
+    shading-corrected, ``shading``; darkfield petals, ``petals``; the well
+    evened out, ``even``) as ``process_run`` would. Never inside
     the run, never over a file. Returns ``video_tools.write``'s record of
     each video (with 'well' and 'from')."""
     import video_tools as vt
@@ -3509,6 +3967,14 @@ def make_videos(cat: Catalogue, dest: str, wells, fmt: str = 'mp4', fps: float =
         raise ValueError('no well to make a video of')
     done_doc = processed_info(dest, cat, run_of_groups(cat, wells))
     gains: dict = {}
+    evens: dict = {}
+
+    def evening_of(g, t0):
+        if not even:
+            return None
+        if g not in evens:
+            evens[g] = well_evenings(cat, g, channels, sel, t0, gains, ref, cancel, status_cb)
+        return evens[g]
     out = []
     for n, g in enumerate(wells):
         _check(cancel)
@@ -3543,16 +4009,15 @@ def make_videos(cat: Catalogue, dest: str, wells, fmt: str = 'mp4', fps: float =
                                                       else f't {t + 1}'), 'tl')
 
         def _stitched_frames(g, ts):
-            if shading:
-                for c in channels:
-                    if c not in gains:
-                        gains[c] = process_gain(cat, c, sel, None, cancel)[0]
+            if not gains:
+                gains.update(run_fixes(cat, channels, sel, None, shading, petals, cancel))
             lvl = auto_level(list(cat.groups[g].positions.values()), VIDEO_SIDE)
             for t in ts:
-                got = process_planes(cat, g, t, channels, gains if shading else None, sel,
+                got = process_planes(cat, g, t, channels, gains, sel,
                                      level=lvl, max_pixels=float(VIDEO_SIDE) ** 2,
                                      z='mid' if z is None else z, anchor_t=ts[0],
-                                     cancel=cancel, ref=ref)
+                                     cancel=cancel, ref=ref,
+                                     evening=evening_of(g, ts[0]))
                 if got is None:
                     continue
                 mid = len(got['z']) // 2
@@ -3577,20 +4042,19 @@ def make_videos(cat: Catalogue, dest: str, wells, fmt: str = 'mp4', fps: float =
                            if f.get('well') == g and f.get('um_per_px')), None)
                 n_t = len(times)
             else:
-                if shading:
-                    for c in channels:
-                        if c not in gains:
-                            gains[c] = process_gain(cat, c, sel, None, cancel)[0]
+                if not gains:
+                    gains.update(run_fixes(cat, channels, sel, None, shading, petals, cancel))
                 lvl = auto_level(ps, HYPERSTACK_SIDE)
                 got_um = []
 
                 def source(g=g, ts=ts, lvl=lvl, got_um=got_um):
                     for t in ts:
-                        got = process_planes(cat, g, t, channels, gains if shading else None,
+                        got = process_planes(cat, g, t, channels, gains,
                                              sel, level=lvl,
                                              max_pixels=float(HYPERSTACK_SIDE) ** 2,
                                              z='all' if z is None else z, anchor_t=ts[0],
-                                             cancel=cancel, ref=ref)
+                                             cancel=cancel, ref=ref,
+                                             evening=evening_of(g, ts[0]))
                         if got is None:
                             continue
                         got_um.append(got['um_per_px'])

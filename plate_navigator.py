@@ -5,6 +5,7 @@ from kivy.graphics import (PushMatrix, PopMatrix, Rotate,
                            Color, Ellipse, Line, Rectangle, Mesh,
                            StencilPush, StencilUse, StencilUnUse, StencilPop)
 from kivy.graphics.texture import Texture
+from kivy.core.text import Label as CoreLabel
 from kivy.properties import BooleanProperty, NumericProperty, StringProperty
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.image import Image
@@ -1128,6 +1129,80 @@ class WellPlateMapWidget(Widget):
 
     # ------------------------------------------------------------- drawing
 
+    def _label_tex(self, text: str, size: float):
+        cache = self.__dict__.setdefault('_label_cache', {})
+        key = (text, int(round(size)))
+        tex = cache.get(key)
+        if tex is None:
+            lab = CoreLabel(text=text, font_size=key[1], bold=True)
+            lab.refresh()
+            tex = lab.texture
+            if len(cache) > 3000:
+                cache.clear()
+            cache[key] = tex
+        return tex
+
+    def _text_at(self, text: str, cx: float, cy: float, size: float,
+                 colour=(0.85, 0.88, 0.93, 1.0), back: float = 0.35):
+        """Text centred on screen (cx, cy) over a dark band."""
+        tex = self._label_tex(text, size)
+        x0, y0 = cx - tex.width / 2.0, cy - tex.height / 2.0
+        if back > 0:
+            Color(0.0, 0.0, 0.0, back)
+            Rectangle(pos=(x0 - 1, y0), size=(tex.width + 2, tex.height))
+        Color(*colour)
+        Rectangle(texture=tex, pos=(x0, y0), size=tex.size)
+
+    def _draw_well_names(self, lw, well_rx, well_ry, left, right, bottom, top):
+        """Each well's name inside it at its top (when the wells are large
+        enough on the screen), and the row letters beside column 1 and the
+        column numbers above row A, in the plate's margin."""
+        if lw.rows * lw.cols < 2:
+            return
+        x, y, w, h = self._plate_draw_rect()
+        radius = min(well_rx, well_ry)
+        if radius >= 11:
+            size = min(max(radius * 0.42, 9.0), 20.0)
+            for r in range(lw.rows):
+                for c in range(lw.cols):
+                    sx, sy = self._mm_to_screen(*self._well_center_mm(r, c))
+                    if (sx + well_rx < left or sx - well_rx > right or
+                            sy + well_ry < bottom or sy - well_ry > top):
+                        continue
+                    on = (r, c) in self.active_wells
+                    colour = (0.75, 1.0, 0.8, 1.0) if on else (0.8, 0.84, 0.9, 0.9)
+                    self._text_at(lw.get_well_name(r, c), sx,
+                                  sy + well_ry - size * 0.85 - 2, size, colour)
+        # Row letters and column numbers.
+        if lw.cols > 1:
+            a = self._mm_to_screen(*self._well_center_mm(0, 0))
+            b = self._mm_to_screen(*self._well_center_mm(0, 1))
+            pitch = abs(b[0] - a[0])
+        else:
+            pitch = 2 * well_rx
+        size = min(max(pitch * 0.3, 9.0), 22.0)
+        if pitch < 12:
+            return
+        head = (1.0, 0.9, 0.5, 1.0)
+        for r in range(lw.rows):
+            sx, sy = self._mm_to_screen(*self._well_center_mm(r, 0))
+            edge = x + w if self.flip_x else x
+            inner = sx + well_rx if self.flip_x else sx - well_rx
+            hx = (edge + inner) / 2.0
+            if abs(inner - edge) < size:                # no margin: outside the plate
+                hx = edge + (size if self.flip_x else -size)
+            if left <= hx <= right and bottom <= sy <= top:
+                self._text_at(lw.get_well_name(r, 0)[:-1], hx, sy, size, head, 0.0)
+        for c in range(lw.cols):
+            sx, sy = self._mm_to_screen(*self._well_center_mm(0, c))
+            edge = y + h
+            inner = sy + well_ry
+            hy = (edge + inner) / 2.0
+            if abs(edge - inner) < size:
+                hy = edge + size * 0.8
+            if left <= sx <= right and bottom <= hy <= top:
+                self._text_at(str(c + 1), sx, hy, size, head, 0.0)
+
     def redraw(self, *args):
         self.canvas.clear()
         lw = self._lw()
@@ -1222,6 +1297,10 @@ class WellPlateMapWidget(Widget):
                         else:
                             Line(ellipse=(sx - well_rx, sy - well_ry,
                                           2 * well_rx, 2 * well_ry), width=w)
+            # Well names, and the row letters and column numbers along the
+            # plate's edges (owner's rule, 2026-12-21: A1 top left, the same
+            # names here and in the data viewer).
+            self._draw_well_names(lw, well_rx, well_ry, left, right, bottom, top)
             # Protocol position markers
             # Many positions (tiles): small dots, so the pattern inside
             # each well stays readable instead of merging into a blob.

@@ -125,7 +125,13 @@ def test_the_processing_is_the_same_as_its_preview(tmp_path):
     sel = dv.Selection()
     sel.set_tile('B2', 'TA2')
     gains = {c: dv.process_gain(cat, c, sel)[0] for c in cat.colours}
-    got = dv.process_planes(cat, 'B2', 1, cat.colours, gains, sel, anchor_t=0)
+    # Brightfield evened out as the processing does it: measured once, at the
+    # well's first kept timepoint (fluorescence is not evened out).
+    ev, words = dv.well_evening(cat, 'B2', 'BF', sel, 0, gains['BF'])
+    assert dv.well_evening(cat, 'B2', 'GREEN', sel, 0)[0] is None
+    evening = {'BF': ev} if ev is not None else {}
+    got = dv.process_planes(cat, 'B2', 1, cat.colours, gains, sel, anchor_t=0,
+                            evening=evening)
     assert got['colours'] == ['BF', 'GREEN'] and got['tiles'] == ['TA1', 'TB1', 'TB2']
     out = dv.process_run(cat, str(tmp_path / 'out'), selection=sel)
     data = tifffile.imread(os.path.join(out, dv.STITCHED_DIR, 'B2', 'B2_t0002.tiff'))
@@ -145,7 +151,7 @@ def test_a_flat_field_that_is_refused_leaves_the_colour_as_stored(tmp_path, monk
     monkeypatch.setattr(dv, 'measure_gain', refuse)
     gain, why = dv.process_gain(cat, 'BF')
     assert gain is None and 'not corrected' in why and '418' in why
-    out = dv.process_run(cat, str(tmp_path / 'out'))
+    out = dv.process_run(cat, str(tmp_path / 'out'), even=False)
     doc = read_doc(out)
     assert doc['gains']['BF'].startswith('not corrected') and len(doc['files']) == 2
     assert not os.path.exists(os.path.join(out, 'shading', 'gain_BF.npy'))
@@ -368,7 +374,9 @@ def test_the_processed_folder_holds_stitched_composites_then_timelapses(tmp_path
     assert meta['mode'] == 'composite' and meta['channels'] == 2 and meta['frames'] == 3
     assert [np.asarray(x)[:, 255].tolist() for x in meta['LUTs']] == [[255, 255, 255],
                                                                      [0, 255, 0]]
-    assert list(meta['Ranges'][:2]) == [500.0, 3000.0]
+    # Fiji adds the colours: each white point widened by its share
+    # (BF and GREEN half each), so the sum cannot saturate.
+    assert list(meta['Ranges'][:2]) == [500.0, 500.0 + 2500.0 / 0.5]
     assert len(doc['composites']) == 12 and len(doc['timelapses']) == 4
     rec = [r for r in doc['timelapses'] if r['well'] == 'B2' and r['colour'] == 'BF'][0]
     assert rec['frames'] == 3 and rec['times_s'] == [60.0, 120.0, 180.0]

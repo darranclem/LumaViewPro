@@ -31,7 +31,8 @@ UM = 2.0                    # um per pixel
 TH, TW = 128, 160           # tile rows, columns (one reduced copy: 64 x 80)
 STEP_X, STEP_Y = 128, 96    # tile pitch in pixels (20 / 25 % overlap)
 # Where the wells' middles are on the stage (um): B2 and C3 of a 9 mm plate.
-WELLS = {'B2': (20000.0, 15000.0), 'C3': (29000.0, 24000.0)}
+# (the Lumascope's stage runs against the plate: C3 lies at lower X and Y than B2)
+WELLS = {'B2': (29000.0, 24000.0), 'C3': (20000.0, 15000.0)}
 SITES = {'TA1': (0, 0), 'TA2': (0, 1), 'TB1': (1, 0), 'TB2': (1, 1)}
 needs_quark = pytest.mark.skipif(not quark_stitch.available(),
                                  reason=quark_stitch.why_unavailable() or 'no Quark')
@@ -400,8 +401,9 @@ def test_display_scaling_tints_and_composites():
     red[5, 5] = 1000
     comp = dv.composite({'BF': bf, 'RED': red}, {'BF': (0, 1000), 'RED': (0, 1000)})
     assert comp.shape == (20, 50, 3)
-    assert tuple(comp[0, 0]) == (77, 77, 77)               # grey dimmed under colour
-    assert comp[5, 5, 0] == 255 and comp[5, 5, 1] == 77
+    # BF and RED have half the range each: the sum cannot saturate.
+    assert tuple(comp[0, 0]) == (64, 64, 64)
+    assert comp[5, 5, 0] in (191, 192) and comp[5, 5, 1] == 64
     out = dv.draw_outlines(comp, [dv.TileRect('g', 'TA1', 2, 2, 20, 10, 0, 0)])
     assert out.shape == comp.shape and not np.array_equal(out, comp)
 

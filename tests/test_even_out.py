@@ -1,0 +1,237 @@
+"""Tests for the corrections of 2026-12-21: wells evened out (any number of
+meniscus hot spots and rings), darkfield petals, composites that cannot
+saturate, the plate drawn A1 top left in the data viewer and the
+time-lapse player's pure parts."""
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+import data_viewer as dv
+import even_out
+import timelapse_player as tp
+import well_file
+
+
+# ---------------------------------------------------------------- even out
+def _well_with_hot_spots(n=512, seed=1):
+    rng = np.random.default_rng(seed)
+    yy, xx = np.mgrid[0:n, 0:n].astype(np.float32)
+    bg = np.full((n, n), 1000.0, np.float32)
+    for cy, cx in ((0.35, 0.35), (0.62, 0.66)):       # two meniscus centres
+        r2 = (yy - cy * n) ** 2 + (xx - cx * n) ** 2
+        bg += 900.0 * np.exp(-r2 / (2 * (0.09 * n) ** 2))
+    r = np.hypot(yy - n / 2, xx - n / 2)
+    bg += 250.0 * np.exp(-((r - 0.38 * n) ** 2) / (2 * (0.02 * n) ** 2))   # a ring
+    cells = (rng.random((n, n)) < 0.002).astype(np.float32)
+    img = bg * (1.0 - 0.4 * cells) + rng.normal(0, 15, (n, n))
+    return np.clip(img, 1, 4095).astype(np.uint16), bg
+
+
+def _spread(img, n=8):
+    h, w = img.shape
+    meds = [np.median(img[i * h // n:(i + 1) * h // n, j * w // n:(j + 1) * w // n])
+            for i in range(n) for j in range(n)]
+    meds = np.array(meds, float)
+    return meds.max() / meds.min()
+
+
+def test_two_hot_spots_and_a_ring_are_evened_out():
+    img, _bg = _well_with_hot_spots()
+    ev = even_out.measure_well(img, 'divide', top=4095)
+    out = ev.apply(img)
+    assert out.dtype == img.dtype and out.shape == img.shape
+    assert _spread(img) > 1.5
+    assert _spread(out) < 1.2
+    assert ev.centres == 2 and ev.rings
+
+
+def test_evening_keeps_empty_space_and_works_at_any_size(tmp_path):
+    img, _ = _well_with_hot_spots()
+    img[:, :40] = 0                                   # outside the tiles
+    ev = even_out.measure_well(img, 'divide', top=4095)
+    out = ev.apply(img)
+    assert (out[:, :40] == 0).all()
+    half = ev.apply(img[::2, ::2])                    # a reduced level
+    assert half.shape == (256, 256)
+    p = tmp_path / 'even.npz'
+    even_out.save_evening(str(p), ev)
+    back = even_out.load_evening(str(p))
+    assert np.array_equal(back.apply(img), out)
+
+
+def test_evening_never_changes_the_data_it_was_given():
+    img, _ = _well_with_hot_spots()
+    keep = img.copy()
+    even_out.measure_well(img, 'divide').apply(img)
+    assert np.array_equal(img, keep)
+
+
+# ------------------------------------------------------------ darkfield
+def _darkfield_fields(k=8, n=256, seed=2):
+    rng = np.random.default_rng(seed)
+    yy, xx = np.mgrid[0:n, 0:n].astype(np.float32) - n / 2
+    ang = np.arctan2(yy, xx)
+    r = np.hypot(yy, xx)
+    petals = 200.0 * np.clip(np.cos(3 * ang), 0, None) ** 2 * np.exp(-((r - 0.3 * n) ** 2)
+                                                                    / (2 * (0.1 * n) ** 2))
+    out = []
+    for _ in range(k):
+        f = 40.0 + petals + rng.normal(0, 3, (n, n))
+        for _c in range(30):                           # bright cells, anywhere
+            cy, cx = rng.integers(10, n - 10, 2)
+            f[cy - 3:cy + 3, cx - 3:cx + 3] += 800
+        out.append(np.clip(f, 0, 4095).astype(np.uint16))
+    return out, petals
+
+
+@pytest.mark.parametrize('many', [True, False])
+def test_darkfield_petals_are_taken_out_and_cells_kept(many):
+    fields, petals = _darkfield_fields()
+    pet = even_out.petals(fields if many else fields[:1])
+    assert pet.fields == (len(fields) if many else 1)
+    f = fields[0]
+    out = pet.apply(f)
+    quiet = f < 600                                     # the background
+    assert np.std(out[quiet]) < 0.5 * np.std(f[quiet])
+    cells = f > 600
+    assert np.median(out[cells].astype(float)) > 0.8 * np.median(f[cells].astype(float))
+
+
+def test_darkfield_is_subtracted_and_transmitted_divided():
+    assert dv.even_mode('DF') == 'subtract'
+    assert dv.even_mode('BF') == 'divide'
+    assert dv.even_mode('PC') == 'divide'
+    assert dv.even_mode('GREEN') is None
+    assert dv.is_darkfield('DF') and not dv.is_darkfield('BF')
+
+
+# ------------------------------------------------------------ composites
+def _all_white(names):
+    return {c: np.full((4, 4), 4000, np.uint16) for c in names}
+
+
+@pytest.mark.parametrize('names', [
+    ['BF', 'PC', 'DF'], ['BF', 'PC'], ['BF', 'PC', 'GREEN'], ['BF', 'DF', 'RED', 'BLUE'],
+    ['BF', 'GREEN', 'RED', 'BLUE'], ['GREEN'], ['RED', 'GREEN']])
+def test_no_composite_saturates_however_many_channels(names):
+    w = well_file.composite_weights(names)
+    for k in range(3):
+        load = sum(w[c] * well_file.rgb_of(c)[k] for c in names)
+        assert load <= 1.0 + 1e-6
+    comp = dv.composite(_all_white(names), {c: (0, 4000) for c in names})
+    assert comp.max() <= 255
+    # every channel at full brightness: no colour component is clipped
+    # beyond full (it reaches at most 255)
+    assert comp.dtype == np.uint8
+
+
+def test_two_transmitted_lights_together_stay_in_range():
+    comp = dv.composite(_all_white(['BF', 'PC']), {'BF': (0, 4000), 'PC': (0, 4000)})
+    assert int(comp.max()) <= 255
+    half = dv.composite({'BF': np.full((4, 4), 2000, np.uint16),
+                         'PC': np.full((4, 4), 2000, np.uint16)},
+                        {'BF': (0, 4000), 'PC': (0, 4000)})
+    assert 100 < int(half[0, 0, 0]) < 160              # half-bright stays mid-grey
+
+
+def test_fiji_ranges_are_widened_by_the_weight():
+    r = well_file.weighted_ranges({'BF': (100.0, 1100.0)}, {'BF': 0.25})
+    assert r['BF'] == (100.0, 100.0 + 1000.0 / 0.25)
+    assert well_file.weighted_ranges({'BF': (0, 10)}, {'BF': 1.0})['BF'] == (0, 10)
+
+
+# ------------------------------------------------------------ the plate
+def test_well_names_and_rows():
+    assert dv.well_rc('A1') == (0, 0)
+    assert dv.well_rc('D6') == (3, 5)
+    assert dv.well_rc('h12') == (7, 11)
+    assert dv.well_rc('outside') is None
+    assert dv._well_name(3, 5) == 'D6'
+
+
+def test_runs_are_drawn_a1_top_left():
+    # stage and camera both run against the plate on the Lumascope: the
+    # picture is turned so that A1 is at the top left
+    assert dv.view_turned(SimpleNamespace(runs={'r': object()}))
+    assert not dv.view_turned(SimpleNamespace(runs={}))
+    img = np.arange(12).reshape(3, 4)
+    assert dv.turn_180(img)[0, 0] == 11
+
+
+def test_turned_rectangles_follow_the_picture():
+    t = SimpleNamespace(x=0.0, y=0.0, w=10.0, h=5.0)
+    import dataclasses
+
+    @dataclasses.dataclass
+    class R:
+        x: float
+        y: float
+        w: float
+        h: float
+        outline: tuple | None = None
+    tiles, wells = dv.turn_rects([R(0, 0, 10, 5)], [R(0, 0, 50, 50, (25, 25, 20))], 100, 80)
+    assert (tiles[0].x, tiles[0].y) == (90, 75)
+    assert wells[0].outline[:2] == (75, 55)
+    assert t.w == 10.0
+
+
+def _fake_run(names_at):
+    lw = SimpleNamespace(rows=4, cols=6, spacing_x_mm=19.3, spacing_y_mm=19.3,
+                         well_size_x_mm=15.6, well_size_y_mm=15.6, shape='round')
+    groups = {}
+    for name, (x, y) in names_at.items():
+        p = SimpleNamespace(xy_known=True, x_um=x, y_um=y)
+        groups[name] = SimpleNamespace(run='r', is_well=True, name=name, positions={'P1': p})
+    return SimpleNamespace(runs={'r': SimpleNamespace(labware=lw)}, groups=groups)
+
+
+def _stage_of(row, col, x0=100000.0, y0=80000.0):
+    # the Lumascope: stage +X toward column 1, +Y toward row A
+    return x0 - col * 19300.0, y0 - row * 19300.0
+
+
+def test_a_run_named_the_right_way_round_is_left_as_named():
+    names = {n: _stage_of(*dv.well_rc(n)) for n in ('A1', 'A2', 'B1', 'C4', 'D6')}
+    fit = dv.fit_plate(_fake_run(names))
+    assert not fit.names_turned
+    assert fit.true_name('A1') == 'A1'
+    assert fit.residual_um < 1.0
+
+
+def test_a_run_named_turned_is_found_and_named_by_the_plate():
+    # planned before 15 Dec 2026: the well the files call A1 was really D6
+    names = {}
+    for n in ('A1', 'A2', 'B1', 'C4', 'D6'):
+        r, c = dv.well_rc(n)
+        names[n] = _stage_of(3 - r, 5 - c)
+    fit = dv.fit_plate(_fake_run(names))
+    assert fit.names_turned
+    assert fit.true_name('A1') == 'D6'
+    assert fit.true_name('D6') == 'A1'
+    assert fit.true_name('B1') == 'C6'
+    assert 'turned' in fit.words
+
+
+# ------------------------------------------------------------ the player
+def test_player_frames_fit_memory():
+    side = tp.frame_side(200, 8000, 8000, budget=1.5e9)
+    assert side * side * 3 * 200 <= 1.5e9
+    assert tp.frame_side(3, 500, 400) == 500           # never larger than the picture
+    assert tp.frame_side(2, 9000, 9000) == tp.MAX_SIDE
+
+
+def test_player_order():
+    assert tp.play_order(0, 3, False) == 1
+    assert tp.play_order(2, 3, False) is None
+    assert tp.play_order(2, 3, True) == 0
+    assert tp.play_order(0, 0, True) is None
+
+
+def test_player_render_keeps_brightness_fixed():
+    ranges = {}
+    a = tp.render({'BF': np.full((8, 8), 1000, np.uint16)}, ranges, {})
+    first = dict(ranges)
+    b = tp.render({'BF': np.full((8, 8), 3000, np.uint16)}, ranges, {})
+    assert ranges == first                              # the first frame's range is kept
+    assert a.shape == (8, 8, 3) and b.shape == (8, 8, 3)

@@ -212,6 +212,10 @@ def _text_texture(text, size=10, bold=False):
 
 # ----------------------------------------------------------------- the view
 
+def _row_letters(row: int) -> str:
+    return chr(65 + row) if row < 26 else chr(64 + row // 26) + chr(65 + row % 26)
+
+
 class ImageView(StencilView):
     """A picture that zooms about the pointer (wheel) and pans (drag), with
     outlines and names drawn over it. Positions in the picture are its
@@ -224,7 +228,14 @@ class ImageView(StencilView):
     While ``reject_mode`` is on a click calls ``on_reject(px, py)`` instead
     of ``on_pick``, and a drag with Alt held draws a rectangle
     (``on_reject_rect(rect)``). Rejected tiles (a 7th value in ``rects``) and
-    wells (``wells_out``) are drawn dimmed, hatched and crossed out."""
+    wells (``wells_out``) are drawn dimmed, hatched and crossed out.
+
+    ``turned``: the picture is DRAWN turned by 180 degrees (a run's tiles
+    show the plate as the camera sees it, turned; drawn back so that A1 is
+    at the top left, as in the acquisition's plate map). Everything else
+    (clicks, regions, lines, rectangles) stays in the picture's own pixels.
+    ``grid``: every well of the plate (``dv.GridWell``), drawn with its
+    name, and the row letters and column numbers along the plate's edges."""
 
     def __init__(self, on_pick=None, on_back=None, on_region=None, on_line=None,
                  on_reject=None, on_reject_rect=None, **kw):
@@ -239,6 +250,8 @@ class ImageView(StencilView):
         self.wells_out = []             # (x, y, w, h, name): rejected wells
         self.band = None                # (x0, y0, x1, y1): the rectangle drawn with Alt
         self.img_w = self.img_h = 0
+        self.turned = False
+        self.grid = []                  # dv.GridWell: every well of the plate
         self.s = 1.0
         self.ox = self.oy = 0.0         # picture's top-left from the widget's top-left
         self.texture = None
@@ -274,26 +287,58 @@ class ImageView(StencilView):
         self.img_w = self.img_h = 0
         self.rects, self.outlines, self.names = [], [], []
         self.wells_out = []
+        self.grid = []
         self.region = self.line = self.band = None
         self.redraw()
 
     def fit(self):
+        """The picture fitted to the view; with the plate's wells drawn
+        (``grid``), the whole plate, its row letters and column numbers."""
         if not self.img_w or self.width <= 0:
             self.redraw()
             return
-        self.s = min(self.width / self.img_w, self.height / self.img_h)
-        self.ox = (self.width - self.img_w * self.s) / 2.0
-        self.oy = (self.height - self.img_h * self.s) / 2.0
+        x0, y0, x1, y1 = 0.0, 0.0, float(self.img_w), float(self.img_h)
+        if self.grid:
+            xs, ys = [x0, x1], [y0, y1]
+            for g in self.grid:
+                for px in (g.cx - g.w / 2.0, g.cx + g.w / 2.0):
+                    for py in (g.cy - g.h / 2.0, g.cy + g.h / 2.0):
+                        sx, sy = self._flip(px, py)
+                        xs.append(sx)
+                        ys.append(sy)
+            x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+        bw, bh = max(x1 - x0, 1.0), max(y1 - y0, 1.0)
+        m = dp(30) if self.grid else 0.0          # room for the letters and numbers
+        self.s = min((self.width - 2 * m) / bw, (self.height - 2 * m) / bh)
+        self.ox = (self.width - bw * self.s) / 2.0 - x0 * self.s
+        self.oy = (self.height - bh * self.s) / 2.0 - y0 * self.s
         self.redraw()
 
     def _resized(self, *_):
         self.fit()
 
-    def to_picture(self, X, Y):
+    def _flip(self, px, py):
+        if self.turned:
+            return self.img_w - px, self.img_h - py
+        return px, py
+
+    def _to_shown(self, X, Y):
+        """Screen -> the picture as drawn (before it is turned back)."""
         return (X - self.x - self.ox) / self.s, (self.top - Y - self.oy) / self.s
 
+    def to_picture(self, X, Y):
+        return self._flip(*self._to_shown(X, Y))
+
     def to_screen(self, px, py):
+        px, py = self._flip(px, py)
         return self.x + self.ox + px * self.s, self.top - self.oy - py * self.s
+
+    def screen_rect(self, x, y, w, h):
+        """A rectangle of the picture on the screen: (X, Y, W, H), (X, Y) its
+        bottom-left corner."""
+        X0, Y0 = self.to_screen(x, y)
+        X1, Y1 = self.to_screen(x + w, y + h)
+        return min(X0, X1), min(Y0, Y1), abs(X1 - X0), abs(Y1 - Y0)
 
     # --- drawing
 
@@ -318,58 +363,107 @@ class ImageView(StencilView):
                 return
             self.texture.mag_filter = 'nearest' if self.s > 2 else 'linear'
             Color(1, 1, 1, 1)
-            x0, y0 = self.to_screen(0, self.img_h)
-            Rectangle(texture=self.texture, pos=(x0, y0),
-                      size=(self.img_w * self.s, self.img_h * self.s))
+            X, Y, W, H = self.screen_rect(0, 0, self.img_w, self.img_h)
+            uv = (1, 1, 0, 1, 0, 0, 1, 0) if self.turned else (0, 0, 1, 0, 1, 1, 0, 1)
+            Rectangle(texture=self.texture, pos=(X, Y), size=(W, H), tex_coords=uv)
+            if self.grid:
+                self._draw_grid()
             if self.show_outlines:
                 self._draw_outlines()
             self._draw_rejected()
             self._draw_marks()
 
+    def _label(self, text, X, Y, size=11, colour=(1, 1, 1, 1), back=0.6):
+        """Text with its bottom-left corner at screen (X, Y)."""
+        tex = self._text(text, size)
+        Color(0, 0, 0, back)
+        Rectangle(pos=(X, Y), size=tex.size)
+        Color(*colour)
+        Rectangle(texture=tex, pos=(X, Y), size=tex.size)
+        return tex
+
+    def _draw_grid(self):
+        """Every well of the plate with its name (dim where nothing was
+        imaged), and the row letters and column numbers along the plate's
+        left and top edges as it is drawn."""
+        rows: dict = {}
+        cols: dict = {}
+        for g in self.grid:
+            X, Y, W, H = self.screen_rect(g.cx - g.w / 2.0, g.cy - g.h / 2.0, g.w, g.h)
+            if g.imaged:
+                Color(0.0, 0.63, 1.0, 0.85)
+            else:
+                Color(0.45, 0.5, 0.58, 0.55)
+            if g.shape == 'round':
+                Line(ellipse=(X, Y, W, H), width=1.0)
+            else:
+                Line(rectangle=(X, Y, W, H), width=1.0)
+            if W > dp(26):
+                size = 12 if W > dp(70) else 10
+                tex = self._text(g.name, size)
+                colour = (1, 1, 1, 1) if g.imaged else (0.72, 0.76, 0.82, 0.9)
+                self._label(g.name, X + (W - tex.width) / 2.0, Y + H - tex.height - dp(3),
+                            size, colour, 0.45 if g.imaged else 0.25)
+            r = rows.get(g.row)
+            if r is None or X < r[0]:
+                rows[g.row] = (X, Y + H / 2.0)
+            c = cols.get(g.col)
+            if c is None or Y + H > c[1]:
+                cols[g.col] = (X + W / 2.0, Y + H)
+        for row, (X, Yc) in rows.items():
+            name = _row_letters(row)
+            tex = self._text(name, 13)
+            self._label(name, X - tex.width - dp(6), Yc - tex.height / 2.0, 13,
+                        (1.0, 0.9, 0.5, 1), 0.5)
+        for col, (Xc, Y) in cols.items():
+            name = str(col + 1)
+            tex = self._text(name, 13)
+            self._label(name, Xc - tex.width / 2.0, Y + dp(4), 13, (1.0, 0.9, 0.5, 1), 0.5)
+
     def _draw_outlines(self):
         for cx, cy, w, h, shape in self.outlines:
-            X, Y = self.to_screen(cx - w / 2.0, cy + h / 2.0)
+            X, Y, W, H = self.screen_rect(cx - w / 2.0, cy - h / 2.0, w, h)
             Color(0.0, 0.63, 1.0, 0.8)
             if shape == 'round':
-                Line(ellipse=(X, Y, w * self.s, h * self.s), width=1.1)
+                Line(ellipse=(X, Y, W, H), width=1.1)
             else:
-                Line(rectangle=(X, Y, w * self.s, h * self.s), width=1.1)
+                Line(rectangle=(X, Y, W, H), width=1.1)
         for x, y, w, h, name, missing, *more in self.rects:
             if more and more[0]:
                 continue                # rejected: drawn by _draw_rejected
-            X, Y = self.to_screen(x, y + h)
+            X, Y, W, H = self.screen_rect(x, y, w, h)
             if missing:
                 Color(0.55, 0.55, 0.58, 0.7)
             else:
                 Color(1.0, 0.78, 0.0, 0.85)
-            Line(rectangle=(X, Y, w * self.s, h * self.s), width=1.0)
-            if name and w * self.s > dp(46):
+            Line(rectangle=(X, Y, W, H), width=1.0)
+            if name and W > dp(46):
                 tex = self._text(name, 10)
                 Color(0, 0, 0, 0.55)
-                Rectangle(pos=(X + dp(2), Y + h * self.s - tex.height - dp(2)),
-                          size=tex.size)
+                Rectangle(pos=(X + dp(2), Y + H - tex.height - dp(2)), size=tex.size)
                 if missing:
                     Color(0.7, 0.7, 0.7, 1)
                 else:
                     Color(1.0, 0.85, 0.3, 1)
-                Rectangle(texture=tex, pos=(X + dp(2), Y + h * self.s - tex.height - dp(2)),
+                Rectangle(texture=tex, pos=(X + dp(2), Y + H - tex.height - dp(2)),
                           size=tex.size)
-        for x, y, name in self.names:
-            tex = self._text(name, 12)
-            X, Y = self.to_screen(x, y)
-            Color(0, 0, 0, 0.6)
-            Rectangle(pos=(X, Y + dp(1)), size=tex.size)
-            Color(1, 1, 1, 1)
-            Rectangle(texture=tex, pos=(X, Y + dp(1)), size=tex.size)
+        for x, y, name, *box in self.names:
+            if self.grid and not box:
+                continue                # (the plate's grid names the wells)
+            if box:
+                X, Y, W, H = self.screen_rect(x, y, box[0], box[1])
+                Y = Y + H
+            else:
+                X, Y = self.to_screen(x, y)
+            self._label(name, X, Y + dp(1), 12)
         if self.highlight is not None:
             x, y, w, h = self.highlight
-            X, Y = self.to_screen(x, y + h)
+            X, Y, W, H = self.screen_rect(x, y, w, h)
             Color(*ACCENT)
-            Line(rectangle=(X, Y, w * self.s, h * self.s), width=2.0)
+            Line(rectangle=(X, Y, W, H), width=2.0)
 
     def _cross_out(self, x, y, w, h, name):
-        X, Y = self.to_screen(x, y + h)
-        W, H = w * self.s, h * self.s
+        X, Y, W, H = self.screen_rect(x, y, w, h)
         if W < 2 or H < 2:
             return
         Color(0.04, 0.04, 0.05, 0.55)
@@ -402,18 +496,18 @@ class ImageView(StencilView):
             self._cross_out(x, y, w, h, name)
         if self.band is not None:
             x0, y0, x1, y1 = self.band
-            X, Y = self.to_screen(min(x0, x1), max(y0, y1))
+            X, Y, W, H = self.screen_rect(min(x0, x1), min(y0, y1), abs(x1 - x0), abs(y1 - y0))
             Color(OUT[0], OUT[1], OUT[2], 1)
-            Line(rectangle=(X, Y, abs(x1 - x0) * self.s, abs(y1 - y0) * self.s), width=1.5)
+            Line(rectangle=(X, Y, W, H), width=1.5)
 
     def _draw_marks(self):
         """The region and the measuring line (drawn whether or not the
         outlines are shown)."""
         if self.region is not None:
             x0, y0, x1, y1 = self.region
-            X, Y = self.to_screen(min(x0, x1), max(y0, y1))
+            X, Y, W, H = self.screen_rect(min(x0, x1), min(y0, y1), abs(x1 - x0), abs(y1 - y0))
             Color(0.2, 1.0, 0.4, 0.95)
-            Line(rectangle=(X, Y, abs(x1 - x0) * self.s, abs(y1 - y0) * self.s), width=1.3)
+            Line(rectangle=(X, Y, W, H), width=1.3)
         if self.line is not None:
             (x0, y0), (x1, y1) = self.line
             X0, Y0 = self.to_screen(x0, y0)
@@ -435,7 +529,7 @@ class ImageView(StencilView):
             # Kivy reports wheel-forward as 'scrolldown': zoom in.
             f = 1.25 if button == 'scrolldown' else 1 / 1.25
             if self.img_w:
-                px, py = self.to_picture(*touch.pos)
+                px, py = self._to_shown(*touch.pos)      # (zoomed about the pointer)
                 fit = min(self.width / self.img_w, self.height / self.img_h)
                 self.s = min(max(self.s * f, fit * 0.25), 64.0)
                 self.ox = touch.x - self.x - px * self.s
@@ -774,6 +868,8 @@ class DataViewer:
         self._colours: list = []
         self.max_proj = False
         self.shade_on = True            # PROCESS: one flat field per channel divided out
+        self.even_on = True             # PROCESS: each well evened out (meniscus)
+        self.petals_on = True           # PROCESS: darkfield petals subtracted
         # PROCESS: which products are made (all by default; the stitched
         # pictures always, the others are made from them).
         self.out_stitched = True        # 1_stitched_flattened kept
@@ -989,6 +1085,8 @@ class DataViewer:
                             _button('>', lambda: self.step_time(1), size_hint_x=None, width=dp(30)),
                             self.rate_spinner,
                             _label('per s', height=28, size_hint_x=None, width=dp(34))))
+        box.add_widget(_button('Time-lapse player (smooth, from memory)...',
+                               lambda: self.open_player()))
         self.t_rej_btn = _button('Reject the timepoint shown', lambda: self.reject_t())
         box.add_widget(self.t_rej_btn)
         self.t_scroll, self.t_strip = self._slice_strip()
@@ -1069,6 +1167,12 @@ class DataViewer:
         self.shade_btn = _toggle('Shading correction', lambda b: self._shade(b.state == 'down'),
                                  state='down')
         act.add_widget(self.shade_btn)
+        self.even_btn = _toggle('Even out each well (meniscus, any hot spots)',
+                                lambda b: self._even(b.state == 'down'), state='down')
+        act.add_widget(self.even_btn)
+        self.petals_btn = _toggle('Darkfield petals removed',
+                                  lambda b: self._petals(b.state == 'down'), state='down')
+        act.add_widget(self.petals_btn)
         # What is made: the stitched pictures always (the rest is made from
         # them); each of the others can be left out.
         act.add_widget(_label('Made (all unless switched off; the raw data is never changed):'))
@@ -1883,6 +1987,20 @@ class DataViewer:
         if self.mode == 'preview':
             self.request(keep_view=True)
 
+    def _even(self, on: bool):
+        """Each well of a transmitted-light colour evened out after
+        stitching (any number of meniscus hot spots and rings)."""
+        self.even_on = on
+        if self.mode == 'preview':
+            self.request(keep_view=True)
+
+    def _petals(self, on: bool):
+        """Darkfield colours: the ring light's petal pattern subtracted from
+        every tile (instead of a flat field)."""
+        self.petals_on = on
+        if self.mode == 'preview':
+            self.request(keep_view=True)
+
     def _ref_picked(self, text):
         """The reference channel chosen: the wells are placed again by it."""
         self.stitch_ref = 'auto' if text in ('', REF_AUTO) else text
@@ -1931,6 +2049,13 @@ class DataViewer:
     def step_z(self, by: int):
         if self.n_z > 1:
             self.z_slider.value = min(max(self.z + int(by), 0), self.n_z - 1)
+
+    def open_player(self):
+        """Every kept timepoint of what is shown made once and played from
+        memory (``timelapse_player``)."""
+        self.play(False)
+        import timelapse_player
+        return timelapse_player.open_player(self)
 
     def play(self, on: bool):
         """Step through the timepoints of what is shown, at the rate chosen
@@ -2048,6 +2173,7 @@ class DataViewer:
                'z': z, 'level': self.level, 'method': self.method,
                'shading': self.shading, 'run': self.run_label, 'pic': pic, 'plevel': 0,
                'sel': sel, 'anchor': anchor, 'wells': wells, 'shade': self.shade_on,
+               'even': self.even_on, 'petals': self.petals_on,
                'ref': self.stitch_ref}
         if pic is not None:
             lvl = pic.auto_level(VIEW_SIDE) if self.level == 'auto' else int(self.level)
@@ -2066,7 +2192,8 @@ class DataViewer:
                else sel.key()[:2] if prm['mode'] == 'plate' else ())
         if prm['mode'] == 'preview':
             # (one flat field for the run: it depends on all that is rejected)
-            out = (sel.key()[:2], sel.key()[3], prm.get('shade'), prm.get('wells'))
+            out = (sel.key()[:2], sel.key()[3], prm.get('shade'), prm.get('wells'),
+                   prm.get('even'), prm.get('petals'))
         return (prm['mode'], prm['group'], prm['site'] if prm['mode'] == 'image' else '',
                 '', colour, prm['t'], prm['z'],
                 prm['level'], prm['method'] if prm['mode'] == 'well' else '', prm['shading'],
@@ -2145,18 +2272,31 @@ class DataViewer:
             # As process_run makes it: the run's flat field of this colour
             # divided out of every tile, then stitched as one picture.
             sel = prm.get('sel') or dv.Selection()
-            gain = None
-            if prm.get('shade'):
-                self.say(f'Preview: the shading of {colour} (measured once for the run)...')
-                gain, words = dv.process_gain(cat, colour, sel, list(prm.get('wells') or ()))
-                if gain is None:
+            wells = list(prm.get('wells') or ())
+            fix = None
+            if prm.get('shade') or prm.get('petals'):
+                self.say(f'Preview: the corrections of {colour} (measured once for the run)...')
+                fix = dv.run_fixes(cat, [colour], sel, wells, bool(prm.get('shade')),
+                                   bool(prm.get('petals')))[colour]
+                if fix is None and prm.get('shade'):
+                    words = dv.process_gain(cat, colour, sel, wells)[1]
                     self.say_job(f'Preview: {colour} {words}; it is left as stored')
             m = dv.well_mosaic(cat, prm['group'], colour, prm['t'], prm['z'], level,
-                               method='seamless', shading='none' if gain is None else gain,
+                               method='seamless', shading='none' if fix is None else fix,
                                max_pixels=VIEW_SIDE * VIEW_SIDE, status_cb=self.say,
                                exclude=sel.tiles_of(prm['group']), anchor=prm.get('anchor'),
                                ref=prm.get('ref'))
-            got = (m, m.image)
+            img = m.image
+            if prm.get('even') and dv.even_mode(colour) is not None:
+                anchor_t = (prm.get('anchor') or (None,))[0]
+                ev, words = dv.well_evening(cat, prm['group'], colour, sel, anchor_t, fix,
+                                            prm.get('ref'), status_cb=self.say)
+                if ev is not None:
+                    img = ev.apply(img)
+                    m.how += '; ' + words
+                else:
+                    self.say_job(f'Preview: {colour} {words}')
+            got = (m, img)
         else:
             img = dv.position_image(cat, prm['group'], prm['site'], colour, prm['t'], prm['z'],
                                     level or 0, prm['shading'])
@@ -2377,12 +2517,26 @@ class DataViewer:
         v = self.view
         v.rects, v.outlines, v.names, v.highlight = [], [], [], None
         v.wells_out = []
+        v.grid = []
+        # Pictures of a run are drawn turned back by 180 degrees (A1 at the
+        # top left, as in the acquisition's plate map); others as they are.
+        v.turned = bool(self.cat is not None and dv.view_turned(self.cat))
         if isinstance(geometry, dv.Overview):
             gone = {w.key for w in geometry.wells if w.rejected}
             v.rects = [(t.x, t.y, t.w, t.h, '', t.missing,
                         t.rejected and t.group not in gone) for t in geometry.tiles]
-            v.outlines = [w.outline for w in geometry.wells if w.outline is not None]
-            v.names = [(w.x, w.y, w.name) for w in geometry.wells]
+            v.grid = list(geometry.grid or [])
+            if v.grid:
+                # (the grid names every well; a well whose files have another
+                # name says so above its tiles)
+                v.outlines = []
+                v.names = [(w.x, w.y, w.name, w.w, w.h) for w in geometry.wells
+                           if '(files:' in w.name]
+                if geometry.plate_note:
+                    self.say_job(geometry.plate_note)
+            else:
+                v.outlines = [w.outline for w in geometry.wells if w.outline is not None]
+                v.names = [(w.x, w.y, w.name, w.w, w.h) for w in geometry.wells]
             v.wells_out = [(w.x, w.y, w.w, w.h, w.name) for w in geometry.wells if w.rejected]
         elif isinstance(geometry, dv.Mosaic):
             v.rects = [(t.x, t.y, t.w, t.h, t.site, t.missing, t.rejected)
@@ -2778,6 +2932,7 @@ class DataViewer:
         label = self.run_label
         run = dv.run_of_groups(cat, groups, label)
         shade = self.shade_on
+        even, petals = self.even_on, self.petals_on
         ref = self.stitch_ref
         ranges = {c: v for c, v in self.ranges.items() if c in channels}
         many = len(channels) > 1
@@ -2794,7 +2949,8 @@ class DataViewer:
                 folder = dv.process_run(cat, dest, channels, shade, sel,
                                         status_cb=self.say_job, cancel=cancel,
                                         groups=groups, run=label, carry_on=carry,
-                                        ref=ref, ranges=ranges, **outputs)
+                                        ref=ref, ranges=ranges, even=even, petals=petals,
+                                        **outputs)
                 self._last_out = folder
                 doc = dv.processed_info(folder) or {}
                 left = [f'{c}: {w}' for c, w in (doc.get('gains') or {}).items()
@@ -2878,6 +3034,7 @@ class DataViewer:
         ranges = {c: v for c, v in self.ranges.items() if c in channels}
         z = int(self.z) if self.n_z > 1 else None
         shade = self.shade_on
+        even, petals = self.even_on, self.petals_on
         ref = self.stitch_ref
 
         def chosen(dest):
@@ -2890,7 +3047,8 @@ class DataViewer:
             def fn(cancel):
                 done = dv.make_videos(cat, dest, wells, fmt, fps, channels=channels,
                                       shading=shade, selection=sel, ranges=ranges, z=z,
-                                      status_cb=self.say_job, cancel=cancel, ref=ref)
+                                      status_cb=self.say_job, cancel=cancel, ref=ref,
+                                      even=even, petals=petals)
                 self._last_out = os.path.join(dest, dv.VIDEO_DIR)
                 if not done:
                     return 'No video was made'
@@ -2919,19 +3077,24 @@ class DataViewer:
         path = os.path.join(root, dv.EXPORT_OUT, f'{name}.{kind}')
         outlines = self.view.show_outlines
         um = self._view_um()
+        turned = self.view.turned
 
         def fn(cancel):
+            # As it is shown: a run's picture turned back (A1 top left).
             if kind == 'png':
-                pic = rgb
+                pic = dv.turn_180(rgb) if turned else rgb
                 if outlines and isinstance(geometry, dv.Mosaic):
+                    tiles = geometry.tiles
                     wells = geometry.wells if isinstance(geometry, dv.Overview) else None
-                    pic = dv.draw_outlines(rgb, geometry.tiles,
+                    if turned:
+                        tiles, wells = dv.turn_rects(tiles, wells, rgb.shape[1], rgb.shape[0])
+                    pic = dv.draw_outlines(pic, tiles,
                                            labels=not isinstance(geometry, dv.Overview),
                                            wells=wells)
                 dv.export_view(path, pic, cat=self.cat)
             else:
                 data = next(iter(raw.values())) if len(raw) == 1 else rgb
-                dv.export_view(path, data, um, cat=self.cat)
+                dv.export_view(path, dv.turn_180(data) if turned else data, um, cat=self.cat)
             return f'Written: {path}'
         self._run_job('Exporting the view', fn)
 

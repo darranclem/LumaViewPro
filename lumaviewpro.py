@@ -7610,6 +7610,9 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                 'camera_auto': self.exposure_lock_text,
                 'display_autoscale': bool(self.autoscale_on),
                 'settings_review': reviewed,
+                # which way the plate lay: the well names follow these
+                # (stage step toward the next column, the next row)
+                'plate_axes': [float(v) for v in self.plate_axes()],
             }
             if flat_cfg is not None:
                 manifest['run']['flatten'] = flat_cfg
