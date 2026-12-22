@@ -230,3 +230,23 @@ def test_a_reference_with_nothing_to_match_falls_back_and_says_so(picture):
     # Nothing at all to match on: the stage's places.
     pos, matched, _p, words = seamless.match_positions(['RED'], {'RED': None}.get, xy, 'RED')
     assert matched == 0 and np.allclose(pos, xy) and 'placed by the stage' in words
+
+
+def test_the_fine_structure_is_kept_out_to_the_mosaics_outer_edges(picture):
+    """One row of tiles (no neighbour above or below): the band along the
+    outer edges came out blurred (the fine structure's weight went to 0 in
+    float32 there; seen in the videos of 18 Dec 2026). Every pixel covered
+    by one tile alone must be that tile's pixel."""
+    tiles, xy = cut(picture, rows=1, cols=2)
+    img, m = seamless.stitch(tiles, xy, do_register=False, do_level=False)
+    t0 = tiles[0].astype(np.float32)
+    got = img[:, :STEP - 8].astype(np.float32)       # left of the overlap
+    assert got.shape == t0[:, :STEP - 8].shape
+    assert np.abs(got - t0[:, :STEP - 8]).max() <= 1.0
+    # And the top and bottom rows across the whole mosaic keep their detail.
+    for rows in (slice(0, 12), slice(-12, None)):
+        band = img[rows].astype(np.float32)
+        truth = picture[16:16 + TH, 16:16 + img.shape[1]][rows]
+        hp = band - np.mean(band)
+        ht = truth - np.mean(truth)
+        assert float(np.corrcoef(hp.ravel(), ht.ravel())[0, 1]) > 0.97

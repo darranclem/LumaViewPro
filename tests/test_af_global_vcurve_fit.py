@@ -132,7 +132,9 @@ def test_global_fit_focuses_in_one_pass(channel, fluor):
     assert ok
     assert abs(best - 103.3) < 1.5
     assert abs(scope.z - best) < 1e-9
-    assert scope.grabs == 21          # coarse pass only, no fine pass
+    # coarse pass only, no fine pass (+1: the image checked for saturation
+    # before the sweep, acq.af_check_saturation)
+    assert scope.grabs == 21 + 1
 
 
 def test_global_fit_is_not_slower_than_two_pass_and_as_accurate():

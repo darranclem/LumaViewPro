@@ -1603,18 +1603,21 @@ def _fields(cat: Catalogue, colour: str, groups=None, t: int = 0, z=None,
 
 
 def measure_gain(cat: Catalogue, colour: str, groups=None, t: int = 0, z=None,
-                 max_tiles: int = 64, cancel=None, skip=()):
+                 max_tiles: int = 64, cancel=None, skip=(), guess: bool = True):
     """The shading of ``colour``, measured from the tiles themselves
     (``shading_models.from_tiles``: Quark's shared pattern when it is
     installed, else the overlaps of neighbouring tiles, else a curved surface
-    per lit tile). Returns (gain map with mean 1, at a reduced size; how in
-    words). Kept once measured. ``skip``: (group, site) of tiles not used."""
+    per lit tile; ``guess`` False: never that last one, which is a guess).
+    Returns (gain map with mean 1, at a reduced size; how in words). Kept
+    once measured. ``skip``: (group, site) of tiles not used."""
     import shading_models
     z = _zkey(z)
     skip = frozenset(skip or ())
     key = (colour, None if groups is None else tuple(groups), int(t), z, int(max_tiles))
     if skip:
         key += (skip,)
+    if not guess:
+        key += ('measured only',)
     got = cat._gains.get(key)
     if got is not None:
         return got
@@ -1631,7 +1634,7 @@ def measure_gain(cat: Catalogue, colour: str, groups=None, t: int = 0, z=None,
             if abs(d[0]) < 0.95 * w and abs(d[1]) < 0.95 * h:
                 predicted[(i, j)] = d
     ff = quark_stitch.flat_field_from_tiles if quark_stitch.available() else None
-    gain, how = shading_models.from_tiles(frames, predicted, ff)
+    gain, how = shading_models.from_tiles(frames, predicted, ff, guess=guess)
     cat._gains[key] = (gain, how)
     return gain, how
 
@@ -2192,7 +2195,7 @@ def restitch_run(cat: Catalogue, groups=None, timepoints=None, colours=None,
                 raise ValueError(f'{g} t{t + 1}: the colours did not come out one size')
             hh, ww = next(iter(shapes))
             first = planes[(0, have[0])]
-            ranges = {c: op.display_range(planes[(len(zlist) // 2, c)]) for c in have}
+            ranges = {c: auto_range(planes[(len(zlist) // 2, c)]) for c in have}
             tmp = path + '.part'
             op.write_hyperstack(tmp, (planes[(k, c)] for k in range(len(zlist)) for c in have),
                                 len(zlist), have, hh, ww, first.dtype, ranges=ranges,
@@ -2431,9 +2434,15 @@ def known_colour(name: str) -> bool:
     return str(name).upper() in TINTS or well_file.channel_key(name) is not None
 
 
-def colourize(img: np.ndarray, lo: float, hi: float, tint=None) -> np.ndarray:
+# Display curves (the view only; files keep their values): gamma > 1 lifts
+# the dim parts, for images with a wide range (extended dynamic range).
+CURVES = {'Linear': 1.0, 'Gamma 1.8': 1.8, 'Gamma 3 (wide range)': 3.0}
+
+
+def colourize(img: np.ndarray, lo: float, hi: float, tint=None,
+              gamma: float = 1.0) -> np.ndarray:
     """A grey picture as RGB (8-bit) in its colour's tint."""
-    g = to_8bit(img, lo, hi)
+    g = to_8bit(img, lo, hi, gamma)
     tint = tint or (1.0, 1.0, 1.0)
     # (each of the 256 greys times the tint, looked up: the same numbers as
     # multiplying every pixel, several times as fast)
@@ -2443,7 +2452,8 @@ def colourize(img: np.ndarray, lo: float, hi: float, tint=None) -> np.ndarray:
 
 
 def composite(planes: dict, ranges: dict, tints: dict | None = None,
-              transmitted_share: float | None = None) -> np.ndarray:
+              transmitted_share: float | None = None,
+              gamma: float = 1.0) -> np.ndarray:
     """Several colours of one place as ONE RGB picture (8-bit) that cannot
     saturate (``well_file.composite_weights``: for each of red, green and
     blue the channels adding to it sum to its white point at most): the
@@ -2461,7 +2471,7 @@ def composite(planes: dict, ranges: dict, tints: dict | None = None,
     out = np.zeros((h, w, 3), dtype=np.float32)
     for ch, img in planes.items():
         lo, hi = ranges.get(ch) or auto_range(img)
-        g = to_8bit(img[:h, :w], lo, hi).astype(np.float32) * (weights[ch] / 255.0)
+        g = to_8bit(img[:h, :w], lo, hi, gamma).astype(np.float32) * (weights[ch] / 255.0)
         for k in range(3):
             if tint[ch][k]:
                 out[..., k] += g * float(tint[ch][k])
@@ -2762,10 +2772,12 @@ def view_data(cat: Catalogue, mode: str, colours, t: int = 0, z=None, *,
     return geometry, raw
 
 
-def view_rgb(raw: dict, ranges: dict | None = None, tints: dict | None = None) -> np.ndarray:
+def view_rgb(raw: dict, ranges: dict | None = None, tints: dict | None = None,
+             gamma: float = 1.0) -> np.ndarray:
     """``{colour: picture}`` as ONE 8-bit RGB picture, as the window shows it:
     one colour in its tint, several as a composite; black and white points
-    from ``ranges`` (a colour without one: from its own percentiles)."""
+    from ``ranges`` (a colour without one: from its own percentiles), on the
+    curve ``gamma`` (``CURVES``; 1 = linear)."""
     planes = {c: np.asarray(a) for c, a in raw.items() if a is not None}
     if not planes:
         raise ValueError('no picture')
@@ -2778,12 +2790,12 @@ def view_rgb(raw: dict, ranges: dict | None = None, tints: dict | None = None) -
                 img = to_8bit(img[..., :3], 0.0, display_top(img))
             return np.ascontiguousarray(img[..., :3]).astype(np.uint8)
         lo, hi = ranges.get(c) or auto_range(img)
-        return colourize(img, lo, hi, tints.get(c) or tint_of(c))
+        return colourize(img, lo, hi, tints.get(c) or tint_of(c), gamma)
     grey = {c: a for c, a in planes.items() if a.ndim == 2}
     for c, a in grey.items():
         if c not in ranges:
             ranges[c] = auto_range(a)
-    return composite(grey, ranges, {c: v for c, v in tints.items() if v})
+    return composite(grey, ranges, {c: v for c, v in tints.items() if v}, gamma=gamma)
 
 
 def time_of(cat: Catalogue, t: int, group: str | None = None, site: str | None = None):
@@ -3077,9 +3089,10 @@ def process_gain(cat: Catalogue, colour: str, selection: Selection | None = None
                  groups=None, cancel=None):
     """ONE flat field of ``colour`` for the whole run: measured from the
     kept tiles of all kept wells at the first kept timepoint that has the
-    colour (``measure_gain``). Returns (gain map, words), or (None, why)
-    when the measurement is refused (not the light over a field, no light):
-    the colour is then left as stored. Kept with the catalogue."""
+    colour (``measure_gain``, measured only: Quark's shared pattern or the
+    overlaps, never a surface guessed from each image). Returns (gain map,
+    words), or (None, why) when nothing could be measured (not the light
+    over a field, no light): the colour is then left as acquired. Kept with the catalogue."""
     sel = selection if selection is not None else Selection()
     groups = sel.groups(list(cat.groups) if groups is None else list(groups))
     skip = sel.pairs()
@@ -3092,7 +3105,11 @@ def process_gain(cat: Catalogue, colour: str, selection: Selection | None = None
     if key in failed:
         return None, failed[key]
     try:
-        gain, how = measure_gain(cat, colour, groups, ts[0], None, cancel=cancel, skip=skip)
+        # (measured, never guessed: a curved surface fitted to each image's
+        # background made the corners of a round well glow in the videos
+        # of 18 Dec 2026)
+        gain, how = measure_gain(cat, colour, groups, ts[0], None, cancel=cancel, skip=skip,
+                                 guess=False)
     except Cancelled:
         raise
     except Exception as e:
@@ -3207,7 +3224,7 @@ def tile_fix(gain=None, petals=None, flatten=None):
 
 
 def run_fixes(cat: Catalogue, channels, selection: Selection | None = None, groups=None,
-              shading: bool = True, petals: bool = True, cancel=None,
+              shading: bool = True, petals: bool = False, cancel=None,
               flatten=None) -> dict:
     """Each colour's correction of every tile for the whole run, as the
     processing makes it: {colour: ``tile_fix`` or None} (darkfield: its
@@ -3429,7 +3446,6 @@ def write_channel_timelapse(path: str, frames, n_t: int, *, um_per_px=None,
     ``interval_s``: the time between timepoints (Fiji's frame interval).
     Written through ``.part``. Returns a record (frames, size, reduced,
     colours, z planes, interval)."""
-    import online_processing as op
     it = iter(frames)
     try:
         t0, s0, first = next(it)
@@ -3448,7 +3464,7 @@ def write_channel_timelapse(path: str, frames, n_t: int, *, um_per_px=None,
         f += 1
     th, tw = max(h // f, 1), max(w // f, 1)
     shown = {c: tuple(float(v) for v in (ranges or {}).get(c) or
-                      op.display_range(first[(zs[len(zs) // 2], c)]))
+                      auto_range(first[(zs[len(zs) // 2], c)]))
              for c in cols}
     if len(cols) > 1:
         # Fiji adds the colours of a composite: each one's white point
@@ -3675,7 +3691,7 @@ def process_run(cat: Catalogue, dest_root: str | None = None, channels=None, sha
                 stamp: str | None = None, ref=None, composite: bool = True,
                 ranges: dict | None = None, tints: dict | None = None,
                 timelapses: bool = True, composite_timelapses: bool = True,
-                stitched: bool = True, even: bool = True, petals: bool = True,
+                stitched: bool = True, even: bool = False, petals: bool = False,
                 flatten=None, denoise: str = 'off', fuse: bool = False) -> str:
     """Every kept well of a run at every kept timepoint, shading-corrected
     and stitched as one picture, in a NEW folder inside the run's own folder,
@@ -3979,7 +3995,7 @@ def process_run(cat: Catalogue, dest_root: str | None = None, channels=None, sha
             continue
         have, zlist, planes = got['colours'], got['z'], got['planes']
         first = planes[(0, have[0])]
-        ranges = {c: op.display_range(planes[(len(zlist) // 2, c)]) for c in have}
+        ranges = {c: auto_range(planes[(len(zlist) // 2, c)]) for c in have}
         # Written when it is kept, or as the working step of a time-lapse.
         write_it = stitched or timelapses
         if write_it:
@@ -4130,9 +4146,10 @@ def channel_movie_path(dest: str, well: str, fps: float) -> str:
 def make_videos(cat: Catalogue, dest: str, wells, fmt: str = 'mp4', fps: float = 5.0, *,
                 channels=None, shading: bool = True, selection: Selection | None = None,
                 ranges: dict | None = None, tints: dict | None = None, z=None,
-                size='1080p', status_cb=None, cancel=None, ref=None, even: bool = True,
-                petals: bool = True, flatten=None, denoise: str = 'off',
-                fuse: bool = False) -> list[dict]:
+                size='1080p', status_cb=None, cancel=None, ref=None, even: bool = False,
+                petals: bool = False, flatten=None, denoise: str = 'off',
+                fuse: bool = False, gamma: float = 1.0,
+                turned: bool | None = None) -> list[dict]:
     """One video per well in ``<dest>/videos/<well>_<fps>fps.<ext>``: the kept
     timepoints, the kept channels as a composite with fixed brightness
     (``ranges``; a colour without one: from the first frame), fitted to
@@ -4141,8 +4158,17 @@ def make_videos(cat: Catalogue, dest: str, wells, fmt: str = 'mp4', fps: float =
     the frames come from its files; otherwise each frame is stitched (and
     shading-corrected, ``shading``; darkfield petals, ``petals``; the well
     evened out, ``even``) as ``process_run`` would. In the run
-    only in its own folder or a processed folder, never over a file. Returns ``video_tools.write``'s record of
-    each video (with 'well' and 'from')."""
+    only in its own folder or a processed folder, never over a file.
+
+    Owner's rule (2026-12-22): a video must look like the raw data being
+    played. So by default nothing is changed but the stitching (no evening
+    out, no petals; the flat field only where one was MEASURED,
+    ``process_gain``), the brightness is the view's (``ranges``, else each
+    colour's percentiles in the first frame, as the viewer shows a well),
+    on the view's curve (``gamma``), and a run's picture is turned by 180
+    degrees as the viewer draws it (``turned``; None: ``view_turned(cat)``),
+    so A1 is top left. Returns ``video_tools.write``'s record of each video
+    (with 'well' and 'from')."""
     import video_tools as vt
     sel = selection if selection is not None else Selection()
     dest = check_destination(cat, dest)
@@ -4165,6 +4191,8 @@ def make_videos(cat: Catalogue, dest: str, wells, fmt: str = 'mp4', fps: float =
         if g not in evens:
             evens[g] = well_evenings(cat, g, channels, sel, t0, gains, ref, cancel, status_cb)
         return evens[g]
+    if turned is None:
+        turned = view_turned(cat)
     out = []
     for n, g in enumerate(wells):
         _check(cancel)
@@ -4186,7 +4214,9 @@ def make_videos(cat: Catalogue, dest: str, wells, fmt: str = 'mp4', fps: float =
             for t, raw, um, when in source:
                 for c, a in raw.items():
                     fixed.setdefault(c, auto_range(a))
-                rgb = view_rgb(raw, fixed, tints)
+                rgb = view_rgb(raw, fixed, tints, gamma)
+                if turned:
+                    rgb = turn_180(rgb)
                 if target is None:
                     target = vt.fit_size(rgb.shape[1], rgb.shape[0], size)
                 scale = target[0] / float(rgb.shape[1])
@@ -5522,3 +5552,94 @@ if __name__ == '__main__':      # python data_viewer.py <run folder> [--wells C4
         print(sel_.summary())
     restitch_run(cat_, wells_, ts_, out_dir=a.out or None, status_cb=print, selection=sel_,
                  ref=a.ref)
+
+
+# ------------------------------------------------- the camera's temperature
+#
+# Owner's wish (2026-12-22): how the camera's response moved with its
+# temperature, from a run's own images and its temperature.csv
+# (``camera_temp``). Read only.
+
+TEMP_SIDE = 256          # tiles are read at the reduced level nearest this
+
+
+def temperature_analysis(cat: Catalogue, selection: Selection | None = None,
+                         channels=None, cancel=None, status_cb=None) -> dict:
+    """For each kept colour, at every kept timepoint with a temperature
+    (``camera_temp.timepoint_temps``): its BRIGHTNESS (each kept tile's
+    median relative to that tile's own value at the first such timepoint,
+    then the median over tiles: so wells of different brightness can be
+    compared and the sample's own change counts for little when there are
+    many tiles) and its DARK LEVEL (each tile's 0.5th percentile, the median
+    over tiles, in counts). Returns {'series': {'<colour> brightness': [(C,
+    %)], '<colour> dark level': [(C, counts)]}, 'fits', 'lines' (in words),
+    'temps': {timepoint: C}, 'pauses', 'record': rows, 'folder'}; 'lines'
+    says so when the run has no temperature record."""
+    import camera_temp
+    sel = selection if selection is not None else Selection()
+    folders = run_folders(cat)
+    rows, folder = [], None
+    for f in folders:
+        rows = camera_temp.read_record(f)
+        if rows:
+            folder = f
+            break
+    out = {'series': {}, 'fits': {}, 'lines': [], 'temps': {}, 'pauses': [],
+           'record': rows, 'folder': folder}
+    if not rows:
+        out['lines'] = ['This run has no camera temperature record '
+                        f'({camera_temp.CSV_NAME}): runs record it from 22 Dec 2026 on.']
+        return out
+    temps = camera_temp.timepoint_temps(rows)
+    out['temps'] = temps
+    out['pauses'] = camera_temp.pauses(rows)
+    channels = sel.keep_colours(cat.colours) if channels is None else list(channels)
+    skip = sel.pairs()
+    ps = [p for p in cat.positions(sel.groups(list(cat.groups)))
+          if (p.group, p.site) not in skip]
+    kept_t = set(sel.timepoints(sorted({t for p in ps for t in p.parts})))
+    level = auto_level(ps, TEMP_SIDE) if ps else 0
+    for c in channels:
+        first: dict = {}
+        bright, dark = [], []
+        for tp in sorted(temps):
+            t = tp - 1
+            if t not in kept_t:
+                continue
+            _check(cancel)
+            if status_cb is not None:
+                status_cb(f'Camera temperature: {c}, timepoint {tp}')
+            rel, lows = [], []
+            for p in ps:
+                if not p.has(c, t):
+                    continue
+                try:
+                    a = np.asarray(read_plane(p, c, t, None, level), dtype=np.float32)
+                except Exception:
+                    continue
+                med = float(np.median(a))
+                lows.append(float(np.percentile(a, 0.5)))
+                key = (p.group, p.site)
+                if key not in first and med > 0:
+                    first[key] = med
+                if first.get(key):
+                    rel.append(100.0 * med / first[key])
+            if rel:
+                bright.append((temps[tp], float(np.median(rel))))
+            if lows:
+                dark.append((temps[tp], float(np.median(lows))))
+        out['series'][f'{c} brightness'] = bright
+        out['series'][f'{c} dark level'] = dark
+    got = camera_temp.analyse(out['series'])
+    out['fits'] = got['fits']
+    ts = list(temps.values())
+    head = (f'Camera {min(ts):.1f} - {max(ts):.1f} C over {len(ts)} timepoints'
+            if ts else 'No timepoint has a temperature')
+    if out['pauses']:
+        head += (f'; {len(out["pauses"])} timepoint(s) waited for it to cool, '
+                 f'{sum(p["seconds"] for p in out["pauses"]) / 60.0:.0f} min in all')
+    out['lines'] = [head] + got['lines'] + [
+        'Brightness: each tile against its own first timepoint (the sample changing '
+        'counts as well: a blank or fixed sample shows the camera alone). Dark level: '
+        "the darkest 0.5 % of each tile."]
+    return out

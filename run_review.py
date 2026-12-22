@@ -102,9 +102,11 @@ def measure_line(m: dict | None) -> str:
             f'of the pixels')
 
 
-def warnings(m: dict | None) -> list[str]:
+def warnings(m: dict | None, extend: float = 1.0) -> list[str]:
     """Plain warnings about a measured frame: too many pixels at the top,
-    or hardly any signal."""
+    or hardly any signal. ``extend``: how much longer the longest exposure
+    of an extended-dynamic-range bracket is than the one shown (it is the
+    shortest), so a dim shortest exposure is not called too dark."""
     if m is None:
         return []
     out = []
@@ -113,7 +115,7 @@ def warnings(m: dict | None) -> list[str]:
             f'SATURATED: {m["saturated_pct"]:.2f} % of the pixels are at '
             f'the camera\'s maximum (more than {SATURATED_WARN_PCT:g} %) - '
             f'lower the exposure, the gain or the LED current')
-    if m['max'] < DIM_WARN_FRACTION * m['top']:
+    if m['max'] * max(float(extend), 1.0) < DIM_WARN_FRACTION * m['top']:
         out.append(
             f'VERY DARK: the brightest pixel is {m["max"]:.0f} of '
             f'{m["top"]} (under {DIM_WARN_FRACTION * 100:g} % of the '

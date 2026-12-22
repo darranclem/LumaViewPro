@@ -615,8 +615,13 @@ def blend(tiles, model: Model, flat: np.ndarray | None = None,
     # neighbour's distance.
     ramp_x, ramp_y = _ramps(model)
     w_wide = _weights((h, w), ramp_x, ramp_y)
-    w_fine = np.maximum(w_wide, 1e-6) ** (max(ramp_x, ramp_y, 1.0) /
-                                           max(float(narrow), 1.0))
+    # (kept above float32's smallest number: at an edge with no neighbour
+    # the power went to 0, the fine structure was divided away and a band
+    # half a tile wide along every outer edge of a mosaic came out blurred,
+    # seen in the videos of 18 Dec 2026)
+    w_fine = np.maximum(np.maximum(w_wide, 1e-6).astype(np.float64)
+                        ** (max(ramp_x, ramp_y, 1.0) / max(float(narrow), 1.0)),
+                        1e-30).astype(np.float32)
     sigma = max(min(ramp_x, ramp_y) / 4.0, 4.0)
     low = np.zeros((H, W), np.float32)
     lw = np.zeros((H, W), np.float32)
@@ -644,9 +649,8 @@ def blend(tiles, model: Model, flat: np.ndarray | None = None,
         high[sl] += (a - lo) * w_fine
         hw[sl] += w_fine
     np.maximum(lw, 1e-12, out=lw)
-    np.maximum(hw, 1e-12, out=hw)
     low /= lw
-    high /= hw
+    np.divide(high, hw, out=high, where=hw > 0)
     low += high
     empty = lw <= 1e-11
     if empty.any():

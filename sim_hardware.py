@@ -814,6 +814,12 @@ class SimMotorBoard:
 
 # -------------------------------------------------------------- camera
 
+SIM_AMBIENT_C = 38.0     # the simulated camera's temperature at rest
+SIM_C_PER_FPS = 0.4      # ... and degrees more per frame a second
+SIM_TAU_S = 240.0        # how fast it warms and cools
+SIM_CRITICAL_C = 80.0    # its board says Critical from here
+
+
 class _Node:
     """A GenICam-like node: GetValue / SetValue / GetMin / GetMax /
     GetInc. ``writable`` is a callable; writing out of range or while not
@@ -863,6 +869,26 @@ class _Node:
     def Value(self):
         return self.GetValue()
 
+    @Value.setter
+    def Value(self, v):            # (pypylon's ``node.Value = v``)
+        self.SetValue(v)
+
+
+class _Enum(_Node):
+    """An enumeration node (``GetSymbolics``)."""
+
+    def __init__(self, value, symbolics, writable=None, name=''):
+        super().__init__(value, writable=writable, name=name)
+        self._sym = tuple(symbolics)
+
+    def GetSymbolics(self):
+        return self._sym
+
+    def SetValue(self, v):
+        if v not in self._sym:
+            raise ValueError(f'{self.name}: {v} is not one of {self._sym}')
+        super().SetValue(v)
+
 
 class _NodeMap:
     """What ``PylonCamera.active`` (the pypylon InstantCamera) offers."""
@@ -895,8 +921,33 @@ class _NodeMap:
         self.Gain = _Node(lambda: cam._gain_db, 0.0, GAIN_MAX_DB, 0,
                           name='Gain')
         self.BslCenterY = SimpleNamespace(Execute=self._center_y)
+        # The sensor's conversion gain, as on Basler cameras that have it:
+        # Low (wide dynamic range) gives half the signal per photon.
+        self.BslConversionGainMode = _Enum('High', ('Low', 'High'),
+                                           not_grabbing,
+                                           name='BslConversionGainMode')
         self.DeviceModelName = _Node('daA1920-SIM (simulated)',
                                      name='DeviceModelName')
+        # A frame-rate cap (the stock ``set_max_acquisition_frame_rate``).
+        self.AcquisitionFrameRateEnable = _Node(False, name='AcquisitionFrameRateEnable')
+        self.AcquisitionFrameRate = _Node(30.0, 0.1, 1000.0, 0,
+                                          name='AcquisitionFrameRate')
+        # Temperatures as a dart camera has them: they rise towards a level
+        # set by how fast the camera runs (``SimPylonCamera._temperature``).
+        self.DeviceTemperatureSelector = _Enum('Sensor', ('Sensor', 'Coreboard'),
+                                               name='DeviceTemperatureSelector')
+        self.DeviceTemperature = _Node(
+            lambda: cam._temperature(self.DeviceTemperatureSelector.GetValue()),
+            name='DeviceTemperature')
+        self.TemperatureState = _Node(
+            lambda: ('Critical' if cam._temperature('Coreboard') >= SIM_CRITICAL_C
+                     else 'Ok'), name='TemperatureState')
+
+    def GetNodeMap(self):
+        return self
+
+    def GetNode(self, name):
+        return getattr(self, name, None)
 
     def _center_y(self):
         if self._cam._grabbing.is_set():
@@ -978,6 +1029,7 @@ class SimPylonCamera:
         _ask_for_fine_sleeps()
         self.world = world or default_world()
         self.active = None
+        self.sim_heat = 0.0      # degrees added to the temperature (tests)
         self.array = np.zeros((SENSOR_H, SENSOR_W), np.uint8)
         self.cam_image_handler = None
         self.max_exposure = EXPOSURE_MAX_MS
@@ -1124,6 +1176,15 @@ class SimPylonCamera:
         self.array = img
         return True, ts
 
+    def _signal_db(self) -> float:
+        """The gain the signal gets: the gain set, 6 dB less with the
+        sensor's Low conversion gain."""
+        try:
+            low = self.active.BslConversionGainMode.GetValue() == 'Low'
+        except Exception:
+            low = False
+        return self._gain_db - (6.0 if low else 0.0)
+
     def grab_new_capture(self, timeout_s: float):
         """Drop the frames waiting, block for the next one."""
         h = self.cam_image_handler
@@ -1149,7 +1210,26 @@ class SimPylonCamera:
         if n < SLOW_BELOW_LINES:
             n = SENSOR_H
         readout = max(MIN_READOUT_S, n * LINE_TIME_S)
-        return max(readout, self._exposure_ms / 1000.0)
+        period = max(readout, self._exposure_ms / 1000.0)
+        a = self.active
+        if a is not None and a.AcquisitionFrameRateEnable.GetValue():
+            period = max(period, 1.0 / max(float(a.AcquisitionFrameRate.GetValue()), 0.1))
+        return period
+
+    def _temperature(self, sensor: str = 'Sensor') -> float:
+        """Degrees C: each moment a step towards SIM_AMBIENT_C plus a part
+        per frame a second (time constant SIM_TAU_S); ``sim_heat`` adds
+        degrees (tests: a camera made hot)."""
+        now = time.time()
+        fps = 1.0 / self._frame_period_s() if self._grabbing.is_set() else 0.0
+        target = SIM_AMBIENT_C + SIM_C_PER_FPS * fps + self.sim_heat
+        t, last = getattr(self, '_temp_c', None), getattr(self, '_temp_at', None)
+        if t is None:
+            t = target
+        else:
+            t += (target - t) * (1.0 - math.exp(-(now - last) / SIM_TAU_S))
+        self._temp_c, self._temp_at = t, now
+        return round(t + (4.0 if sensor == 'Coreboard' else 0.0), 2)
 
     def _noise_bank(self) -> np.ndarray:
         if self._noise is None:
@@ -1162,12 +1242,12 @@ class SimPylonCamera:
         top, n = self._lines()
         bits = int(''.join(c for c in self._pixel_format if c.isdigit()) or 8)
         full = (1 << bits) - 1
-        got = self.world.signal_low(self._exposure_ms, self._gain_db)
+        got = self.world.signal_low(self._exposure_ms, self._signal_db())
         bank = self._noise_bank()
         r = int(self._rng.integers(0, bank.shape[0] - n + 1))
         c = int(self._rng.integers(0, 129))
         noise = bank[r:r + n, c:c + SENSOR_W]
-        g = 10 ** (self._gain_db / 20.0)
+        g = 10 ** (self._signal_db() / 20.0)
         read = READ_NOISE_FS * max(g, 1.0)
         fs = np.float32(full)
         if got is None:

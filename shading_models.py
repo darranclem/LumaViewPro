@@ -441,7 +441,7 @@ def lit_tiles(tiles) -> list[int]:
     return [i for i, m in enumerate(med) if m >= LIT_SHARE * top]
 
 
-def from_tiles(tiles, predicted_shifts=None, quark_flat_field=None):
+def from_tiles(tiles, predicted_shifts=None, quark_flat_field=None, guess: bool = True):
     """The shading of a set of fields taken with the same light, measured
     from the fields themselves: (gain at a reduced size, how in words).
     Only tiles with light in them are used, and a result that cannot be
@@ -451,8 +451,11 @@ def from_tiles(tiles, predicted_shifts=None, quark_flat_field=None):
     four or more fields share; ``quark_flat_field`` is that function), the
     overlaps of neighbouring fields (``predicted_shifts``: {(i, j): (dx,
     dy)} expected from the stage, see ``pair_shift``), and last the mean
-    of a second-order surface fitted to each lit field's own background.
-    Raises FitError when none of them gives a plausible map."""
+    of a second-order surface fitted to each lit field's own background
+    (``guess``; that one is a guess, not a measurement: the processed files
+    and videos of a run never use it, owner's rule 2026-12-22, output must
+    show what was acquired). Raises FitError when none of them gives a
+    plausible map."""
     why = []
     lit = lit_tiles(tiles)
     if not lit:
@@ -492,6 +495,9 @@ def from_tiles(tiles, predicted_shifts=None, quark_flat_field=None):
             return g, f"the overlaps of {of} ({model['pairs']} pairs)"
         except Exception as e:
             why.append(f'overlaps: {e}')
+    if not guess:
+        raise FitError('no shading could be measured from these images, so they '
+                       'are left as acquired' + (' (' + '; '.join(why) + ')' if why else ''))
     surfaces = []
     for t in used:
         try:

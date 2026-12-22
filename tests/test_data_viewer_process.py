@@ -134,7 +134,7 @@ def test_the_processing_is_the_same_as_its_preview(tmp_path):
     got = dv.process_planes(cat, 'B2', 1, cat.colours, gains, sel, anchor_t=0,
                             evening=evening)
     assert got['colours'] == ['BF', 'GREEN'] and got['tiles'] == ['TA1', 'TB1', 'TB2']
-    out = dv.process_run(cat, str(tmp_path / 'out'), selection=sel)
+    out = dv.process_run(cat, str(tmp_path / 'out'), selection=sel, even=True)
     data = tifffile.imread(os.path.join(out, dv.STITCHED_DIR, 'B2', 'B2_t0002.tiff'))
     assert np.array_equal(data[0], got['planes'][(0, 'BF')])
     assert np.array_equal(data[1], got['planes'][(0, 'GREEN')])
@@ -595,4 +595,60 @@ def test_fields_flattened_by_quark_in_the_processed_files(tmp_path):
     # carrying on needs the same flattening
     with pytest.raises(ValueError):
         dv.process_run(cat, out, carry_on=True, timelapses=False)
+    assert snapshot(folder) == before
+
+
+def test_what_is_made_shows_what_was_acquired(tmp_path):
+    """Owner's rule (2026-12-22): every output, the videos above all, must
+    look like the raw data played. No shading is guessed (a surface fitted
+    to each image's background made a round well's dark corners glow), the
+    well is not evened out and no petals are subtracted unless asked for,
+    black points leave the empty canvas out, and a video is drawn as the
+    viewer draws the run (turned, on the view's curve)."""
+    import inspect
+    import shading_models
+    import online_processing as op
+    # Nothing guessed: with neither Quark's pattern nor overlaps, refused.
+    rng = np.random.default_rng(4)
+    yy, xx = np.mgrid[0:128, 0:128]
+    lit = [(2000 - 0.05 * ((yy - 64) ** 2 + (xx - 64) ** 2)
+            + rng.normal(0, 20, (128, 128))).astype(np.float32) for _ in range(3)]
+    shading_models.from_tiles(lit)                      # (a guess is possible)
+    with pytest.raises(shading_models.FitError, match='left as acquired'):
+        shading_models.from_tiles(lit, guess=False)
+    # Corrections that change the look are off unless switched on.
+    for fn in (dv.process_run, dv.make_videos, dv.run_fixes):
+        ps = inspect.signature(fn).parameters
+        assert ps['petals'].default is False
+        if 'even' in ps:
+            assert ps['even'].default is False
+    # Black points without the empty canvas between tiles.
+    canvas = np.zeros((200, 200), np.uint16)
+    canvas[50:150, 50:150] = rng.integers(1000, 1100, (100, 100))
+    assert dv.auto_range(canvas)[0] > 900 and op.display_range(canvas)[0] > 900
+    # The view's curve reaches the video's pictures.
+    img = np.linspace(0, 4000, 256 * 64).reshape(64, 256).astype(np.uint16)
+    lin = dv.view_rgb({'BF': img}, {'BF': (0, 4000)})
+    g3 = dv.view_rgb({'BF': img}, {'BF': (0, 4000)}, gamma=3.0)
+    assert g3[32, 32, 0] > lin[32, 32, 0] + 40
+    # A video of a run is turned as the viewer turns it.
+    if not vt.available()['avi']['ok']:
+        return
+    import cv2
+    folder, cat = run_and_cat(tmp_path, timepoints=2)
+    before = snapshot(folder)
+    frames = {}
+    for turned in (False, True):
+        d = dv.make_videos(cat, str(tmp_path / f'v{int(turned)}'), ['B2'], 'avi', 5,
+                           channels=['BF'], ranges={'BF': (900.0, 2600.0)},
+                           turned=turned)[0]
+        ok, f = cv2.VideoCapture(d['path']).read()
+        assert ok
+        frames[turned] = f[..., 0].astype(np.float32)
+    a, b = frames[False], frames[True]
+    h, w = a.shape
+    mid = (slice(h // 4, 3 * h // 4), slice(w // 4, 3 * w // 4))
+    flipped = a[::-1, ::-1][mid]
+    assert np.corrcoef(flipped.ravel(), b[mid].ravel())[0, 1] > 0.95
+    assert np.corrcoef(a[mid].ravel(), b[mid].ravel())[0, 1] < 0.9
     assert snapshot(folder) == before

@@ -193,6 +193,8 @@ AF_TEMPLATE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
 import run_guard
 run_guard.install(LOGS_DIR)
 import post_process
+import hdr
+import camera_temp
 import run_mirror
 import run_space
 import fast_timelapse
@@ -315,6 +317,26 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
     # The stock driver puts the camera in Mono8 at every connect, so it is
     # set again after connecting; the choice is kept in the settings.
     bit_depth_wanted = NumericProperty(12)
+    # The sensor's conversion gain (owner's wish, 2026-12-22): 'Low' gives
+    # the wider dynamic range, 'High' the lower read noise. Offered only
+    # when the camera has it (Basler BslConversionGainMode); '' = leave it
+    # as the camera has it. Kept in the settings, set again at connect.
+    conv_gain_options = ListProperty([])
+    conv_gain = StringProperty('')
+    conv_gain_wanted = StringProperty('')
+    # Extended dynamic range of the colour in the Channel settings panel.
+    hdr_mode_text = StringProperty('Off')
+    hdr_step_text = StringProperty('x16')
+    hdr_info = StringProperty('')
+    # The camera's temperature (owner's wish, 2026-12-22; camera_temp): a
+    # protocol timepoint waits at temp_pause_c or more until the camera is
+    # down to temp_resume_c; between timepoints the camera is slowed.
+    temp_guard_on = BooleanProperty(True)
+    temp_pause_c = NumericProperty(camera_temp.PAUSE_C)
+    temp_resume_c = NumericProperty(camera_temp.RESUME_C)
+    temp_idle_slow_on = BooleanProperty(True)
+    cam_temp_text = StringProperty('')
+    af_rev = NumericProperty(0)          # bumped when any channel setting changes
     binning = StringProperty('1')
     crosshair_on = BooleanProperty(False)
     autoscale_on = BooleanProperty(True)
@@ -465,6 +487,7 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
         self.latest_raw = None
         self.acq_images = None           # multi_acquire.ImageSet of the last Start
         self._review = None              # its tiles as one image (2-D)
+        self._review_raw = None          # the same before the display curve
         self._review_dirty = False
         self._review_to_stage = None     # image pixel -> stage position
         self._review_shown = None        # the part in view, and where it is
@@ -1047,6 +1070,11 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                 except Exception:
                     pass
                 Clock.schedule_once(lambda dt: self._refresh_camera_limits(), 0)
+                # (a frame-rate cap left by a session that ended while the camera was
+                # slowed between timepoints is taken off: the camera keeps it while powered)
+                self.hw.set_idle_frame_rate(None)
+                self._connect_conversion_gain()
+                self._write_camera_report()
                 self._check_camera_manual()
                 self._set_status('Camera connected')
             else:
@@ -2209,6 +2237,11 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                 Clock.schedule_once(lambda dt: setattr(self, 'worker_busy', True), 0)
                 try:
                     fn(*args, **kwargs)
+                except acq.AFSaturated as e:
+                    # The Autofocus channel as set saturates: said, and it
+                    # is shown live with its settings, to be put right.
+                    self._set_status(str(e))
+                    Clock.schedule_once(lambda dt: self._af_show_settings(), 0.2)
                 finally:
                     Clock.schedule_once(lambda dt: setattr(self, 'worker_busy', False), 0)
             if not self.worker.start(wrapped):
@@ -2631,7 +2664,9 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
             zstack_chk.active = cs.zstack.enabled
         self._sync_channel_sliders()
         self._refresh_channel_marks()
+        self.af_rev += 1
         self.zman_refresh()   # marked colours, optical section of this one
+        self._hdr_refresh()
 
     # -------- the Autofocus channel is set in the Channel settings panel:
     # with it shown there, the panel's exposure, gain, LED, binning and
@@ -2650,6 +2685,65 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                 Clock.schedule_once(lambda dt: sv.scroll_to(panel), 0.1)
         except Exception:
             pass
+
+    def _af_show_settings(self):
+        if not self.worker_busy:
+            self.set_live(AF_CHANNEL)
+
+    def af_status_text(self, live: str, *_) -> str:
+        """What autofocus uses, always in view (owner's wish, 2026-12-22:
+        the autofocus must use exactly what was set up and seen live), and
+        a warning when the live image is something else."""
+        if not getattr(self, 'channel_settings', None):
+            return ''
+        a = self._af_cs()
+        text = 'Autofocus uses: ' + acq.af_settings_text(a)
+        if live == AF_CHANNEL:
+            return text + '  (this is the live image now)'
+        ch = live if live in CHANNELS else None
+        if ch is None:
+            return text + '  (Live is off: press the button above to see it)'
+        c = self.channel_settings[ch]
+        same = (ch == acq.led_channel(AF_CHANNEL, a)
+                and abs(c.exposure_ms - a.exposure_ms) < 1e-9
+                and abs(c.gain_db - a.gain_db) < 1e-9
+                and int(c.led_power) == int(a.led_power)
+                and int(c.binning) == int(a.binning))
+        if same:
+            return text + f'  (the same as the live {ch} image)'
+        return (text + f'\n[color=ff5050]The live image is {ch} ('
+                + acq.af_settings_text(c, ch) + '): NOT what autofocus uses.[/color]')
+
+    def af_live_differs(self, live: str, *_) -> bool:
+        if live not in CHANNELS or not getattr(self, 'channel_settings', None):
+            return False
+        return 'NOT what autofocus uses' in self.af_status_text(live)
+
+    def af_from_live(self):
+        """"Autofocus = this live image": the live colour's light, exposure,
+        gain, LED current and binning become the Autofocus channel's, exactly
+        (the colour itself is not changed), and the Autofocus channel is
+        shown live: the same picture."""
+        if self.worker_busy:
+            self._set_status('Busy: the Autofocus channel is not changed during '
+                             'an acquisition')
+            return
+        ch = self.live_channel if self.live_channel in CHANNELS else (
+            self.selected_channel if self.selected_channel in CHANNELS else None)
+        if ch is None:
+            self._set_status('Show the colour that looks right first, then press this')
+            return
+        c, a = self.channel_settings[ch], self._af_cs()
+        a.lights[acq.led_channel(AF_CHANNEL, a)] = [a.exposure_ms, a.gain_db, a.led_power]
+        a.source = ch
+        a.exposure_ms, a.gain_db, a.led_power = (float(c.exposure_ms), float(c.gain_db),
+                                                 int(c.led_power))
+        a.binning = int(c.binning) if int(c.binning) in acq.AF_BINNINGS else 1
+        a.lights[ch] = [a.exposure_ms, a.gain_db, a.led_power]
+        self.af_rev += 1
+        self._af_changed('Autofocus channel = the live ' + ch + ' image: '
+                         + acq.af_settings_text(a))
+        self.set_live(AF_CHANNEL)
 
     def set_panel_binning(self, text: str):
         """The binning list of the Channel settings panel: the Autofocus
@@ -3146,7 +3240,8 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
         if review and reviewed is None:
             self.run_review_begin(
                 'start', run_review.colours_for_start(plan['channels']),
-                lambda record: self.start_acquisition(reviewed=record))
+                lambda record: self.start_acquisition(reviewed=record),
+                notes=[self._hdr_review_note(plan['channels'])])
             return
         if not self._lock_exposure_for_run('Start'):
             return
@@ -3246,7 +3341,7 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                         cur_ch, settle = ch, max(settle, 0.1)
                         Clock.schedule_once(lambda dt, ch=ch: setattr(
                             self, 'live_channel', ch), 0)
-                    frame = self.hw.grab_settled(settle_s=settle)
+                    frame, hinfo = self.hw.grab_channel(self._cs(ch), settle)
                     if frame is None:
                         state['missing'] += 1
                         continue
@@ -3255,7 +3350,10 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                     frame = multi_acquire.storable(frame)
                     tx, ty = plan['tiles'][ti]
                     t_s = time.time() - t_start
-                    exp = self._cs(ch).exposure_ms
+                    # (extended dynamic range: the exposure a stored value
+                    # corresponds to)
+                    exp = hinfo['equivalent_ms'] if hinfo else \
+                        self._cs(ch).exposure_ms
                     if images is not None:
                         images.add(frame, ti, t, ch, zi, x_um=tx, y_um=ty,
                                    z_um=z, t_s=t_s, exposure_ms=exp)
@@ -3265,10 +3363,11 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                                    t_s=t_s, exposure_ms=exp)
                     state['taken'] += 1
                     if ch == show_ch and zi == show_zi:
+                        shown = self._hdr_shown(frame, hinfo)
                         if many:
-                            self._mosaic_add(ch, frame, tx, ty)
+                            self._mosaic_add(ch, shown, tx, ty)
                         else:
-                            self.leave_preview(ch, frame, tx, ty)
+                            self.leave_preview(ch, shown, tx, ty)
                     self.watchdog.beat('run', 600.0, f'Start: image {k + 1}')
                     line = (f'Start: image {k + 1} of {len(steps)}   |   {ch}'
                             + (f'   z {zi + 1}' if len(plan['planes']) > 1 else '')
@@ -3321,7 +3420,7 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                     self._acq_seam_base = None
                     self.acq_review_colour = images.channels[0]
                     self.live_channel = 'OFF'
-                    self._review = None
+                    self._review = self._review_raw = None
                     self.acq_review_on = True
                     self.acq_review_build()
                 else:
@@ -3561,7 +3660,13 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                     return
                 img, to_stage, how = got
                 self._review_to_stage = to_stage
-                self._review = img
+                # Values above the camera's full scale come only from
+                # extended dynamic range: shown on its log curve.
+                top = acq.saturation_level(int(self.significant_bits or 12))
+                hdr_on = img is not None and img.dtype == np.uint16 and \
+                    int(img.max()) > top
+                self._review = hdr.for_display(img, top) if hdr_on else img
+                self._review_raw = img        # (saved as measured)
                 self._review_dirty = True
                 # The tiles on the plate view, as shown here.
                 _, frames, where = images.tiles_of(ch)
@@ -3569,6 +3674,8 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                 for f, (x, y) in zip(frames, where):
                     if gain is not None:
                         f = shading_models.divide(f, gain[0])
+                    if hdr_on:
+                        f = hdr.for_display(f, top)
                     self.leave_preview(ch, f, x, y)
                 self._set_status(
                     f'{ch}: {img.shape[1]} x {img.shape[0]} px, {how}. Wheel: '
@@ -3602,7 +3709,8 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
     def acq_save_stitched(self):
         """Save the one image shown (stitched, shading corrected or not, at
         its full resolution) as a TIFF."""
-        img = self._review
+        img = self._review_raw if self._review_raw is not None \
+            else self._review
         if img is None or self.acq_images is None:
             self._set_status('No acquired image to save: press START first')
             return
@@ -3802,6 +3910,7 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
             cs.led_power = int(round(acq.log_slider_value(
                 pos, 1.0, LED_MAX_MA, zero_at_start=True)))
             ids.led_input.text = f'{cs.led_power}'
+        self.af_rev += 1               # (what autofocus uses, shown)
         if self.live_channel == self.selected_channel:
             self._live_apply_debounced()
 
@@ -3930,6 +4039,139 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
             except Exception as e:
                 self._set_status(f'Bit depth error: {e}')
         self._bg(_apply)
+
+    # ------------------------------------- sensor conversion gain
+
+    CONV_GAIN_WORDS = {'Low': 'Sensor: wide range',
+                       'High': 'Sensor: low noise'}
+
+    def _connect_conversion_gain(self):
+        """At connect (camera thread): which conversion gains the camera
+        offers, and the one wanted set again."""
+        try:
+            modes = self.hw.conversion_gain_modes()
+            want = self.conv_gain_wanted
+            if modes and want in modes and self.hw.conversion_gain() != want:
+                self.hw.set_conversion_gain(want)
+            cur = self.hw.conversion_gain() or ''
+        except Exception:
+            modes, cur = [], ''
+
+        def _apply(dt):
+            self.conv_gain_options = [self.CONV_GAIN_WORDS.get(m, m)
+                                      for m in modes]
+            self.conv_gain = self.CONV_GAIN_WORDS.get(cur, cur)
+        Clock.schedule_once(_apply, 0)
+
+    def set_conversion_gain(self, label: str):
+        """The "Sensor" list in the top bar."""
+        mode = next((m for m, w in self.CONV_GAIN_WORDS.items()
+                     if w == label), label)
+        if mode not in self.CONV_GAIN_WORDS or not self.camera_connected or \
+                mode == (self.hw.conversion_gain() or ''):
+            return
+        if self.settings_locked('The sensor gain mode'):
+            Clock.schedule_once(lambda dt: setattr(
+                self, 'conv_gain', self.CONV_GAIN_WORDS.get(
+                    self.hw.conversion_gain() or '', '')), 0)
+            return
+        self.conv_gain_wanted = mode
+        self._persist()
+
+        def _apply():
+            ok = self.hw.set_conversion_gain(mode)
+            cur = self.hw.conversion_gain() or ''
+            Clock.schedule_once(lambda dt: setattr(
+                self, 'conv_gain', self.CONV_GAIN_WORDS.get(cur, cur)), 0)
+            self._set_status(
+                f'Sensor conversion gain: {mode} ('
+                + ('wider dynamic range, more read noise; the image is '
+                   'darker for the same exposure' if mode == 'Low' else
+                   'lower read noise, smaller dynamic range')
+                + ')' if ok else f'The camera refused conversion gain {mode}')
+        self._bg(_apply)
+
+    def _write_camera_report(self):
+        """logs/camera_features.txt: everything the camera offers (read
+        only), written on a thread of its own at every connect."""
+        cam = getattr(self.hw.camera, 'active', None)
+        if not cam:
+            return
+
+        def work():
+            try:
+                import camera_report
+                with self.hw.lock:
+                    lines = camera_report.report_lines(cam)
+                path = os.path.join(LOGS_DIR, 'camera_features.txt')
+                with open(path, 'w', encoding='utf-8') as f:
+                    f.write('\n'.join(lines) + '\n')
+            except Exception as e:
+                run_guard.log_error(f'camera features report: {e}')
+        threading.Thread(target=work, daemon=True,
+                         name='camera-report').start()
+
+    # ------------------------------- extended dynamic range, per colour
+
+    HDR_MODES = {'Off': 1, '2 exposures': 2, '3 exposures': 3}
+
+    def _hdr_refresh(self):
+        """The panel's two lists and the line under them, for the colour
+        shown in Channel settings."""
+        if self.selected_channel == AF_CHANNEL or \
+                self.selected_channel not in CHANNELS:
+            self.hdr_mode_text, self.hdr_info = 'Off', ''
+            return
+        cs = self._cs()
+        self.hdr_mode_text = next(k for k, v in self.HDR_MODES.items()
+                                  if v == cs.hdr_n)
+        self.hdr_step_text = f'x{cs.hdr_step:g}'
+        if cs.hdr_n <= 1:
+            self.hdr_info = ''
+            return
+        _, hi_ms, _, _ = self.hw.camera_limits()
+        exps = hdr.exposures(cs.exposure_ms, cs.hdr_n, cs.hdr_step, hi_ms)
+        top = acq.saturation_level(int(self.significant_bits or 12))
+        sc = hdr.equivalent_ms(cs.exposure_ms, exps, top) / cs.exposure_ms
+        bits = math.log2(max(top * sc, 2))
+        self.hdr_info = (
+            ' + '.join(f'{e:g}' for e in exps) + ' ms per image, merged '
+            f'(protocol runs, START): about {bits:.0f} bits, stored as a '
+            f'{cs.exposure_ms * sc:g} ms exposure. The live view shows the '
+            'shortest: keep its brightest part below saturation.'
+            + ('' if len(exps) == cs.hdr_n else
+               ' (the camera\'s longest exposure cuts the bracket)'))
+
+    def set_hdr_mode(self, text: str):
+        n = self.HDR_MODES.get(text)
+        if n is None or self.selected_channel not in CHANNELS:
+            return
+        cs = self._cs()
+        if n == cs.hdr_n:
+            return
+        if self.settings_locked('Extended dynamic range'):
+            Clock.schedule_once(lambda dt: self._hdr_refresh(), 0)
+            return
+        cs.hdr_n = n
+        self._persist()
+        self._hdr_refresh()
+
+    def set_hdr_step(self, text: str):
+        try:
+            step = float(str(text).lstrip('x'))
+        except ValueError:
+            return
+        if self.selected_channel not in CHANNELS:
+            return
+        cs = self._cs()
+        if step == cs.hdr_step:
+            return
+        if self.settings_locked('Extended dynamic range'):
+            Clock.schedule_once(lambda dt: self._hdr_refresh(), 0)
+            return
+        cs.hdr_n, cs.hdr_step = acq.hdr_setting(cs.hdr_n, step)
+        self._persist()
+        self._hdr_refresh()
 
     def set_binning(self, label: str):
         """Binning of the imaged colours: one value for all of them, so
@@ -4443,8 +4685,84 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                 cs = self.channel_settings[ch]
                 n = 1 if ('*' in opt or ch in opt) else len(
                     acq.zstack_planes(0.0, cs, self.use_z_offsets_on))
-                exposures += [cs.exposure_ms] * n
+                # (with extended dynamic range, every exposure of the
+                # bracket)
+                exposures += [hdr.total_ms(cs.exposure_ms, cs.hdr_n,
+                                           cs.hdr_step)] * n
         return len(exposures), experiment.round_time_s(exposures)
+
+    # ------------------------------------------- extended dynamic range
+
+    def _hdr_shown(self, frame, info):
+        """A merged image as the map previews and mosaics show it: on a
+        log curve in the camera's own range (a merged image holds up to
+        16 x the range; linear, its dim parts would be black)."""
+        if info is None or frame is None:
+            return frame
+        return hdr.for_display(frame, acq.saturation_level(
+            int(self.significant_bits or 12)))
+
+    def _hdr_review_note(self, channels) -> str:
+        """For the pre-run review: the colours that are merged from a
+        bracket (the review shows each at its shortest exposure)."""
+        on = [f'{ch} {hdr.describe(self.channel_settings[ch].hdr_n, self.channel_settings[ch].hdr_step)}'
+              for ch in channels
+              if ch in CHANNELS and self.channel_settings[ch].hdr_n > 1]
+        if not on:
+            return ''
+        return ('Extended dynamic range: ' + ', '.join(on) + ' (shown here '
+                'at the shortest exposure: its brightest part must not '
+                'saturate)')
+
+    def _hdr_plan_lines(self, channels) -> list[str]:
+        """run.log at the start: the colours with extended dynamic
+        range, their exposures, and the sensor's conversion gain."""
+        out = []
+        _, hi_ms, _, _ = self.hw.camera_limits()
+        top = acq.saturation_level(int(self.significant_bits or 12))
+        for ch in channels:
+            cs = self.channel_settings[ch]
+            if cs.hdr_n > 1:
+                exps = hdr.exposures(cs.exposure_ms, cs.hdr_n, cs.hdr_step,
+                                     hi_ms)
+                out.append(
+                    f'extended dynamic range {ch}: exposures '
+                    + ', '.join(f'{e:g}' for e in exps) + ' ms merged; '
+                    f'stored values = counts of a '
+                    f'{hdr.equivalent_ms(cs.exposure_ms, exps, top):g} ms '
+                    f'exposure (16-bit)')
+        cg = self.hw.conversion_gain()
+        if cg:
+            out.append(f'sensor conversion gain: {cg}')
+        return out
+
+    @staticmethod
+    def _hdr_lines(seen: dict, tp: int) -> list[str]:
+        """run.log at the end of a timepoint: per colour, the camera's
+        black offset measured from the images, how well the exposures of
+        one image agreed (a sample that moved, a light that changed) and
+        the most saturated even in the shortest exposure."""
+        out = []
+        for ch, infos in seen.items():
+            fits = [f for i in infos for f in i.get('fits', ())]
+            blacks = [f['black'] for f in fits
+                      if f.get('pixels', 0) >= hdr.MIN_PAIR_PIXELS]
+            mis = [f['mismatch'] for f in fits if f.get('mismatch') is not None]
+            sat = max((i.get('saturated', 0.0) for i in infos), default=0.0)
+            words = [f'{ch} extended range, {len(infos)} images']
+            if blacks:
+                words.append(f'camera offset {np.median(blacks):.1f} counts')
+            if mis:
+                worst = max(mis)
+                words.append(f'exposures agree within {100 * np.median(mis):.1f} % '
+                             f'(worst {100 * worst:.1f} %)'
+                             + (' WARNING: the sample moved or the light '
+                                'changed between exposures'
+                                if worst > hdr.MISMATCH_WARN else ''))
+            words.append(f'saturated even at the shortest exposure: up to '
+                         f'{100 * sat:.2f} %')
+            out.append(f'timepoint {tp}: ' + '; '.join(words))
+        return out
 
     def round_text(self, *_) -> str:
         """The round time for the PROTOCOL panel and the wizard."""
@@ -4507,6 +4825,42 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
         text = self.round_text()
         if text != self.round_info:
             self.round_info = text
+        try:            # (the exposure may have changed: the bracket's times)
+            self._hdr_refresh()
+        except Exception:
+            pass
+        # The camera's temperature, every 10 s, read on a thread (the
+        # camera's lock may be held by a job for a moment).
+        now = time.time()
+        if now - getattr(self, '_temp_read_at', 0.0) >= 10.0:
+            self._temp_read_at = now
+            threading.Thread(target=self._read_cam_temp, daemon=True,
+                             name='camera-temperature').start()
+
+    def _read_cam_temp(self):
+        try:
+            temps, cstate = self.hw.camera_temperatures()
+        except Exception:
+            return
+        if not temps and not cstate:
+            words = ''
+        else:
+            t = camera_temp.main_temp(temps)
+            words = 'Camera ' + (f'{t:.1f} C' if t is not None else '')
+            if cstate:
+                words += f' ({cstate})'
+            if self.temp_guard_on:
+                words += f'; a timepoint waits at {self.temp_pause_c:g} C'
+        Clock.schedule_once(lambda dt: setattr(self, 'cam_temp_text', words), 0)
+
+    def set_temp_limits(self, pause_text: str, resume_text: str):
+        """The two limits typed in PROTOCOL (made sensible, saved)."""
+        p, r = camera_temp.limits(pause_text or self.temp_pause_c,
+                                  resume_text or self.temp_resume_c)
+        self.temp_pause_c, self.temp_resume_c = p, r
+        self._persist()
+        self._set_status(f'Camera temperature: a timepoint waits at {p:g} C or more, '
+                         f'until the camera is down to {r:g} C')
 
     def refresh_buffer_info(self, *_):
         """What the local buffer does for the folders and protocol as they
@@ -7349,7 +7703,7 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
         """Warnings about a protocol run as a whole, for the pre-run review
         (they do not block the start): the drive cannot hold the whole run
         (run_space.space_plan), PPMS Tracker is running (run_guard)."""
-        notes = []
+        notes = [self._hdr_review_note(channels)]
         try:
             plane_mb = self._plane_mb_estimate()
             if plane_mb:
@@ -7795,6 +8149,90 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                                       - len(resume['plan']['missed']), 0)
                                   if resume else 0)}
 
+        # The camera's temperature (camera_temp): kept in temperature.csv
+        # and run.log at every timepoint; a timepoint waits while the camera
+        # is too hot; the camera is slowed between timepoints.
+        tguard = camera_temp.Guard(self.temp_pause_c, self.temp_resume_c,
+                                   bool(self.temp_guard_on))
+        tstate = {'rec': None, 'paused_s': 0.0, 'pauses': 0}
+
+        def _idle(on: bool) -> None:
+            """The camera's frame rate capped while nothing is taken (it
+            free-runs and warms up otherwise), or the cap taken off."""
+            if on and not self.temp_idle_slow_on:
+                return
+            try:
+                self.hw.set_idle_frame_rate(camera_temp.IDLE_FPS if on else None)
+            except Exception:
+                pass
+
+        def _temp_row(cyc, event):
+            temps, cstate = self.hw.camera_temperatures()
+            try:
+                if tstate['rec'] is not None:
+                    tstate['rec'].add(cyc + 1, event, temps, cstate)
+            except Exception:
+                pass
+            return temps, cstate
+
+        def _temp_check(cyc) -> None:
+            """At the start of a timepoint: the temperature written down;
+            too hot, the timepoint WAITS (light off, camera slowed) until
+            the camera is cool enough, Stop, or MAX_PAUSE_S."""
+            try:
+                temps, cstate = _temp_row(cyc, 'timepoint')
+            except Exception as e:
+                state['log'].error('reading the camera temperature failed', e)
+                return
+            state['log'].write(f'timepoint {cyc + 1}: camera '
+                               + camera_temp.text(temps, cstate))
+            why = tguard.too_hot(camera_temp.main_temp(temps), cstate)
+            if not why:
+                return
+            t_hot = time.time()
+            tstate['pauses'] += 1
+            _temp_row(cyc, 'pause')
+            state['log'].error(f'timepoint {cyc + 1} WAITS: {why}; light off, '
+                               f'camera slowed to {camera_temp.IDLE_FPS:g} frames a '
+                               f'second until it is down to {tguard.resume_c:g} C')
+            try:
+                self.hw.leds_off()
+            except Exception:
+                pass
+            self.hw.set_idle_frame_rate(camera_temp.IDLE_FPS)
+
+            def report(t, cst, waited):
+                self._set_status(
+                    'PROTOCOL WAITING: camera at '
+                    + (f'{t:.1f} C' if t is not None else str(cst))
+                    + f', carries on at {tguard.resume_c:g} C '
+                    f'(waiting {experiment.duration_text(waited)}; timepoint '
+                    f'{cyc + 1} of {cycles} is held, not skipped)')
+                _progress(cyc, note=f'timepoint {cyc + 1}: waiting for the camera '
+                                    f'to cool ({t if t is not None else "?"} C)')
+            try:
+                got = camera_temp.wait_until_cool(self.hw.camera_temperatures, tguard,
+                                                  cancel, report)
+            finally:
+                self.hw.set_idle_frame_rate(None)
+            if got['how'] == 'gave up':
+                state['log'].error(
+                    f'timepoint {cyc + 1}: the camera did not cool to '
+                    f'{tguard.resume_c:g} C in '
+                    f'{experiment.duration_text(got["waited_s"])}: the run goes on at '
+                    + camera_temp.text(got['temps'], got['state']))
+            waited = time.time() - t_hot
+            tstate['paused_s'] += waited
+            temps, cstate = _temp_row(cyc, 'resume')
+            if got['how'] == 'stopped':
+                state['log'].write(f'timepoint {cyc + 1}: stopped while waiting for the '
+                                   f'camera to cool (at ' + camera_temp.text(temps, cstate)
+                                   + ')')
+            elif got['how'] == 'cool':
+                state['log'].write(f'timepoint {cyc + 1}: camera cooled to '
+                                   + camera_temp.text(temps, cstate) + ' after '
+                                   + experiment.duration_text(waited) + '; carried on')
+
         def _job():
             Clock.schedule_once(lambda dt: (
                 setattr(self, 'run_fraction', 0.0),
@@ -7809,6 +8247,20 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                             'while the run goes on')
             for line in run_review.log_lines(reviewed):
                 run_log.write(line)
+            for line in self._hdr_plan_lines(channels):
+                run_log.write(line)
+            try:
+                tstate['rec'] = camera_temp.RunRecord(base_dir, t_run)
+                temps, cstate = self.hw.camera_temperatures()
+                run_log.write('camera temperature at the start: '
+                              + camera_temp.text(temps, cstate)
+                              + '; temperature guard: ' + tguard.describe()
+                              + '; between timepoints the camera is '
+                              + (f'slowed to {camera_temp.IDLE_FPS:g} frames a second'
+                                 if self.temp_idle_slow_on else 'left at full speed')
+                              + f' (each timepoint in {camera_temp.CSV_NAME})')
+            except Exception as e:
+                run_log.error('the temperature record could not be started', e)
             self._active_run = (saver, run_log)
             if mirror is not None:
                 run_log.write(
@@ -7884,6 +8336,14 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
             finally:
                 run_guard.keep_awake(False)
                 self.watchdog.rest('run')
+                _idle(False)
+                if tstate['rec'] is not None:
+                    if tstate['pauses']:
+                        run_log.write(
+                            f'camera temperature: {tstate["pauses"]} timepoint(s) '
+                            f'waited for the camera to cool, '
+                            f'{experiment.duration_text(tstate["paused_s"])} in all')
+                    tstate['rec'].close()
                 Clock.schedule_once(
                     lambda dt: setattr(self, 'run_active', False), 0)
                 # The well files get their metadata now, whatever happened.
@@ -7975,9 +8435,20 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
         # imaged last, the height the focus was last sent to (None: unknown,
         # e.g. after the autofocus), moves made, moves with the clearance.
         zmoves = {'prev': None, 'z': None, 'n': 0, 'cleared': 0}
+        # Extended dynamic range: what each merge measured this timepoint.
+        hdr_seen: dict = {}
 
         def _wait_next(cyc, t0) -> bool:
-            """Wait until the next timepoint is due; False if stopped."""
+            """Wait until the next timepoint is due (the camera slowed
+            meanwhile when there are more than 15 s); False if stopped."""
+            if interval_s - (time.time() - t0) > 15.0:
+                _idle(True)
+            try:
+                return _wait_next_(cyc, t0)
+            finally:
+                _idle(False)
+
+        def _wait_next_(cyc, t0) -> bool:
             while time.time() - t0 < interval_s:
                 if cancel.is_set():
                     break
@@ -8103,6 +8574,11 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                             f'carried on: timepoint {cyc + 1} of {cycles} in '
                             f'{experiment.duration_text(left_s)}'))
                         time.sleep(min(2.0, max(left_s, 0.1)))
+                if cancel.is_set():
+                    break
+                # The camera's temperature: written down; too hot, this
+                # timepoint waits (held, not skipped) until it has cooled.
+                _temp_check(cyc)
                 if cancel.is_set():
                     break
                 self._set_status(f'Protocol timepoint {cyc + 1}/{cycles}...')
@@ -8243,6 +8719,9 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                         state['log'].write(f'{where}: {taken} images')
                 self._persist()
                 self.watchdog.rest('run')
+                for line in self._hdr_lines(hdr_seen, cyc + 1):
+                    state['log'].write(line)
+                hdr_seen.clear()
                 state['log'].write(
                     f'timepoint {cyc + 1}: {zmoves["n"]} focus moves for '
                     f'{len(positions)} positions ({zmoves["cleared"]} with '
@@ -8340,12 +8819,18 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                     if relight:
                         self.hw.set_channel(ch, cs)
                         relight, settle = False, 0.2
-                    frame = self.hw.grab_settled(settle_s=settle)
+                    frame, hinfo = self.hw.grab_channel(cs, settle)
                     t_grab = time.time() - t_run
                     if frame is None:
                         complete = False
                         state['missing'] += 1
                         continue
+                    exp_ms = cs.exposure_ms
+                    if hinfo is not None:
+                        # Extended dynamic range: a stored value is what
+                        # this (longer) exposure would have recorded.
+                        exp_ms = hinfo['equivalent_ms']
+                        hdr_seen.setdefault(ch, []).append(hinfo)
                     if apply_reference and ch not in ref_missing:
                         frame = self.shading.apply(frame, ch, z)
                     elif flatten:
@@ -8362,7 +8847,7 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                         z_index=zi, channel=ch, timepoint=cyc + 1,
                         x_um=p['x_um'], y_um=p['y_um'], z_um=z,
                         t_s=t_grab,
-                        exposure_ms=cs.exposure_ms)
+                        exposure_ms=exp_ms)
                     taken += 1
                     if path is not None:
                         files.setdefault(ch, []).append(path)
@@ -8385,8 +8870,8 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                     # The image stays on the plate map where it
                     # was taken (middle plane of a z-stack).
                     if zi == (len(planes) + 1) // 2:
-                        self.leave_preview(ch, frame, p['x_um'],
-                                           p['y_um'])
+                        self.leave_preview(ch, self._hdr_shown(frame, hinfo),
+                                           p['x_um'], p['y_um'])
             self.hw.leds_off()
             # All colours and planes of this position are on
             # disk: it can be composited, and it counts toward
@@ -8473,6 +8958,11 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
             'post_process_on': bool(self.post_process_on),
             'post_video_on': bool(self.post_video_on),
             'bit_depth': int(self.bit_depth_wanted),
+            'conversion_gain': self.conv_gain_wanted,
+            'temp_guard_on': bool(self.temp_guard_on),
+            'temp_pause_c': float(self.temp_pause_c),
+            'temp_resume_c': float(self.temp_resume_c),
+            'temp_idle_slow_on': bool(self.temp_idle_slow_on),
             'live_design': self.live_to_settings(),
             'field_flatten': self.flat_to_settings(),
             **self.ws_to_settings(),
@@ -8646,6 +9136,13 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
             self.post_video_on = bool(d.get('post_video_on', True))
             if d.get('bit_depth') in (8, 10, 12, 16):
                 self.bit_depth_wanted = int(d['bit_depth'])
+            if d.get('conversion_gain') in ('', 'Low', 'High'):
+                self.conv_gain_wanted = d['conversion_gain']
+            self.temp_guard_on = bool(d.get('temp_guard_on', True))
+            self.temp_idle_slow_on = bool(d.get('temp_idle_slow_on', True))
+            self.temp_pause_c, self.temp_resume_c = camera_temp.limits(
+                d.get('temp_pause_c', camera_temp.PAUSE_C),
+                d.get('temp_resume_c', camera_temp.RESUME_C))
             # Every launch starts with an empty plate: no selected wells,
             # positions, z-stack opt-outs or focus map from the last run.
             # (Instrument settings and the plate calibration are kept; a

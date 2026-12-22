@@ -857,6 +857,7 @@ class DataViewer:
         self.shading = 'none'
         self.run_label = None
         self.ranges: dict[str, tuple[float, float]] = {}
+        self.gamma = 1.0           # display curve (dv.CURVES)
         self.auto: dict[str, bool] = {}
         self.data_top: dict[str, float] = {}
         self.shown = None               # (geometry, {colour: raw}, rgb, prm)
@@ -870,8 +871,10 @@ class DataViewer:
         self._colours: list = []
         self.max_proj = False
         self.shade_on = True            # PROCESS: one flat field per channel divided out
-        self.even_on = True             # PROCESS: each well evened out (meniscus)
-        self.petals_on = True           # PROCESS: darkfield petals subtracted
+        # (off by default, owner's rule 2026-12-22: what is made shows what
+        # was acquired; switched on only when asked for)
+        self.even_on = False            # PROCESS: each well evened out (meniscus)
+        self.petals_on = False          # PROCESS: darkfield petals subtracted
         # PROCESS: each field flattened by Quark (lens / meniscus shading),
         # for the colours in flatten_set (owner's wish, 2026-12-21)
         self.flatten_on = False
@@ -978,6 +981,8 @@ class DataViewer:
         self.info_btn = _toggle('Info', lambda b: self._toggle_info(b.state == 'down'),
                                 size_hint_x=None, width=dp(50))
         modes.add_widget(self.info_btn)
+        modes.add_widget(_button('Temperature', self.show_temperature, size_hint_x=None,
+                                 width=dp(92)))
         self.measure_btn = _toggle('Histogram', lambda b: self._toggle_strip(b.state == 'down'),
                                    size_hint_x=None, width=dp(80))
         modes.add_widget(self.measure_btn)
@@ -1152,6 +1157,10 @@ class DataViewer:
                             self.hi_slider, height=24))
         box.add_widget(_row(self.range_label, _button('Auto', self._auto_pressed,
                                                       size_hint_x=None, width=dp(60))))
+        # Display curve (the view, the smooth player and PNG exports only).
+        self.curve_spinner = _spinner(list(dv.CURVES), 'Linear', self._curve_picked)
+        box.add_widget(_row(_label('Curve', height=28, size_hint_x=None, width=dp(44)),
+                            self.curve_spinner))
 
         self._section(box, 'Shown as')
         self.shading_spinner = _spinner(
@@ -2424,6 +2433,12 @@ class DataViewer:
         self._quiet = False
         self._set_range(float(lo), float(hi))
 
+    def _curve_picked(self, text):
+        g = dv.CURVES.get(text, 1.0)
+        if g != self.gamma:
+            self.gamma = g
+            self.rerender()
+
     def _auto_pressed(self):
         if self.colour:
             self.auto[self.colour] = True
@@ -2774,9 +2789,10 @@ class DataViewer:
                     img = dv.to_8bit(img[..., :3], 0.0, dv.display_top(img))
                 return np.ascontiguousarray(img[..., :3]).astype(np.uint8)
             lo, hi = self.ranges[c]
-            return dv.colourize(img, lo, hi, self._tint(prm, c))
+            return dv.colourize(img, lo, hi, self._tint(prm, c), self.gamma)
         tints = {c: self._tint(prm, c) for c in raw if c.upper() not in dv.TINTS}
-        return dv.composite({c: a for c, a in raw.items() if a.ndim == 2}, self.ranges, tints)
+        return dv.composite({c: a for c, a in raw.items() if a.ndim == 2}, self.ranges, tints,
+                            gamma=self.gamma)
 
     def _what(self, prm: dict) -> str:
         cols = ' + '.join(prm['colours']) if prm['colours'] else ''
@@ -3165,6 +3181,55 @@ class DataViewer:
     def stop_job(self):
         self._job_cancel.set()
 
+    # --------------------------------------------- the camera's temperature
+
+    def show_temperature(self):
+        """How the camera's response moved with its temperature in this run
+        (``dv.temperature_analysis``, on the job thread), in a window: the
+        findings in words and the plot (each quantity against the
+        temperature, relative to its own mean)."""
+        if self.cat is None:
+            self.say_job('Open a run first')
+            return
+        cat = self.cat
+        sel = dv.Selection.from_json(self.sel.to_json())
+        channels = [c for c in sel.keep_colours(cat.colours) if c in self.view_set] \
+            or sel.keep_colours(cat.colours)
+
+        def fn(cancel):
+            import camera_temp
+            got = dv.temperature_analysis(cat, sel, channels, cancel=cancel,
+                                          status_cb=self.say_job)
+            pic = camera_temp.plot(got['series'], (900, 460),
+                                   'Response against the camera temperature')
+            Clock.schedule_once(lambda dt: self._temperature_window(got, pic), 0)
+            return 'Camera temperature: ' + (got['lines'][0] if got['lines'] else 'done')
+        self._run_job('Camera temperature', fn)
+
+    def _temperature_window(self, got: dict, pic):
+        pop, box, _field = self._dialog('Camera temperature and the response', 940, 720)
+        if got.get('series'):
+            h, w = pic.shape[:2]
+            tex = Texture.create(size=(w, h), colorfmt='rgb')
+            tex.blit_buffer(np.ascontiguousarray(pic[::-1]).tobytes(), colorfmt='rgb',
+                            bufferfmt='ubyte')
+            img = Widget(size_hint_y=None, height=dp(460 * 0.9))
+            with img.canvas:
+                Color(1, 1, 1, 1)
+                rect = Rectangle(texture=tex, pos=img.pos, size=img.size)
+            img.bind(pos=lambda wd, v: setattr(rect, 'pos', v),
+                     size=lambda wd, v: setattr(rect, 'size', v))
+            box.add_widget(img)
+        words = Label(text='\n'.join(got.get('lines') or []), font_size='12sp', color=TXT,
+                      halign='left', valign='top', size_hint_y=None)
+        words.bind(width=lambda wd, v: setattr(wd, 'text_size', (v, None)),
+                   texture_size=lambda wd, v: setattr(wd, 'height', v[1]))
+        sc = ScrollView()
+        sc.add_widget(words)
+        box.add_widget(sc)
+        box.add_widget(_button('Close', pop.dismiss, size_hint_y=None, height=dp(30)))
+        pop.open()
+
     # ------------------------------------------------------------ dialogs
 
     def _dialog(self, title: str, width: int = 640, height: int = 360):
@@ -3359,6 +3424,8 @@ class DataViewer:
         flatten = self._flatten_spec()
         denoise, fuse = self.denoise_level, self.fuse_on
         ref = self.stitch_ref
+        # (as the view shows it: its curve, and turned back like the view)
+        gamma, turned = float(getattr(self, 'gamma', 1.0)), bool(self.view.turned)
         # (the video shows the channels shown above the picture)
         channels = [c for c in channels if c in self.view_set] or channels
 
@@ -3374,7 +3441,8 @@ class DataViewer:
                                       shading=shade, selection=sel, ranges=ranges, z=z,
                                       status_cb=self.say_job, cancel=cancel, ref=ref,
                                       even=even, petals=petals, flatten=flatten,
-                                      denoise=denoise, fuse=fuse)
+                                      denoise=denoise, fuse=fuse, gamma=gamma,
+                                      turned=turned)
                 self._last_out = os.path.join(dest, dv.VIDEO_DIR)
                 if not done:
                     return 'No video was made'

@@ -1,8 +1,11 @@
 """Processing after a protocol run (owner's wish, 2026-12-16): once a run
 has ended and its files are complete in their final folder, every well is
-flattened (one flat field per colour for the run), stitched as one picture,
-composited and made into time-lapses, and (unless switched off) one MP4
-video per well, without anyone pressing a button.
+flattened (one flat field per colour for the run, only where one can be
+MEASURED from the tiles), stitched as one picture, composited and made into
+time-lapses, and (unless switched off) one MP4 video per well, without
+anyone pressing a button. Owner's rule (2026-12-22): everything made must
+show what was acquired, the videos must look like the raw data played, so
+nothing is evened out, no petals are subtracted and no shading is guessed.
 
 It is the data viewer's PROCESS job (``data_viewer.process_run``) with every
 product on, and its VIDEO job (``data_viewer.make_videos``) into the same
@@ -48,7 +51,7 @@ def run_after(run_dir: str, *, video: bool = True, ref=None,
             status_cb=lambda s: status_cb and status_cb(
                 f'PROCESSING AFTER THE RUN: {s}'),
             ref=ref, stitched=True, composite=True, timelapses=True,
-            composite_timelapses=True)
+            composite_timelapses=True, even=False, petals=False)
         out['folder'] = folder
         say(f'PROCESSING AFTER THE RUN: flattened, stitched, composited and '
             f'time-lapses in {folder}')
@@ -56,7 +59,7 @@ def run_after(run_dir: str, *, video: bool = True, ref=None,
             wells = list(sel.groups(list(cat.groups)))
             vids = dv.make_videos(
                 cat, folder, wells, fmt=VIDEO_FORMAT, fps=VIDEO_FPS,
-                selection=sel, cancel=cancel, ref=ref,
+                selection=sel, cancel=cancel, ref=ref, even=False, petals=False,
                 status_cb=lambda s: status_cb and status_cb(
                     f'PROCESSING AFTER THE RUN, videos: {s}'))
             out['videos'] = [v.get('path') for v in vids if v.get('path')]

@@ -428,6 +428,7 @@ def _panel(busy):
         gain_min_db, gain_max_db = 0.0, 24.0
         run_review_on = False
         autoscale_on = False
+        af_rev = 0          # (what autofocus uses, refreshed)
 
         def __init__(self):
             self.worker_busy = busy

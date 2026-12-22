@@ -482,6 +482,15 @@ LumaViewProMainLayout:
             text: app.bit_depth
             values: app.bit_depth_options
             on_text: app.set_bit_depth(self.text)
+        # The sensor's conversion gain, when the camera has it.
+        DarkSpinner:
+            size_hint_x: None
+            width: '150dp' if app.conv_gain_options else 0
+            opacity: 1 if app.conv_gain_options else 0
+            disabled: not app.conv_gain_options
+            text: app.conv_gain or 'Sensor gain'
+            values: app.conv_gain_options
+            on_text: app.set_conversion_gain(self.text)
         FlatButton:
             text: 'Crosshair: ' + ('ON' if app.crosshair_on else 'off')
             size_hint_x: None
@@ -867,6 +876,35 @@ LumaViewProMainLayout:
                             text: 'log scale off, 1 - 600 mA'
                             font_size: '9sp'
                             height: '12dp'
+                        # Extended dynamic range (hdr.py): a bracket of
+                        # exposures merged into one image; not for Autofocus.
+                        FieldRow:
+                            height: '26dp' if app.selected_channel != 'AF' else 0
+                            opacity: 1 if app.selected_channel != 'AF' else 0
+                            disabled: app.selected_channel == 'AF' or app.worker_busy
+                            PanelLabel:
+                                text: 'Extended range'
+                                size_hint_x: 0.42
+                            DarkSpinner:
+                                text: app.hdr_mode_text
+                                values: ['Off', '2 exposures', '3 exposures']
+                                height: '26dp'
+                                on_text: app.set_hdr_mode(self.text)
+                            DarkSpinner:
+                                text: app.hdr_step_text
+                                values: ['x2', 'x4', 'x8', 'x16', 'x32']
+                                size_hint_x: 0.45
+                                height: '26dp'
+                                disabled: app.hdr_mode_text == 'Off'
+                                on_text: app.set_hdr_step(self.text)
+                        Label:
+                            text: app.hdr_info
+                            color: TXT_DIM
+                            font_size: '10sp'
+                            size_hint_y: None
+                            text_size: self.width, None
+                            height: (self.texture_size[1] + 4) if app.hdr_info else 0
+                            opacity: 1 if app.hdr_info else 0
                         FieldRow:
                             PanelLabel:
                                 text: 'Colour Z offset (um)'
@@ -1176,6 +1214,15 @@ LumaViewProMainLayout:
                             background_color: ACCENT if app.live_channel == 'AF' else PANEL2
                             disabled: app.worker_busy
                             on_press: app.show_af_channel()
+                        WrapLabel:
+                            markup: True
+                            color: TXT
+                            text: app.af_status_text(app.live_channel, app.af_rev)
+                        FlatButton:
+                            text: 'Autofocus = this live image (' + (app.live_channel if app.live_channel not in ('OFF', 'AF') else '-') + ')'
+                            disabled: app.worker_busy or not app.af_live_differs(app.live_channel, app.af_rev)
+                            opacity: 1 if app.af_live_differs(app.live_channel, app.af_rev) else 0.4
+                            on_press: app.af_from_live()
                         PanelLabel:
                             text: 'Range and interval; searched around the AF point Z'
                         FieldRow:
@@ -1634,6 +1681,33 @@ LumaViewProMainLayout:
                                 text: ('[X]' if app.post_video_on else '[  ]') + ' MP4 videos'
                                 background_color: ACCENT if (app.post_video_on and app.post_process_on) else PANEL2
                                 on_press: app.toggle_post_process('video')
+                        FieldRow:
+                            FlatButton:
+                                text: 'Camera too hot: wait ' + ('ON' if app.temp_guard_on else 'off')
+                                background_color: ACCENT if app.temp_guard_on else PANEL2
+                                on_press: app.temp_guard_on = not app.temp_guard_on; app._persist()
+                            FlatButton:
+                                text: ('[X]' if app.temp_idle_slow_on else '[  ]') + ' Slow camera between'
+                                background_color: ACCENT if app.temp_idle_slow_on else PANEL2
+                                on_press: app.temp_idle_slow_on = not app.temp_idle_slow_on; app._persist()
+                        FieldRow:
+                            disabled: not app.temp_guard_on
+                            PanelLabel:
+                                text: 'Wait at (C)'
+                                size_hint_x: 0.5
+                            SmallInput:
+                                text: '%g' % app.temp_pause_c
+                                on_text_validate: app.set_temp_limits(self.text, '')
+                                on_focus: (not self.focus) and app.set_temp_limits(self.text, '')
+                            PanelLabel:
+                                text: 'Carry on at'
+                                size_hint_x: 0.5
+                            SmallInput:
+                                text: '%g' % app.temp_resume_c
+                                on_text_validate: app.set_temp_limits('', self.text)
+                                on_focus: (not self.focus) and app.set_temp_limits('', self.text)
+                        WrapLabel:
+                            text: app.cam_temp_text or 'Camera temperature: not read yet (shown once the camera answers)'
                         FlatButton:
                             text: 'Save as: ' + app.save_format_label(app.save_format)
                             on_press: app.cycle_save_format()
@@ -2292,6 +2366,15 @@ LumaViewProMainLayout:
                                             background_color: ACCENT if app.live_channel == 'AF' else PANEL2
                                             disabled: app.worker_busy
                                             on_press: app.show_af_channel()
+                                        WrapLabel:
+                                            markup: True
+                                            color: TXT
+                                            text: app.af_status_text(app.live_channel, app.af_rev)
+                                        FlatButton:
+                                            text: 'Autofocus = this live image (' + (app.live_channel if app.live_channel not in ('OFF', 'AF') else '-') + ')'
+                                            disabled: app.worker_busy or not app.af_live_differs(app.live_channel, app.af_rev)
+                                            opacity: 1 if app.af_live_differs(app.live_channel, app.af_rev) else 0.4
+                                            on_press: app.af_from_live()
                                         PanelLabel:
                                             text: 'Coarse search: from / to / step (um)'
                                         FieldRow:

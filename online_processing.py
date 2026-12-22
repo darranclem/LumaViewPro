@@ -199,8 +199,13 @@ def shrink(img: np.ndarray, factor: int) -> np.ndarray:
 # ------------------------------------------------------------- display
 
 def display_range(img: np.ndarray) -> tuple[float, float]:
-    """Black and white points for display (0.5 and 99.9 percentiles)."""
+    """Black and white points for display (0.5 and 99.9 percentiles), the
+    empty zeros of a stitched canvas left out (with them the black point
+    was 0 and stitched wells looked washed out next to the raw data)."""
     sub = img[::8, ::8] if min(img.shape[:2]) >= 64 else img
+    nz = sub[sub != 0]
+    if nz.size >= 16:
+        sub = nz
     lo, hi = np.percentile(sub, (0.5, 99.9))
     if hi <= lo:
         hi = lo + 1.0

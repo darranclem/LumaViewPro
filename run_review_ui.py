@@ -268,7 +268,13 @@ class RunReviewMixin:
             self.latest_raw, acq.saturation_level(self.significant_bits))
         self._rr_measured = m
         self.run_review_measured = run_review.measure_line(m)
-        self.run_review_warning = '   '.join(run_review.warnings(m))
+        cs = self.channel_settings.get(ch)
+        extend = 1.0
+        if cs is not None and getattr(cs, 'hdr_n', 1) > 1:
+            import hdr
+            exps = hdr.exposures(cs.exposure_ms, cs.hdr_n, cs.hdr_step)
+            extend = max(exps) / min(exps)
+        self.run_review_warning = '   '.join(run_review.warnings(m, extend))
 
     def run_review_ok(self):
         """"OK, next colour" / "OK, start the run"."""

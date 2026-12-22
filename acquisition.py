@@ -129,6 +129,10 @@ class ChannelSettings:
     # The Autofocus channel only: its own exposure (ms), gain (dB) and LED
     # current for each light it has been used with, {light: [e, g, led]}.
     lights: dict = field(default_factory=dict)
+    # Extended dynamic range (hdr.py): 1 = off, 2 or 3 exposures, each
+    # ``hdr_step`` x longer than the one before (exposure_ms the shortest).
+    hdr_n: int = 1
+    hdr_step: float = 16.0
 
 
 def led_channel(channel: str, settings: ChannelSettings | None) -> str:
@@ -355,6 +359,7 @@ class ScopeHW:
         # into one (the Autofocus channel's binning; 1 for every colour).
         self.soft_bin: int = 1
         self.soft_bin_top: int | None = None   # full scale of the camera
+        self.idle_fps: float | None = None     # the cap while nothing is taken
 
     # ------------------------------------------------------------- LEDs
 
@@ -527,6 +532,95 @@ class ScopeHW:
         # First fresh frame may predate settings taking effect; use second.
         self.grab_fresh(timeout_s)
         return self.grab_fresh(timeout_s)
+
+    def grab_channel(self, settings: ChannelSettings, settle_s: float = 0.0
+                     ) -> tuple[np.ndarray | None, dict | None]:
+        """One image of the colour that is lit, with the colour's
+        settings: a plain frame, or with extended dynamic range on
+        (``settings.hdr_n`` > 1) one merged from a bracket of exposures
+        (``hdr.merge``). Returns (frame, info); info is None for a plain
+        frame, else the exposures, measured ratios, ``scale`` and the
+        exposure a stored value corresponds to (``equivalent_ms``). The
+        camera's exposure is put back afterwards."""
+        n = int(getattr(settings, 'hdr_n', 1) or 1)
+        if n <= 1:
+            return self.grab_settled(settle_s=settle_s), None
+        import hdr
+        _, hi_ms, _, _ = self.camera_limits()
+        base = float(settings.exposure_ms)
+        exps = hdr.exposures(base, n, float(getattr(settings, 'hdr_step',
+                                                    16.0)), hi_ms)
+        if len(exps) < 2:
+            return self.grab_settled(settle_s=settle_s), None
+        top = saturation_level(self.significant_bits())
+        frames = []
+        cam = self.camera
+        try:
+            for k, e in enumerate(exps):
+                if k:
+                    with self.lock:
+                        try:
+                            cam.exposure_t(float(e))
+                        except Exception:
+                            return None, None
+                # Two frames' read-out: the first may have started before
+                # the exposure changed (grab_settled throws it away).
+                f = self.grab_settled(settle_s=settle_s if k == 0 else 0.0,
+                                      timeout_s=max(3.0, 2.5 * e / 1000.0
+                                                    + 1.0))
+                if f is None:
+                    return None, None
+                frames.append(f)
+        finally:
+            with self.lock:
+                try:
+                    if cam is not None and getattr(cam, 'active', False):
+                        cam.exposure_t(base)
+                except Exception:
+                    pass
+        img, info = hdr.merge(frames, exps, top)
+        info['equivalent_ms'] = round(base * info['scale'], 4)
+        return img, info
+
+    # ------------------------------------------------- conversion gain
+
+    def conversion_gain_modes(self) -> list[str]:
+        """The sensor's conversion gain modes the camera offers ('Low' =
+        wide dynamic range, 'High' = low noise), empty when it has none
+        (Basler's ``BslConversionGainMode``)."""
+        with self.lock:
+            cam = self.camera
+            try:
+                node = cam.active.BslConversionGainMode
+                return [str(s) for s in node.GetSymbolics()]
+            except Exception:
+                return []
+
+    def conversion_gain(self) -> str | None:
+        with self.lock:
+            try:
+                return str(self.camera.active.BslConversionGainMode.GetValue())
+            except Exception:
+                return None
+
+    def set_conversion_gain(self, mode: str) -> bool:
+        """Set the sensor's conversion gain; True when it reads back as
+        set. The camera stops grabbing for the change (the stock driver's
+        ``update_camera_config``), as for the pixel format."""
+        if mode not in self.conversion_gain_modes():
+            return False
+        with self.lock:
+            cam = self.camera
+            try:
+                ctx = getattr(cam, 'update_camera_config', None)
+                if ctx is not None:
+                    with ctx():
+                        cam.active.BslConversionGainMode.SetValue(mode)
+                else:
+                    cam.active.BslConversionGainMode.SetValue(mode)
+            except Exception:
+                return False
+        return self.conversion_gain() == mode
 
     def grab_next(self, timeout_s: float = 3.0) -> np.ndarray | None:
         """The next frame the camera has that was not handed out yet: the
@@ -716,6 +810,84 @@ class ScopeHW:
                 except Exception:
                     continue
             return None
+
+    def camera_temperatures(self) -> tuple[dict, str | None]:
+        """({sensor: degrees C}, the camera's temperature state or None),
+        read from the camera (``DeviceTemperatureSelector`` /
+        ``DeviceTemperature``, ``TemperatureState`` or
+        ``BslTemperatureStatus``); ({}, None) when it has none. Never raises:
+        a reading that fails is simply not there (``camera_temp``)."""
+        temps: dict = {}
+        state = None
+        with self.lock:
+            cam = self.camera
+            active = getattr(cam, 'active', None) if cam is not None else None
+            if not active:
+                return temps, state
+            try:
+                nm = active.GetNodeMap()
+            except Exception:
+                return temps, state
+
+            def node(name):
+                try:
+                    return nm.GetNode(name)
+                except Exception:
+                    return None
+            sel, val = node('DeviceTemperatureSelector'), node('DeviceTemperature')
+            if val is not None:
+                names = []
+                if sel is not None:
+                    try:
+                        names = list(sel.GetSymbolics())
+                    except Exception:
+                        names = []
+                try:
+                    was = sel.GetValue() if sel is not None else None
+                except Exception:
+                    was = None
+                for name in names or [None]:
+                    try:
+                        if name is not None:
+                            sel.SetValue(name)
+                        temps[name or 'Camera'] = float(val.GetValue())
+                    except Exception:
+                        continue
+                if was is not None and names:
+                    try:
+                        sel.SetValue(was)
+                    except Exception:
+                        pass
+            for name in ('TemperatureState', 'BslTemperatureStatus'):
+                n = node(name)
+                if n is None:
+                    continue
+                try:
+                    state = str(n.GetValue())
+                    break
+                except Exception:
+                    continue
+        return temps, state
+
+    def set_idle_frame_rate(self, fps: float | None) -> bool:
+        """Cap the camera's frame rate at ``fps`` while nothing is taken
+        (it free-runs at full speed otherwise, and warms up), or take the
+        cap off again (None). True when the camera took it."""
+        with self.lock:
+            cam = self.camera
+            active = getattr(cam, 'active', None) if cam is not None else None
+            if not active:
+                return False
+            try:
+                if fps:
+                    active.AcquisitionFrameRateEnable.Value = True
+                    active.AcquisitionFrameRate.Value = float(fps)
+                else:
+                    active.AcquisitionFrameRateEnable.Value = False
+                self.idle_fps = float(fps) if fps else None
+                return True
+            except Exception:
+                return False
 
     def significant_bits(self) -> int:
         with self.lock:
@@ -969,6 +1141,45 @@ def template_score(img: np.ndarray, tpl: np.ndarray) -> float:
     return float((a * b).sum() / denom)
 
 
+# An autofocus whose image is more saturated than this is refused (owner,
+# 2026-12-22: a saturated picture has no contrast where it is white, so
+# the focus found would be wrong; the protocol keeps its last good focus).
+AF_SAT_LIMIT = 0.02
+
+
+class AFSaturated(RuntimeError):
+    """The Autofocus channel's image is saturated: no autofocus with it."""
+
+
+def af_settings_text(settings: 'ChannelSettings', channel: str = 'AF') -> str:
+    """'GREEN light, 2x2 binned, 14 ms, 11.1 dB, LED 307 mA'."""
+    b = max(int(getattr(settings, 'binning', 1) or 1), 1)
+    return (f'{led_channel(channel, settings)} light, {b}x{b} binned, '
+            f'{float(settings.exposure_ms):g} ms, {float(settings.gain_db):g} dB, '
+            f'LED {int(settings.led_power)} mA')
+
+
+def af_check_saturation(hw: 'ScopeHW', settings: 'ChannelSettings',
+                        channel: str = 'AF', limit: float = AF_SAT_LIMIT) -> float:
+    """One image with the autofocus settings as they are set (lit by the
+    caller): its saturated fraction; raises AFSaturated over ``limit``."""
+    timeout = max(3.0, 2.5 * float(settings.exposure_ms) / 1000.0 + 1.0)
+    grab = getattr(hw, 'grab_settled', None)
+    frame = grab(0.0, timeout) if grab is not None else hw.grab_fresh(timeout)
+    if frame is None:
+        return 0.0
+    bits = getattr(hw, 'significant_bits', None)
+    bits = bits() if bits is not None else (8 if frame.dtype == np.uint8 else 12)
+    sat = saturated_fraction(frame, bits)
+    if sat > limit:
+        raise AFSaturated(
+            f'AUTOFOCUS NOT RUN: its image is {100.0 * sat:.1f} % saturated with the '
+            f'Autofocus channel as set ({af_settings_text(settings, channel)}). Show the '
+            f'Autofocus channel (AUTOFOCUS panel) and lower its exposure, gain or LED, '
+            f'or use "Autofocus = this live image" on a colour that looks right')
+    return sat
+
+
 @dataclass
 class AutofocusConfig:
     z_bottom_um: float = 0.0
@@ -1204,6 +1415,12 @@ def autofocus_sweep(hw: ScopeHW, cfg: AutofocusConfig,
         fine_scorer = coarse_scorer
     hw.set_channel(cfg.channel, settings)
     time.sleep(0.15)   # LED + exposure settle before the first metric
+    # Exactly the settings set up (and shown live) for the Autofocus
+    # channel; a saturated picture is refused rather than focused on.
+    sat = af_check_saturation(hw, settings, cfg.channel)
+    if status_cb:
+        status_cb(f'AF with {af_settings_text(settings, cfg.channel)}'
+                  + (f' ({100.0 * sat:.2f} % saturated)' if sat > 0 else ''))
 
     def canceled():
         return cancel is not None and cancel.is_set()
@@ -3000,6 +3217,20 @@ class PlateCalibration:
             t.marked_stage_um = tuple(m) if m else None
 
 
+def hdr_setting(n, step) -> tuple[int, float]:
+    """(exposures, step) of extended dynamic range, made valid."""
+    try:
+        n = int(n)
+    except (TypeError, ValueError):
+        n = 1
+    try:
+        step = float(step)
+    except (TypeError, ValueError):
+        step = 16.0
+    return (n if n in (1, 2, 3) else 1,
+            step if 1.5 <= step <= 64.0 else 16.0)
+
+
 def channel_settings_from_dict(d: dict) -> dict[str, ChannelSettings]:
     out = default_channel_settings()
     for ch, v in (d or {}).items():
@@ -3023,11 +3254,14 @@ def channel_settings_from_dict(d: dict) -> dict[str, ChannelSettings]:
         except (TypeError, ValueError):
             b = 1
         out[ch].binning = b if b in AF_BINNINGS else 1
+        out[ch].hdr_n, out[ch].hdr_step = hdr_setting(
+            v.get('hdr_n', 1), v.get('hdr_step', 16.0))
         if ch == AF_CHANNEL:
             # Never imaged: no stack, no colour offset; its own light.
             a = out[ch]
             a.z_offset_um = 0.0
             a.zstack.enabled = False
+            a.hdr_n = 1
             a.source = v.get('source') if v.get('source') in CHANNELS \
                 else 'BF'
             for light, kept in (v.get('lights') or {}).items():

@@ -62,7 +62,7 @@ def _shrink(rgb: np.ndarray, side: int) -> np.ndarray:
         return np.ascontiguousarray(rgb[::k, ::k])
 
 
-def render(raw: dict, ranges: dict, tints: dict) -> np.ndarray:
+def render(raw: dict, ranges: dict, tints: dict, gamma: float = 1.0) -> np.ndarray:
     """One frame as the viewer draws it, with brightness fixed (``ranges``
     is filled in for a colour that has none, from this frame)."""
     planes = {c: a for c, a in raw.items() if a is not None}
@@ -75,12 +75,13 @@ def render(raw: dict, ranges: dict, tints: dict) -> np.ndarray:
         if c not in ranges:
             ranges[c] = dv.auto_range(img)
         lo, hi = ranges[c]
-        return dv.colourize(img, lo, hi, tints.get(c) or dv.tint_of(c))
+        return dv.colourize(img, lo, hi, tints.get(c) or dv.tint_of(c), gamma)
     flat = {c: a for c, a in planes.items() if a.ndim == 2}
     for c, a in flat.items():
         if c not in ranges:
             ranges[c] = dv.auto_range(a)
-    return dv.composite(flat, ranges, {c: t for c, t in tints.items() if t})
+    return dv.composite(flat, ranges, {c: t for c, t in tints.items() if t},
+                        gamma=gamma)
 
 
 def open_player(viewer):
@@ -228,7 +229,7 @@ def open_player(viewer):
                         raw[c] = img
                 if not raw:
                     continue
-                rgb = render(raw, ranges, tints)
+                rgb = render(raw, ranges, tints, getattr(v, 'gamma', 1.0))
                 if state['side'] is None:
                     state['side'] = frame_side(n, rgb.shape[1], rgb.shape[0])
                 frames[k] = _shrink(rgb, state['side'])
