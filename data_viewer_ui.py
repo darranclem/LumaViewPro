@@ -90,6 +90,7 @@ from kivy.uix.togglebutton import ToggleButton
 from kivy.uix.widget import Widget
 
 import data_viewer as dv
+import enhance
 import video_tools as vt
 
 # The app's colours (lumaviewpro.kv).
@@ -881,6 +882,8 @@ class DataViewer:
         self._flat_chips: dict = {}
         self.view_set: list = []        # the channels shown (2+: a composite)
         self._chips: dict = {}
+        self.denoise_level = 'off'      # PROCESS: enhance.DENOISE_LEVELS
+        self.fuse_on = False            # PROCESS: darkfield + brightfield fused (BF+DF)
         # PROCESS: which products are made (all by default; the stitched
         # pictures always, the others are made from them).
         self.out_stitched = True        # 1_stitched_flattened kept
@@ -1241,6 +1244,14 @@ class DataViewer:
                                 lambda b: self._even(b.state == 'down'),
                                 state='down' if self.even_on else 'normal')
         box.add_widget(self.even_btn)
+        self.denoise_spinner = _spinner(enhance.DENOISE_NAMES, self.denoise_level,
+                                        self._denoise)
+        box.add_widget(_row(_label('Denoise', height=28, size_hint_x=None, width=dp(62)),
+                            self.denoise_spinner))
+        self.fuse_btn = _toggle('Darkfield + brightfield fused (adds BF+DF)',
+                                lambda b: self._fuse(b.state == 'down'),
+                                state='down' if self.fuse_on else 'normal')
+        box.add_widget(self.fuse_btn)
 
         self._section(box, 'Files made (raw data never changed)')
         self.out_stitch_btn = _toggle('1  Stitched picture per well and timepoint',
@@ -2266,6 +2277,20 @@ class DataViewer:
         if self.mode == 'preview':
             self.request(keep_view=True)
 
+    def _denoise(self, text):
+        """Each well's noise measured on its first picture and taken out of
+        every picture of it (enhance.Denoiser); 'off' leaves it."""
+        self.denoise_level = text if text in enhance.DENOISE_LEVELS else 'off'
+        if self.mode == 'preview':
+            self.request(keep_view=True)
+
+    def _fuse(self, on: bool):
+        """Darkfield's detail fused into brightfield (or phase contrast) as one
+        more channel, BF+DF; composites take it instead of the two."""
+        self.fuse_on = on
+        if self.mode == 'preview':
+            self.request(keep_view=True)
+
     def _ref_picked(self, text):
         """The reference channel chosen: the wells are placed again by it."""
         self.stitch_ref = 'auto' if text in ('', REF_AUTO) else text
@@ -2431,6 +2456,8 @@ class DataViewer:
         if self.mode == 'preview':
             kept = sel.keep_colours(names)
             colours = [c for c in kept if c in self.view_set] or kept or [self.colour]
+            if self.fuse_on and enhance.fuse_base(colours):
+                colours = list(colours) + [enhance.FUSED]
             wells = tuple(self._process_groups())
         z = int(self.z)
         if self.max_proj and self.n_z > 1:
@@ -2442,7 +2469,8 @@ class DataViewer:
                'shading': self.shading, 'run': self.run_label, 'pic': pic, 'plevel': 0,
                'sel': sel, 'anchor': anchor, 'wells': wells, 'shade': self.shade_on,
                'even': self.even_on, 'petals': self.petals_on,
-               'flatten': self._flatten_spec(), 'ref': self.stitch_ref}
+               'flatten': self._flatten_spec(), 'denoise': self.denoise_level,
+               'fuse': self.fuse_on, 'ref': self.stitch_ref}
         if pic is not None:
             lvl = pic.auto_level(VIEW_SIDE) if self.level == 'auto' else int(self.level)
             while max(pic.shape) // (2 ** lvl) > SHOW_SIDE:
@@ -2464,7 +2492,8 @@ class DataViewer:
             out = (sel.key()[:2], sel.key()[3], prm.get('shade'), prm.get('wells'),
                    prm.get('even'), prm.get('petals'),
                    (flat['model'], flat['strength'], colour in flat['colours'])
-                   if flat else None)
+                   if flat else None, prm.get('denoise'), prm.get('fuse'),
+                   tuple(prm.get('colours') or ()))
         return (prm['mode'], prm['group'], prm['site'] if prm['mode'] == 'image' else '',
                 '', colour, prm['t'], prm['z'],
                 prm['level'], prm['method'] if prm['mode'] == 'well' else '', prm['shading'],
@@ -2539,6 +2568,12 @@ class DataViewer:
                                exclude=(prm.get('sel') or dv.Selection()).tiles_of(prm['group']),
                                anchor=prm.get('anchor'), ref=prm.get('ref'))
             got = (m, m.image)
+        elif mode == 'preview' and colour == enhance.FUSED:
+            # (made from the previews of its two, as process_planes makes it)
+            base = enhance.fuse_base(prm['colours'])
+            m, b_img = self._make(prm, base)
+            _m, d_img = self._make(prm, 'DF')
+            got = (m, enhance.fuse(b_img, d_img))
         elif mode == 'preview':
             # As process_run makes it: the run's flat field of this colour
             # divided out of every tile, then stitched as one picture.
@@ -2566,6 +2601,13 @@ class DataViewer:
                 if ev is not None:
                     img = ev.apply(img)
                     m.how += '; ' + words
+                else:
+                    self.say_job(f'Preview: {colour} {words}')
+            if prm.get('denoise') not in (None, 'off'):
+                dz, words = enhance.denoiser(img, prm['denoise'])
+                if dz is not None:
+                    img = dz.apply(img)
+                    m.how += '; ' + dz.words
                 else:
                     self.say_job(f'Preview: {colour} {words}')
             got = (m, img)
@@ -2737,7 +2779,7 @@ class DataViewer:
         return dv.composite({c: a for c, a in raw.items() if a.ndim == 2}, self.ranges, tints)
 
     def _what(self, prm: dict) -> str:
-        cols = '+'.join(prm['colours']) if prm['colours'] else ''
+        cols = ' + '.join(prm['colours']) if prm['colours'] else ''
         if prm['mode'] == 'product':
             pic = prm.get('pic')
             tz = ''
@@ -3209,6 +3251,7 @@ class DataViewer:
         shade = self.shade_on
         even, petals = self.even_on, self.petals_on
         flatten = self._flatten_spec()
+        denoise, fuse = self.denoise_level, self.fuse_on
         ref = self.stitch_ref
         ranges = {c: v for c, v in self.ranges.items() if c in channels}
         many = len(channels) > 1
@@ -3226,7 +3269,8 @@ class DataViewer:
                                         status_cb=self.say_job, cancel=cancel,
                                         groups=groups, run=label, carry_on=carry,
                                         ref=ref, ranges=ranges, even=even, petals=petals,
-                                        flatten=flatten, **outputs)
+                                        flatten=flatten, denoise=denoise, fuse=fuse,
+                                        **outputs)
                 self._last_out = folder
                 doc = dv.processed_info(folder) or {}
                 left = [f'{c}: {w}' for c, w in (doc.get('gains') or {}).items()
@@ -3313,6 +3357,7 @@ class DataViewer:
         shade = self.shade_on
         even, petals = self.even_on, self.petals_on
         flatten = self._flatten_spec()
+        denoise, fuse = self.denoise_level, self.fuse_on
         ref = self.stitch_ref
         # (the video shows the channels shown above the picture)
         channels = [c for c in channels if c in self.view_set] or channels
@@ -3328,7 +3373,8 @@ class DataViewer:
                 done = dv.make_videos(cat, dest, wells, fmt, fps, channels=channels,
                                       shading=shade, selection=sel, ranges=ranges, z=z,
                                       status_cb=self.say_job, cancel=cancel, ref=ref,
-                                      even=even, petals=petals, flatten=flatten)
+                                      even=even, petals=petals, flatten=flatten,
+                                      denoise=denoise, fuse=fuse)
                 self._last_out = os.path.join(dest, dv.VIDEO_DIR)
                 if not done:
                     return 'No video was made'

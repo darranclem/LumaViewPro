@@ -140,6 +140,21 @@ def is_transmitted(name: str | None, tint=None) -> bool:
     return len(rgb) == 3 and rgb[0] == rgb[1] == rgb[2]
 
 
+# The darkfield + brightfield picture (enhance.fuse): a channel of its own.
+FUSED = 'BF+DF'
+
+
+def fused_parts(names) -> set:
+    """The channels a fused darkfield + brightfield picture among ``names``
+    stands for (brightfield, else phase contrast, and darkfield): left out of
+    composites, which take the fused picture instead. Empty without one."""
+    names = list(names)
+    if FUSED not in names:
+        return set()
+    base = 'BF' if 'BF' in names else 'PC' if 'PC' in names else None
+    return {n for n in (base, 'DF') if n is not None}
+
+
 def composite_weights(names, tints: dict | None = None,
                       transmitted_share: float = TRANSMITTED_SHARE) -> dict:
     """How much of each channel a composite adds, so that it can NEVER
@@ -156,6 +171,9 @@ def composite_weights(names, tints: dict | None = None,
     are scaled down together until no colour sums over 1. ``tints``:
     {name: (r, g, b)} for names whose colour is given (else ``rgb_of``)."""
     names = [n for n in names]
+    # (a fused darkfield + brightfield picture stands for its two: they add 0)
+    left_out = fused_parts(names)
+    names = [n for n in names if n not in left_out]
     tint = {n: tuple((tints or {}).get(n) or rgb_of(n)) for n in names}
     grey = [n for n in names if is_transmitted(n, tint[n])]
     fluo = [n for n in names if n not in grey]
@@ -166,6 +184,7 @@ def composite_weights(names, tints: dict | None = None,
     load = max([sum(tint[n][c] * w[n] for n in names) for c in range(3)] or [0.0])
     if load > 1.0:
         w = {n: v / load for n, v in w.items()}
+    w.update({n: 0.0 for n in left_out})
     return w
 
 

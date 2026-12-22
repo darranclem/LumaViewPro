@@ -3295,7 +3295,8 @@ def well_evening(cat: Catalogue, group: str, colour: str, selection: Selection |
 def process_planes(cat: Catalogue, group: str, t: int, channels, gains: dict | None = None,
                    selection: Selection | None = None, *, level: int | None = 0,
                    max_pixels: float = FILE_PIXELS, z='all', anchor_t: int | None = None,
-                   cancel=None, status_cb=None, ref=None, evening: dict | None = None):
+                   cancel=None, status_cb=None, ref=None, evening: dict | None = None,
+                   denoise: dict | None = None, fuse: bool = False):
     """One well at one timepoint as the processing makes it: each colour's
     flat field (``gains``: {colour: map, ``tile_fix`` or None}) divided out
     of every kept tile, then the tiles stitched as one picture (placed by the overlaps at
@@ -3306,7 +3307,13 @@ def process_planes(cat: Catalogue, group: str, t: int, channels, gains: dict | N
     0), 'um_per_px', 'how': {colour: words}, 'tiles': sites used,
     'geometry': a Mosaic}``, or None when no colour has all its tiles.
     ``evening``: {colour: ``Evening``}: the well of that colour evened out
-    afterwards (``well_evening``), every plane the same way."""
+    afterwards (``well_evening``), every plane the same way. ``denoise``:
+    {'level': a name of ``enhance.DENOISE_LEVELS``} and what this call adds
+    to it, ``by`` {(well, colour): Denoiser or None} and ``words``: each
+    colour's noise measured on its first picture of the well (pass the same
+    dict for every timepoint: measured once, used for all) and taken out
+    after the evening out. ``fuse``: with darkfield and brightfield (or phase
+    contrast), the fused picture as one more colour, ``enhance.FUSED``."""
     sel = selection if selection is not None else Selection()
     gone = sel.tiles_of(group)
     ps = [p for p in cat.groups[group].positions.values() if p.site not in gone]
@@ -3332,16 +3339,43 @@ def process_planes(cat: Catalogue, group: str, t: int, channels, gains: dict | N
             ev = (evening or {}).get(c)
             if ev is not None:
                 img = ev.apply(img)
+            dz = _denoiser_of(denoise, group, c, img)
+            if dz is not None:
+                img = dz.apply(img)
             planes[(k, c)] = img
             um = m.um_per_px
             geometry = geometry or m
             if k == len(zlist) // 2:
-                hows[c] = m.how + (f'; {ev.words}' if ev is not None else '')
+                hows[c] = (m.how + (f'; {ev.words}' if ev is not None else '')
+                           + (f'; {dz.words}' if dz is not None else ''))
     hh = min(v.shape[0] for v in planes.values())
     ww = min(v.shape[1] for v in planes.values())
     planes = {k: v[:hh, :ww] for k, v in planes.items()}
+    if fuse:
+        import enhance
+        base = enhance.fuse_base(have)
+        if base is not None:
+            for k in range(len(zlist)):
+                planes[(k, enhance.FUSED)] = enhance.fuse(planes[(k, base)], planes[(k, 'DF')])
+            have = list(have) + [enhance.FUSED]
+            hows[enhance.FUSED] = f'{base} with the darkfield detail (enhance.fuse)'
     return {'planes': planes, 'colours': have, 'z': zlist, 'um_per_px': um, 'how': hows,
             'tiles': [p.site for p in ps], 'geometry': geometry}
+
+
+def _denoiser_of(denoise: dict | None, group: str, colour: str, img):
+    """The Denoiser of a well's colour (``process_planes``' ``denoise``):
+    measured on ``img`` the first time, then the same; None when off."""
+    if not denoise or denoise.get('level') in (None, '', 'off'):
+        return None
+    by = denoise.setdefault('by', {})
+    key = (group, colour)
+    if key not in by:
+        import enhance
+        d, words = enhance.denoiser(img, denoise['level'])
+        by[key] = d
+        denoise.setdefault('words', {})[f'{group}/{colour}'] = d.words if d else words
+    return by[key]
 
 
 def _write_json(path: str, doc: dict) -> None:
@@ -3595,6 +3629,8 @@ def _assemble_composite(folder: str, cat: Catalogue, g: str, lapses: list[dict],
     from the well's one-colour time-lapses (two or more; None otherwise):
     the colours SEPARATE in one hyperstack, each with its LUT, so Fiji can
     still change them."""
+    left_out = well_file.fused_parts([r['colour'] for r in lapses])
+    lapses = [r for r in lapses if r['colour'] not in left_out]
     if len(lapses) < 2:
         return None
     gname = _clean(cat.groups[g].name)
@@ -3640,7 +3676,7 @@ def process_run(cat: Catalogue, dest_root: str | None = None, channels=None, sha
                 ranges: dict | None = None, tints: dict | None = None,
                 timelapses: bool = True, composite_timelapses: bool = True,
                 stitched: bool = True, even: bool = True, petals: bool = True,
-                flatten=None) -> str:
+                flatten=None, denoise: str = 'off', fuse: bool = False) -> str:
     """Every kept well of a run at every kept timepoint, shading-corrected
     and stitched as one picture, in a NEW folder inside the run's own folder,
     ``<run>/processed_<YYYYmmdd_HHMM>`` (owner's wish, 2026-12-22;
@@ -3734,13 +3770,14 @@ def process_run(cat: Catalogue, dest_root: str | None = None, channels=None, sha
                 'composite': composite, 'timelapse_channels': timelapses,
                 'timelapse_composite': composite_timelapses,
                 'keep_stitched': stitched, 'even_out': bool(even),
-                'darkfield_petals': bool(petals), 'field_flatten': flat_spec}
+                'darkfield_petals': bool(petals), 'field_flatten': flat_spec,
+                'denoise': str(denoise or 'off'), 'fused_bf_df': bool(fuse)}
     # (folders made before these were switches had them on)
     defaults = {'stitch_reference': 'auto', 'composite': False,
                 'timelapse_channels': True,
                 'timelapse_composite': len(channels) > 1,
                 'keep_stitched': True, 'even_out': False, 'darkfield_petals': False,
-                'field_flatten': None}
+                'field_flatten': None, 'denoise': 'off', 'fused_bf_df': False}
     ranges_view = dict(ranges or {})        # (``ranges`` is the file's below)
     sources = _sources(cat)
     if carry_on:
@@ -3761,6 +3798,7 @@ def process_run(cat: Catalogue, dest_root: str | None = None, channels=None, sha
         doc.setdefault('composite_ranges', {})
         doc.setdefault('petals', {})
         doc.setdefault('evened', {})
+        doc.setdefault('denoised', {})
     else:
         place = processed_place(cat, dest_root)
         if place is not None and place != _norm(dest_root):
@@ -3789,7 +3827,7 @@ def process_run(cat: Catalogue, dest_root: str | None = None, channels=None, sha
                    folders={'stitched': STITCHED_DIR, 'composite_slices': SLICES_DIR,
                             'timelapse_per_channel': TIMELAPSE_DIR,
                             'composite_timelapse': COMPOSITE_DIR},
-                   gains={}, petals={}, evened={}, files=[], composites=[],
+                   gains={}, petals={}, evened={}, denoised={}, files=[], composites=[],
                    timelapses=[], composite_timelapses=[], composite_ranges={})
     os.makedirs(folder, exist_ok=True)
     side = os.path.join(folder, PROCESSED_FILE)
@@ -3870,6 +3908,8 @@ def process_run(cat: Catalogue, dest_root: str | None = None, channels=None, sha
                          flat_spec if flat_spec and c in flat_spec['colours'] else None)
              for c in channels}
     evens: dict = {}
+    # (each well's noise measured on its first picture, used for all)
+    dn_state: dict = {'level': settings['denoise']}
 
     def evening_of(g, t0):
         """{colour: Evening} of a well: measured at its first kept timepoint
@@ -3929,7 +3969,9 @@ def process_run(cat: Catalogue, dest_root: str | None = None, channels=None, sha
         guard(path)
         got = process_planes(cat, g, t, channels, fixes, sel, level=level,
                              max_pixels=max_pixels, anchor_t=t0, cancel=cancel,
-                             ref=reference, evening=evening_of(g, t0))
+                             ref=reference, evening=evening_of(g, t0),
+                             denoise=dn_state, fuse=fuse)
+        doc['denoised'].update(dn_state.get('words', {}))
         if got is None:
             if status_cb is not None:
                 status_cb(f'{cat.groups[g].name} t{int(t) + 1}: not all tiles were taken; '
@@ -4089,7 +4131,8 @@ def make_videos(cat: Catalogue, dest: str, wells, fmt: str = 'mp4', fps: float =
                 channels=None, shading: bool = True, selection: Selection | None = None,
                 ranges: dict | None = None, tints: dict | None = None, z=None,
                 size='1080p', status_cb=None, cancel=None, ref=None, even: bool = True,
-                petals: bool = True, flatten=None) -> list[dict]:
+                petals: bool = True, flatten=None, denoise: str = 'off',
+                fuse: bool = False) -> list[dict]:
     """One video per well in ``<dest>/videos/<well>_<fps>fps.<ext>``: the kept
     timepoints, the kept channels as a composite with fixed brightness
     (``ranges``; a colour without one: from the first frame), fitted to
@@ -4112,6 +4155,9 @@ def make_videos(cat: Catalogue, dest: str, wells, fmt: str = 'mp4', fps: float =
     done_doc = processed_info(dest, cat, run_of_groups(cat, wells))
     gains: dict = {}
     evens: dict = {}
+    dn_state: dict = {'level': denoise or 'off'}
+    # (a processed folder made with the fused picture holds it as a colour)
+    read_ch = list(channels) + ([well_file.FUSED] if fuse else [])
 
     def evening_of(g, t0):
         if not even:
@@ -4133,7 +4179,7 @@ def make_videos(cat: Catalogue, dest: str, wells, fmt: str = 'mp4', fps: float =
 
         def frames(g=g, name=name, ts=ts, fixed=fixed, ready=ready):
             if ready:
-                source = processed_frames(dest, g, channels, ts, z, cancel=cancel)
+                source = processed_frames(dest, g, read_ch, ts, z, cancel=cancel)
             else:
                 source = _stitched_frames(g, ts)
             target = None
@@ -4162,7 +4208,8 @@ def make_videos(cat: Catalogue, dest: str, wells, fmt: str = 'mp4', fps: float =
                                      level=lvl, max_pixels=float(VIDEO_SIDE) ** 2,
                                      z='mid' if z is None else z, anchor_t=ts[0],
                                      cancel=cancel, ref=ref,
-                                     evening=evening_of(g, ts[0]))
+                                     evening=evening_of(g, ts[0]),
+                                     denoise=dn_state, fuse=fuse)
                 if got is None:
                     continue
                 mid = len(got['z']) // 2
@@ -4178,7 +4225,7 @@ def make_videos(cat: Catalogue, dest: str, wells, fmt: str = 'mp4', fps: float =
             if status_cb is not None:
                 status_cb(f'Time-lapse TIFF of {name} ({n + 1} of {len(wells)})...')
             if ready:
-                source = _processed_well_frames(dest, done_doc, g, channels, ts, cancel)
+                source = _processed_well_frames(dest, done_doc, g, read_ch, ts, cancel)
                 times = [f.get('time_s') for f in sorted(
                     (f for f in done_doc['files'] if f.get('well') == g
                      and not f.get('removed')
@@ -4200,7 +4247,8 @@ def make_videos(cat: Catalogue, dest: str, wells, fmt: str = 'mp4', fps: float =
                                              max_pixels=float(HYPERSTACK_SIDE) ** 2,
                                              z='all' if z is None else z, anchor_t=ts[0],
                                              cancel=cancel, ref=ref,
-                                             evening=evening_of(g, ts[0]))
+                                             evening=evening_of(g, ts[0]),
+                                             denoise=dn_state, fuse=fuse)
                         if got is None:
                             continue
                         got_um.append(got['um_per_px'])
