@@ -652,3 +652,38 @@ def test_what_is_made_shows_what_was_acquired(tmp_path):
     assert np.corrcoef(flipped.ravel(), b[mid].ravel())[0, 1] > 0.95
     assert np.corrcoef(a[mid].ravel(), b[mid].ravel())[0, 1] < 0.9
     assert snapshot(folder) == before
+
+
+def test_round_wells_get_no_field_pattern_of_petals(tmp_path, monkeypatch):
+    """The 18 Dec run, processed on 22 Dec 2026: with the petals taken out
+    around each well, the processing ALSO subtracted the one pattern per
+    field from every darkfield tile, which left two arcs back to back in
+    the stitched darkfield. Round wells: only the petals around the well
+    (measured on each stitched picture); the field pattern is not even
+    measured."""
+    folder = make_run(tmp_path / 'data' / 'protocol_20261222_120000', 'position',
+                      timepoints=1, planes=1, channels=('BF', 'DF'))
+    cat = dv.open_folder(folder)
+    monkeypatch.setattr(dv, 'wells_are_round', lambda cat, groups=None: True)
+
+    def never(*a, **k):
+        raise AssertionError('the field pattern of petals was measured for round wells')
+    monkeypatch.setattr(dv, 'process_petals', never)
+    seen = []
+    real = dv.process_planes
+
+    def planes(*a, **k):
+        seen.append(k.get('petals'))
+        return real(*a, **k)
+    monkeypatch.setattr(dv, 'process_planes', planes)
+    out = dv.process_run(cat, str(tmp_path / 'out'), petals=True)
+    doc = read_doc(out)
+    assert 'around each round well' in doc['petals']['DF']
+    assert not os.path.exists(os.path.join(out, 'shading', 'petals_DF.npy'))
+    assert seen and all(seen)                   # asked of every stitched picture
+    # (the videos' route: it would raise if it measured the field pattern)
+    dv.run_fixes(cat, ['DF'], shading=False, petals=True)
+    # Without round wells the field pattern is used as before.
+    monkeypatch.setattr(dv, 'wells_are_round', lambda cat, groups=None: False)
+    with pytest.raises(AssertionError, match='field pattern'):
+        dv.process_run(cat, str(tmp_path / 'out2'), petals=True)

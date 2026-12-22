@@ -3938,7 +3938,17 @@ def process_run(cat: Catalogue, dest_root: str | None = None, channels=None, sha
     # The flat fields: measured once, the same for every timepoint.
     gains: dict = {}
     pets: dict = {}
-    if petals:
+    # Round wells: the petals are around each well and taken out of every
+    # stitched picture from their repetition (``process_planes(petals=)``).
+    # The one pattern per field is for what has no round well; applied to
+    # wells as well it left two arcs back to back (owner, 2026-12-22).
+    round_wells = bool(petals) and wells_are_round(cat, groups)
+    if round_wells:
+        for c in channels:
+            if is_darkfield(c):
+                doc['petals'][c] = ('around each round well, from their repetition, on '
+                                    'every picture (even_out.well_petals)')
+    if petals and not round_wells:
         import even_out
         for c in channels:
             if not is_darkfield(c):
