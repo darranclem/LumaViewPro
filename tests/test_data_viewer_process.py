@@ -714,3 +714,30 @@ def test_a_flattened_tile_is_told_where_its_hot_spot_must_be(tmp_path, monkeypat
     # Where it must be: beside the well's centre, a little toward the field's middle.
     x, y = even_out.spot_place((0.0, 50.0), (100, 200))
     assert 0 < x < 20 and y == 50.0
+
+
+def test_a_field_flattened_by_quark_keeps_its_level(monkeypatch):
+    """Quark flattens each field against a level of its own choosing: two
+    tiles of one well came out 23 % apart (E11, 18 Dec 2026), and a tile's
+    level could change between timepoints. The flattened field is scaled to
+    the lit part's median the raw field has."""
+    rng = np.random.default_rng(3)
+    raw = rng.normal(2400, 30, (300, 300)).clip(0, 4095).astype(np.uint16)
+    raw[:, :40] = 200                                   # a well's dark wall
+    monkeypatch.setattr(dv.quark_stitch, 'flatten_field',
+                        lambda img, model, strength, fit_range=False:
+                        ((img.astype(np.float32) * 0.62).astype(np.uint16), {}))
+    out = dv._flatten(raw, 'auto', 1.0)
+    assert out.dtype == raw.dtype
+    lit = raw > 1200
+    assert np.median(out[lit]) == pytest.approx(np.median(raw[lit]), rel=0.003)
+    # A field too dark to measure is given back as it is.
+
+    def refuse(*a, **k):
+        raise ValueError('too dark')
+    monkeypatch.setattr(dv.quark_stitch, 'flatten_field', refuse)
+    assert dv._flatten(raw, 'auto', 1.0) is raw
+    # The gradient sweep is part of the processing only when asked for.
+    import inspect
+    for fn in (dv.process_run, dv.make_videos, dv.process_planes):
+        assert inspect.signature(fn).parameters['sweep'].default is False

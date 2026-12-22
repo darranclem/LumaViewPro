@@ -882,6 +882,9 @@ class DataViewer:
         # default for brightfield and phase (2026-12-22: it removes each
         # tile's meniscus hot spot, which stitched showed as a double centre)
         self.flatten_on = True
+        # PROCESS: the stitched picture swept for a gradient of the light,
+        # where that applies (tile_sweep: decided from the picture)
+        self.sweep_on = True
         self.flatten_model = 'auto'
         self.flatten_strength = 1.0
         self.flatten_set: set = set()
@@ -1253,6 +1256,10 @@ class DataViewer:
                                   state='down' if self.petals_on else 'normal')
         box.add_widget(self.petals_btn)
         self._section(box, 'After stitching')
+        self.sweep_btn = _toggle('Sweep gradients (automatic, where it applies)',
+                                 lambda b: self._sweep(b.state == 'down'),
+                                 state='down' if self.sweep_on else 'normal')
+        box.add_widget(self.sweep_btn)
         self.even_btn = _toggle('Even out each well (meniscus, hot spots)',
                                 lambda b: self._even(b.state == 'down'),
                                 state='down' if self.even_on else 'normal')
@@ -2283,6 +2290,13 @@ class DataViewer:
         if self.mode == 'preview':
             self.request(keep_view=True)
 
+    def _sweep(self, on: bool):
+        """Transmitted-light and darkfield colours: the stitched picture
+        swept for a gradient of the light, decided from its background."""
+        self.sweep_on = on
+        if self.mode == 'preview':
+            self.request(keep_view=True)
+
     def _petals(self, on: bool):
         """Darkfield colours: the ring light's petal pattern subtracted from
         every tile (instead of a flat field)."""
@@ -2487,7 +2501,7 @@ class DataViewer:
                'z': z, 'level': self.level, 'method': self.method,
                'shading': self.shading, 'run': self.run_label, 'pic': pic, 'plevel': 0,
                'sel': sel, 'anchor': anchor, 'wells': wells, 'shade': self.shade_on,
-               'even': self.even_on, 'petals': self.petals_on,
+               'even': self.even_on, 'petals': self.petals_on, 'sweep': self.sweep_on,
                'flatten': self._flatten_spec(), 'denoise': self.denoise_level,
                'fuse': self.fuse_on, 'ref': self.stitch_ref}
         if pic is not None:
@@ -2509,7 +2523,7 @@ class DataViewer:
             # (one flat field for the run: it depends on all that is rejected)
             flat = prm.get('flatten')
             out = (sel.key()[:2], sel.key()[3], prm.get('shade'), prm.get('wells'),
-                   prm.get('even'), prm.get('petals'),
+                   prm.get('even'), prm.get('petals'), prm.get('sweep'),
                    (flat['model'], flat['strength'], colour in flat['colours'])
                    if flat else None, prm.get('denoise'), prm.get('fuse'),
                    tuple(prm.get('colours') or ()))
@@ -2625,6 +2639,12 @@ class DataViewer:
                     m.how += '; ' + rim.words
                     if rim.excess is None:
                         self.say_job(f'Preview: {colour} {rim.words}')
+            if prm.get('sweep'):
+                import tile_sweep
+                if tile_sweep.mode_of(colour) is not None:
+                    sw = tile_sweep.gradient(img, tile_sweep.mode_of(colour))
+                    img = sw.apply(img)
+                    m.how += '; ' + sw.words
             if prm.get('even') and dv.even_mode(colour) is not None:
                 anchor_t = (prm.get('anchor') or (None,))[0]
                 ev, words = dv.well_evening(cat, prm['group'], colour, sel, anchor_t, fix,
@@ -3331,6 +3351,7 @@ class DataViewer:
         run = dv.run_of_groups(cat, groups, label)
         shade = self.shade_on
         even, petals = self.even_on, self.petals_on
+        sweep = self.sweep_on
         flatten = self._flatten_spec()
         denoise, fuse = self.denoise_level, self.fuse_on
         ref = self.stitch_ref
@@ -3350,6 +3371,7 @@ class DataViewer:
                                         status_cb=self.say_job, cancel=cancel,
                                         groups=groups, run=label, carry_on=carry,
                                         ref=ref, ranges=ranges, even=even, petals=petals,
+                                        sweep=sweep,
                                         flatten=flatten, denoise=denoise, fuse=fuse,
                                         **outputs)
                 self._last_out = folder
@@ -3437,6 +3459,7 @@ class DataViewer:
         z = int(self.z) if self.n_z > 1 else None
         shade = self.shade_on
         even, petals = self.even_on, self.petals_on
+        sweep = self.sweep_on
         flatten = self._flatten_spec()
         denoise, fuse = self.denoise_level, self.fuse_on
         ref = self.stitch_ref
@@ -3457,6 +3480,7 @@ class DataViewer:
                                       shading=shade, selection=sel, ranges=ranges, z=z,
                                       status_cb=self.say_job, cancel=cancel, ref=ref,
                                       even=even, petals=petals, flatten=flatten,
+                                      sweep=sweep,
                                       denoise=denoise, fuse=fuse, gamma=gamma,
                                       turned=turned)
                 self._last_out = os.path.join(dest, dv.VIDEO_DIR)

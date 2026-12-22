@@ -250,3 +250,29 @@ def test_the_fine_structure_is_kept_out_to_the_mosaics_outer_edges(picture):
         hp = band - np.mean(band)
         ht = truth - np.mean(truth)
         assert float(np.corrcoef(hp.ravel(), ht.ravel())[0, 1]) > 0.97
+
+
+def test_tiles_flattened_on_their_own_differ_by_one_factor_each_not_by_slopes(picture):
+    """Well E11 of the run of 18 Dec 2026: Quark had flattened each of its
+    two tiles against a level of its own (23 % apart). The step was taken
+    for a tilt every tile shares, and showed as a broad gradient across the
+    well. Flattened tiles: one factor per tile from the overlaps."""
+    tiles, xy = cut(picture, rows=1, cols=2, gains=[1.0, 1.0 / 1.23])
+    truth = picture[16:16 + TH, 16:16 + STEP + TW]
+    # As raw tiles: the step becomes a slope across each tile.
+    sloped, _ = seamless.stitch(tiles, xy, do_register=False)
+    # As flattened tiles: one factor each.
+    model = seamless.solve(tiles, xy, do_register=False, flat_tiles=True)
+    assert model.levelled and model.order == 0 and model.coeffs.shape == (2, 1)
+    assert np.exp(model.coeffs[1, 0] - model.coeffs[0, 0]) == pytest.approx(1.23, rel=0.02)
+    img = seamless.blend(tiles, model).astype(np.float32)
+
+    def trend(a):       # how the picture's ratio to the truth runs from left to right
+        r = a[20:-20, 20:-20] / truth[20:-20, 20:-20]
+        cols = r.mean(axis=0)
+        return float(cols[-60:].mean() / cols[:60].mean() - 1.0)
+    assert abs(trend(img)) < 0.01
+    assert abs(trend(sloped.astype(np.float32))) > 0.04      # what it was
+    # Raw tiles are levelled as before (slopes and the shared pattern).
+    raw = seamless.solve(tiles, xy, do_register=False)
+    assert raw.order == seamless.SHARED_ORDER

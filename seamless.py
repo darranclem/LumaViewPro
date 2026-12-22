@@ -367,7 +367,7 @@ def _solve_pairs(I, J, Bi, Bj, D, W, n, reg):
 
 def level(tiles, xy, order: int = ORDER, floor: float | None = None,
           top: float | None = None, ridge: float = 0.02,
-          shared_order: int = SHARED_ORDER):
+          shared_order: int = SHARED_ORDER, constants_only: bool = False):
     """The corrections from all overlaps at once: first the pattern every
     tile shares (lens, lamp: a polynomial of ``shared_order``), then each
     tile's OWN smooth correction on what is left. Returns (coeffs (n, terms
@@ -376,7 +376,17 @@ def level(tiles, xy, order: int = ORDER, floor: float | None = None,
 
     ``floor``: block means under it are not compared (noise; default: from
     the darkest overlap blocks); ``top``: the camera's top (saturated pixels
-    are left out)."""
+    are left out).
+
+    ``constants_only``: the tiles were each flattened on their own already
+    (every field's illumination divided out, each against its own level):
+    what is left between them is ONE factor per tile, solved from all
+    overlaps at once; no shared pattern and no slopes are looked for. (A
+    step between two flattened tiles, 23 % in well E11 of the run of 18 Dec
+    2026, was otherwise explained as a tilt every tile shares, and showed
+    as a broad gradient across the well.)"""
+    if constants_only:
+        order, shared_order, ridge = 0, 0, 1e-4
     shape = tiles[0].shape
     n = len(tiles)
     if top is None:
@@ -428,7 +438,7 @@ def level(tiles, xy, order: int = ORDER, floor: float | None = None,
     # as it was solved.
     xy = np.asarray(xy, float)
     h, w = shape
-    if n >= 3:
+    if n >= 3 and not constants_only:
         G = np.column_stack([np.ones(n), xy[:, 0], xy[:, 1]])
         if np.linalg.matrix_rank(G) == 3:
             plane = np.linalg.lstsq(G, c[:, 0], rcond=None)[0]
@@ -694,10 +704,12 @@ def _rms_left(tiles, model: Model) -> float | None:
 
 def solve(tiles, xy, do_register: bool = True, do_level: bool = True,
           order: int = ORDER, register_on=None, do_fine: bool = True,
-          cancel=None) -> Model:
+          cancel=None, flat_tiles: bool = False) -> Model:
     """The model for ``tiles`` (2-D arrays of one shape) at ``xy`` (top-left
     px from the stage). ``register_on``: other colours of the same tiles
-    (a list of tile lists) to match the positions on as well."""
+    (a list of tile lists) to match the positions on as well.
+    ``flat_tiles``: each tile was flattened on its own already: one factor
+    per tile is all that is solved (``level(constants_only=True)``)."""
     xy = np.asarray(xy, np.float64)
     model = Model(shape=tuple(tiles[0].shape), xy=xy.copy(), order=order)
     model.pairs = len(_overlaps(xy, model.shape))
@@ -712,13 +724,17 @@ def solve(tiles, xy, do_register: bool = True, do_level: bool = True,
             model.notes.append('no overlap could be matched: placed by the '
                                'stage')
     if do_level:
-        c, shared, before, after = level(tiles, model.xy, order=order)
+        c, shared, before, after = level(tiles, model.xy, order=order,
+                                         constants_only=flat_tiles)
         if c is None:
             model.notes.append('the overlaps are too dark or saturated to '
                                'compare: brightness not levelled')
         else:
             model.coeffs, model.shared = c, shared
-            model.order = max(order, SHARED_ORDER)
+            model.order = 0 if flat_tiles else max(order, SHARED_ORDER)
+            if flat_tiles:
+                model.notes.append('flattened tiles: one factor per tile from the '
+                                   'overlaps')
             model.before, model.residual = before, after
             model.levelled = True
             if do_fine:

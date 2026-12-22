@@ -1653,11 +1653,31 @@ _FLATTEN_LOCK = threading.Lock()
 
 
 def _flatten(img: np.ndarray, model=None, strength: float = 1.0) -> np.ndarray:
+    """A field flattened from itself by Quark, KEEPING ITS LEVEL: Quark
+    flattens each field against a level of its own choosing (two tiles of
+    one well came out 23 % apart, and a tile's level could change from one
+    timepoint to the next), so the result is scaled to have the lit part's
+    median the raw field has. Brightness then still means what was taken."""
     try:
         with _FLATTEN_LOCK:         # (tiles are read several at a time)
-            return quark_stitch.flatten_field(img, model, strength, fit_range=False)[0]
+            out = quark_stitch.flatten_field(img, model, strength, fit_range=False)[0]
     except ValueError:
         return img                  # too dark to measure: as it is
+    a = np.asarray(img)
+    if out is img or a.ndim != 2 or out.shape != a.shape:
+        return out
+    step = max(int(max(a.shape) // 512), 1)
+    ra, fa = a[::step, ::step].astype(np.float32), np.asarray(out)[::step, ::step].astype(np.float32)
+    lit = ra > 0.5 * float(np.median(ra))
+    if int(lit.sum()) < 100:
+        return out
+    was, now = float(np.median(ra[lit])), float(np.median(fa[lit]))
+    if not (was > 0 and now > 0) or abs(was / now - 1.0) < 0.002:
+        return out
+    scaled = np.asarray(out, dtype=np.float32) * (was / now)
+    if np.issubdtype(np.asarray(out).dtype, np.integer):
+        scaled = np.clip(np.rint(scaled), 0, np.iinfo(np.asarray(out).dtype).max)
+    return scaled.astype(np.asarray(out).dtype)
 
 
 def spot_hint(cat: 'Catalogue', p: 'Position', shape):
@@ -2099,7 +2119,10 @@ def _seamless_mosaic(cat: Catalogue, well: str, positions, colour, t, z, level, 
     if len(tiles) < 2:
         return None
     stop = (lambda: bool(cancel.is_set())) if hasattr(cancel, 'is_set') else cancel
-    model = seamless.solve(tiles, pos[keep], do_register=False, cancel=stop)
+    # (tiles each flattened on their own differ by one factor each, not by
+    # slopes: ``seamless.level(constants_only=)``)
+    model = seamless.solve(tiles, pos[keep], do_register=False, cancel=stop,
+                           flat_tiles=bool(getattr(shade_fn, 'wants_spot', False)))
     model.matched, model.pairs = matched, pairs
     _check(cancel)
     img = seamless.blend(tiles, model, cancel=stop)
@@ -3421,7 +3444,8 @@ def process_planes(cat: Catalogue, group: str, t: int, channels, gains: dict | N
                    selection: Selection | None = None, *, level: int | None = 0,
                    max_pixels: float = FILE_PIXELS, z='all', anchor_t: int | None = None,
                    cancel=None, status_cb=None, ref=None, evening: dict | None = None,
-                   denoise: dict | None = None, fuse: bool = False, petals: bool = False):
+                   denoise: dict | None = None, fuse: bool = False, petals: bool = False,
+                   sweep: bool = False):
     """One well at one timepoint as the processing makes it: each colour's
     flat field (``gains``: {colour: map, ``tile_fix`` or None}) divided out
     of every kept tile, then the tiles stitched as one picture (placed by the overlaps at
@@ -3441,7 +3465,11 @@ def process_planes(cat: Catalogue, group: str, t: int, channels, gains: dict | N
     contrast), the fused picture as one more colour, ``enhance.FUSED``.
     ``petals``: a darkfield picture of a round well has the ring light's
     highlights around the well taken out, measured on THAT picture from
-    their repetition (``even_out.well_petals``; they drift over a run)."""
+    their repetition (``even_out.well_petals``; they drift over a run).
+    ``sweep``: the stitched picture of a transmitted-light or darkfield
+    colour swept for a gradient of the light, where that applies
+    (``tile_sweep.gradient``: decided from the picture's background; left
+    as it is otherwise, and the words say why)."""
     sel = selection if selection is not None else Selection()
     gone = sel.tiles_of(group)
     ps = [p for p in cat.groups[group].positions.values() if p.site not in gone]
@@ -3474,6 +3502,15 @@ def process_planes(cat: Catalogue, group: str, t: int, channels, gains: dict | N
                         img = rim.apply(img)
                     except Exception as e:      # the picture is left as it is
                         rim = even_out.RimPetals(None, 0, f'petals not taken out ({e})')
+            swept = None
+            if sweep:
+                import tile_sweep
+                if tile_sweep.mode_of(c) is not None:
+                    try:
+                        swept = tile_sweep.gradient(img, tile_sweep.mode_of(c))
+                        img = swept.apply(img)
+                    except Exception as e:      # the picture is left as it is
+                        swept = tile_sweep.Sweep(None, words=f'not swept ({e})')
             ev = (evening or {}).get(c)
             if ev is not None:
                 img = ev.apply(img)
@@ -3485,6 +3522,7 @@ def process_planes(cat: Catalogue, group: str, t: int, channels, gains: dict | N
             geometry = geometry or m
             if k == len(zlist) // 2:
                 hows[c] = (m.how + (f'; {rim.words}' if rim is not None else '')
+                           + (f'; {swept.words}' if swept is not None else '')
                            + (f'; {ev.words}' if ev is not None else '')
                            + (f'; {dz.words}' if dz is not None else ''))
     hh = min(v.shape[0] for v in planes.values())
@@ -3814,7 +3852,8 @@ def process_run(cat: Catalogue, dest_root: str | None = None, channels=None, sha
                 ranges: dict | None = None, tints: dict | None = None,
                 timelapses: bool = True, composite_timelapses: bool = True,
                 stitched: bool = True, even: bool = False, petals: bool = False,
-                flatten=None, denoise: str = 'off', fuse: bool = False) -> str:
+                flatten=None, denoise: str = 'off', fuse: bool = False,
+                sweep: bool = False) -> str:
     """Every kept well of a run at every kept timepoint, shading-corrected
     and stitched as one picture, in a NEW folder inside the run's own folder,
     ``<run>/processed_<YYYYmmdd_HHMM>`` (owner's wish, 2026-12-22;
@@ -3909,13 +3948,15 @@ def process_run(cat: Catalogue, dest_root: str | None = None, channels=None, sha
                 'timelapse_composite': composite_timelapses,
                 'keep_stitched': stitched, 'even_out': bool(even),
                 'darkfield_petals': bool(petals), 'field_flatten': flat_spec,
-                'denoise': str(denoise or 'off'), 'fused_bf_df': bool(fuse)}
+                'denoise': str(denoise or 'off'), 'fused_bf_df': bool(fuse),
+                'gradient_sweep': bool(sweep)}
     # (folders made before these were switches had them on)
     defaults = {'stitch_reference': 'auto', 'composite': False,
                 'timelapse_channels': True,
                 'timelapse_composite': len(channels) > 1,
                 'keep_stitched': True, 'even_out': False, 'darkfield_petals': False,
-                'field_flatten': None, 'denoise': 'off', 'fused_bf_df': False}
+                'field_flatten': None, 'denoise': 'off', 'fused_bf_df': False,
+                'gradient_sweep': False}
     ranges_view = dict(ranges or {})        # (``ranges`` is the file's below)
     sources = _sources(cat)
     if carry_on:
@@ -4118,7 +4159,7 @@ def process_run(cat: Catalogue, dest_root: str | None = None, channels=None, sha
         got = process_planes(cat, g, t, channels, fixes, sel, level=level,
                              max_pixels=max_pixels, anchor_t=t0, cancel=cancel,
                              ref=reference, evening=evening_of(g, t0),
-                             denoise=dn_state, fuse=fuse, petals=petals)
+                             denoise=dn_state, fuse=fuse, petals=petals, sweep=sweep)
         doc['denoised'].update(dn_state.get('words', {}))
         if got is None:
             if status_cb is not None:
@@ -4281,7 +4322,7 @@ def make_videos(cat: Catalogue, dest: str, wells, fmt: str = 'mp4', fps: float =
                 size='1080p', status_cb=None, cancel=None, ref=None, even: bool = False,
                 petals: bool = False, flatten=None, denoise: str = 'off',
                 fuse: bool = False, gamma: float = 1.0,
-                turned: bool | None = None) -> list[dict]:
+                turned: bool | None = None, sweep: bool = False) -> list[dict]:
     """One video per well in ``<dest>/videos/<well>_<fps>fps.<ext>``: the kept
     timepoints, the kept channels as a composite with fixed brightness
     (``ranges``; a colour without one: from the first frame), fitted to
@@ -4371,7 +4412,7 @@ def make_videos(cat: Catalogue, dest: str, wells, fmt: str = 'mp4', fps: float =
                                      z='mid' if z is None else z, anchor_t=ts[0],
                                      cancel=cancel, ref=ref,
                                      evening=evening_of(g, ts[0]),
-                                     denoise=dn_state, fuse=fuse, petals=petals)
+                                     denoise=dn_state, fuse=fuse, petals=petals, sweep=sweep)
                 if got is None:
                     continue
                 mid = len(got['z']) // 2
@@ -4410,7 +4451,7 @@ def make_videos(cat: Catalogue, dest: str, wells, fmt: str = 'mp4', fps: float =
                                              z='all' if z is None else z, anchor_t=ts[0],
                                              cancel=cancel, ref=ref,
                                              evening=evening_of(g, ts[0]),
-                                             denoise=dn_state, fuse=fuse, petals=petals)
+                                             denoise=dn_state, fuse=fuse, petals=petals, sweep=sweep)
                         if got is None:
                             continue
                         got_um.append(got['um_per_px'])

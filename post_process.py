@@ -59,7 +59,8 @@ def run_after(run_dir: str, *, video: bool = True, ref=None,
             status_cb=lambda s: status_cb and status_cb(
                 f'PROCESSING AFTER THE RUN: {s}'),
             ref=ref, stitched=True, composite=True, timelapses=True,
-            composite_timelapses=True, even=False, petals=True, flatten=flatten)
+            composite_timelapses=True, even=False, petals=True, flatten=flatten,
+            sweep=True)
         out['folder'] = folder
         say(f'PROCESSING AFTER THE RUN: flattened, stitched, composited and '
             f'time-lapses in {folder}')
@@ -68,7 +69,7 @@ def run_after(run_dir: str, *, video: bool = True, ref=None,
             vids = dv.make_videos(
                 cat, folder, wells, fmt=VIDEO_FORMAT, fps=VIDEO_FPS,
                 selection=sel, cancel=cancel, ref=ref, even=False, petals=True,
-                flatten=flatten,
+                flatten=flatten, sweep=True,
                 status_cb=lambda s: status_cb and status_cb(
                     f'PROCESSING AFTER THE RUN, videos: {s}'))
             out['videos'] = [v.get('path') for v in vids if v.get('path')]
