@@ -871,6 +871,16 @@ class DataViewer:
         self.shade_on = True            # PROCESS: one flat field per channel divided out
         self.even_on = True             # PROCESS: each well evened out (meniscus)
         self.petals_on = True           # PROCESS: darkfield petals subtracted
+        # PROCESS: each field flattened by Quark (lens / meniscus shading),
+        # for the colours in flatten_set (owner's wish, 2026-12-21)
+        self.flatten_on = False
+        self.flatten_model = 'auto'
+        self.flatten_strength = 1.0
+        self.flatten_set: set = set()
+        self._flat_ev = None
+        self._flat_chips: dict = {}
+        self.view_set: list = []        # the channels shown (2+: a composite)
+        self._chips: dict = {}
         # PROCESS: which products are made (all by default; the stitched
         # pictures always, the others are made from them).
         self.out_stitched = True        # 1_stitched_flattened kept
@@ -966,16 +976,30 @@ class DataViewer:
                                 size_hint_x=None, width=dp(50))
         modes.add_widget(self.info_btn)
         self.measure_btn = _toggle('Histogram', lambda b: self._toggle_strip(b.state == 'down'),
-                                   state='down', size_hint_x=None, width=dp(80))
+                                   size_hint_x=None, width=dp(80))
         modes.add_widget(self.measure_btn)
         modes.add_widget(_button('Fit', lambda: self.view.fit(), size_hint_x=None,
                                  width=dp(44)))
         modes.add_widget(_button('Back', self.back, size_hint_x=None, width=dp(50)))
         centre.add_widget(modes)
+        # The channels shown: any one, any combination, or all (owner's wish,
+        # 2026-12-21); two or more are shown as a composite.
+        self.chip_bar = BoxLayout(size_hint_y=None, height=dp(30), spacing=dp(4))
+        self.chip_bar.add_widget(_label('Show', dim=False, height=30, size_hint_x=None,
+                                        width=dp(40)))
+        self.chip_row = BoxLayout(spacing=dp(3), size_hint_x=None)
+        self.chip_row.bind(minimum_width=self.chip_row.setter('width'))
+        self.chip_bar.add_widget(self.chip_row)
+        self.chip_bar.add_widget(_button('All', self.show_all_channels, size_hint_x=None,
+                                         width=dp(44), height=dp(26)))
+        self.chip_bar.add_widget(Widget())
+        centre.add_widget(self.chip_bar)
         self.view = ImageView(on_pick=self.picked, on_back=self.back,
                               on_region=self._region_drawn, on_line=self._line_drawn,
                               on_reject=self._reject_click, on_reject_rect=self._reject_rect)
         centre.add_widget(self.view)
+        for bar in self._play_bars():
+            centre.add_widget(bar)
         self.readout = _label('Pointer over the picture: pixel, tile, stage position and '
                               'stored values.  Shift + drag: region.  Ctrl + drag: '
                               'measuring line (Esc clears).', dim=False, height=20)
@@ -986,6 +1010,7 @@ class DataViewer:
         middle.add_widget(centre)
         middle.add_widget(self._right_panel())
         root.add_widget(middle)
+        self._toggle_strip(False)
 
         self.info_box = TextInput(
             text='', readonly=True, font_size='11sp', size_hint_x=None, width=dp(300),
@@ -1057,130 +1082,170 @@ class DataViewer:
         box.add_widget(sv)
         return box
 
-    def _right_panel(self):
-        # In a scroll view: it is taller than a small screen.
+    def _section(self, box, title: str):
+        """A heading in a tab: a thin line and a bold title."""
+        box.add_widget(Widget(size_hint_y=None, height=dp(4)))
+        lab = _label(title.upper(), dim=False, height=20, bold=True)
+        box.add_widget(lab)
+        return lab
+
+    def _tab_scroll(self):
         box = BoxLayout(orientation='vertical', size_hint_y=None, spacing=dp(4),
-                        padding=(0, 0, dp(8), 0))
+                        padding=(0, 0, dp(8), dp(6)))
         box.bind(minimum_height=box.setter('height'))
-        box.add_widget(_label('Colour'))
+        sv = ScrollView(do_scroll_x=False, bar_width=dp(6), effect_cls='ScrollEffect')
+        sv.add_widget(box)
+        return sv, box
+
+    def _right_panel(self):
+        """Three tabs (owner's wish, 2026-12-21: easy, little room): VIEW
+        (brightness, how it is shown, rejecting), PROCESS (channels, field
+        correction with Quark's flattening, what is made, Preview / START)
+        and EXPORT (videos, picture). Job progress and Stop under them."""
+        col = BoxLayout(orientation='vertical', size_hint_x=None, width=dp(290),
+                        spacing=dp(4))
+        tabs = BoxLayout(size_hint_y=None, height=dp(30), spacing=dp(2))
+        self.tab_buttons = {}
+        for key, text in (('view', 'View'), ('process', 'Process'), ('export', 'Export')):
+            b = _toggle(text, lambda b, k=key: self.show_tab(k), group='dv_tab',
+                        state='down' if key == 'view' else 'normal', height=dp(30))
+            b.bold = True
+            self.tab_buttons[key] = b
+            tabs.add_widget(b)
+        col.add_widget(tabs)
+        self.tab_area = BoxLayout()
+        col.add_widget(self.tab_area)
+        self.tabs = {'view': self._view_tab(), 'process': self._process_tab(),
+                     'export': self._export_tab()}
+        self.tab_area.add_widget(self.tabs['view'])
+        self.job_label = _label('', wrap=True)
+        col.add_widget(self.job_label)
+        col.add_widget(_row(_button('Stop job', self.stop_job),
+                            _button('Open output folder', self.open_output)))
+        return col
+
+    def show_tab(self, key: str):
+        if key not in self.tabs:
+            return
+        self.tab_area.clear_widgets()
+        self.tab_area.add_widget(self.tabs[key])
+        for k, b in self.tab_buttons.items():
+            b.state = 'down' if k == key else 'normal'
+
+    def _view_tab(self):
+        sv, box = self._tab_scroll()
+        self._section(box, 'Brightness')
         self.colour_spinner = _spinner([], '', self._colour_picked)
-        box.add_widget(self.colour_spinner)
-        self.comp_btn = _toggle('Composite of the channels ticked',
-                                lambda b: self._composite(b.state == 'down'))
-        box.add_widget(self.comp_btn)
-        box.add_widget(_label('Channels (unticked: left out of composites, processed '
-                              'files and videos)', wrap=True))
-        self.comp_row = GridLayout(cols=3, size_hint_y=None, height=dp(28), spacing=dp(2))
-        box.add_widget(self.comp_row)
-
-        self.t_label = _label('Timepoint')
-        box.add_widget(self.t_label)
-        self.t_slider = Slider(min=0, max=1, step=1, value=0, size_hint_y=None, height=dp(26))
-        self.t_slider.bind(value=lambda *_: self._slider_moved())
-        box.add_widget(self.t_slider)
-        self.play_btn = _toggle('Play', lambda b: self.play(b.state == 'down'))
-        self.rate_spinner = _spinner(PLAY_RATES, '2', self._rate_picked, size_hint_x=None,
-                                     width=dp(56))
-        box.add_widget(_row(self.play_btn,
-                            _button('<', lambda: self.step_time(-1), size_hint_x=None, width=dp(30)),
-                            _button('>', lambda: self.step_time(1), size_hint_x=None, width=dp(30)),
-                            self.rate_spinner,
-                            _label('per s', height=28, size_hint_x=None, width=dp(34))))
-        box.add_widget(_button('Time-lapse player (smooth, from memory)...',
-                               lambda: self.open_player()))
-        self.t_rej_btn = _button('Reject the timepoint shown', lambda: self.reject_t())
-        box.add_widget(self.t_rej_btn)
-        self.t_scroll, self.t_strip = self._slice_strip()
-        box.add_widget(self.t_scroll)
-        self.z_label = _label('Z plane')
-        box.add_widget(self.z_label)
-        self.z_slider = Slider(min=0, max=1, step=1, value=0, size_hint_y=None, height=dp(26))
-        self.z_slider.bind(value=lambda *_: self._slider_moved())
-        box.add_widget(self.z_slider)
-        self.z_rej_btn = _button('Reject the z plane shown', lambda: self.reject_z())
-        box.add_widget(self.z_rej_btn)
-        self.z_scroll, self.z_strip = self._slice_strip()
-        box.add_widget(self.z_scroll)
-        self.max_btn = _toggle('Maximum projection of the z planes kept',
-                               lambda b: self._max_proj(b.state == 'down'))
-        box.add_widget(self.max_btn)
-
-        self.level_spinner = _spinner(['auto'], 'auto', self._level_picked)
-        box.add_widget(_row(_label('Level', height=28, size_hint_x=None, width=dp(70)),
-                            self.level_spinner))
-        self.method_spinner = _spinner(
-            [dv.STITCH_LABELS[m] for m in dv.STITCH_METHODS], dv.STITCH_LABELS['auto'],
-            self._method_picked)
-        box.add_widget(_label('Stitching (Well view)'))
-        box.add_widget(self.method_spinner)
-        self.shading_spinner = _spinner(
-            [dv.SHADING_LABELS[m] for m in dv.SHADING_MODES], dv.SHADING_LABELS['none'],
-            self._shading_picked)
-        box.add_widget(_label('Shading (shown)'))
-        box.add_widget(self.shading_spinner)
-
-        box.add_widget(_label('Brightness (colour chosen)'))
+        box.add_widget(_row(_label('Of', height=28, size_hint_x=None, width=dp(30)),
+                            self.colour_spinner))
         self.lo_slider = Slider(min=0, max=4095, value=0, size_hint_y=None, height=dp(24))
         self.hi_slider = Slider(min=0, max=4095, value=4095, size_hint_y=None, height=dp(24))
         for s in (self.lo_slider, self.hi_slider):
             s.bind(value=lambda *_: self._brightness_moved())
         self.range_label = _label('')
-        box.add_widget(_row(_label('min', height=24, size_hint_x=None, width=dp(30)),
+        box.add_widget(_row(_label('black', height=24, size_hint_x=None, width=dp(36)),
                             self.lo_slider, height=24))
-        box.add_widget(_row(_label('max', height=24, size_hint_x=None, width=dp(30)),
+        box.add_widget(_row(_label('white', height=24, size_hint_x=None, width=dp(36)),
                             self.hi_slider, height=24))
         box.add_widget(_row(self.range_label, _button('Auto', self._auto_pressed,
                                                       size_hint_x=None, width=dp(60))))
 
-        box.add_widget(_label('Rejected (left out; the data is not changed)'))
+        self._section(box, 'Shown as')
+        self.shading_spinner = _spinner(
+            [dv.SHADING_LABELS[m] for m in dv.SHADING_MODES], dv.SHADING_LABELS['none'],
+            self._shading_picked)
+        box.add_widget(_label('Shading (the view only)'))
+        box.add_widget(self.shading_spinner)
+        self.method_spinner = _spinner(
+            [dv.STITCH_LABELS[m] for m in dv.STITCH_METHODS], dv.STITCH_LABELS['auto'],
+            self._method_picked)
+        box.add_widget(_label('Stitching (Well view)'))
+        box.add_widget(self.method_spinner)
+        self.level_spinner = _spinner(['auto'], 'auto', self._level_picked)
+        box.add_widget(_row(_label('Detail level', height=28, size_hint_x=None,
+                                   width=dp(80)), self.level_spinner))
+
+        self._section(box, 'Rejecting (the data is not changed)')
+        self.t_rej_btn = _button('Reject the timepoint shown', lambda: self.reject_t())
+        box.add_widget(self.t_rej_btn)
+        self.t_scroll, self.t_strip = self._slice_strip()
+        box.add_widget(self.t_scroll)
+        self.z_rej_btn = _button('Reject the z plane shown', lambda: self.reject_z())
+        box.add_widget(self.z_rej_btn)
+        self.z_scroll, self.z_strip = self._slice_strip()
+        box.add_widget(self.z_scroll)
+        box.add_widget(_label('Tiles: "Reject tiles" above the picture, then click them.',
+                              wrap=True))
         self.sel_label = _label('nothing rejected', wrap=True)
         box.add_widget(self.sel_label)
         box.add_widget(_row(_button('All tiles back', self.tiles_back),
-                            _button('Clear all rejections', self.clear_rejections)))
+                            _button('Clear all', self.clear_rejections)))
+        return sv
 
-        sv = ScrollView(do_scroll_x=False, bar_width=dp(6), size_hint_y=1)
-        sv.add_widget(box)
+    def _process_tab(self):
+        quark_ok = dv.quark_stitch.available()
+        outer = BoxLayout(orientation='vertical', spacing=dp(4))
+        sv, box = self._tab_scroll()
+        outer.add_widget(sv)
 
-        # PROCESS and VIDEO: always on screen under the controls above (they
-        # scroll; these buttons never go out of sight).
-        act = BoxLayout(orientation='vertical', size_hint_y=None, spacing=dp(4),
-                        padding=(0, dp(6), dp(8), 0))
-        act.bind(minimum_height=act.setter('height'))
-        with act.canvas.before:
-            Color(*PANEL2)
-            line = Rectangle(pos=act.pos, size=(act.width, dp(2)))
-        act.bind(pos=lambda w, v: setattr(line, 'pos', (v[0], v[1] + w.height - dp(2))),
-                 size=lambda w, v: (setattr(line, 'size', (v[0], dp(2))),
-                                    setattr(line, 'pos', (w.x, w.y + v[1] - dp(2)))))
-        act.add_widget(_label('PROCESS (new files, in a folder you choose)', dim=False))
-        # The channels it takes: every channel unless unticked here (the
-        # same ticks as the channel list above).
-        act.add_widget(_label('Channels in it (all unless unticked):'))
-        self.proc_chan_row = GridLayout(cols=3, size_hint_y=None, height=dp(28),
-                                        spacing=dp(2))
-        act.add_widget(self.proc_chan_row)
+        self._section(box, 'Channels in the files')
+        self.comp_row = GridLayout(cols=3, size_hint_y=None, height=dp(28), spacing=dp(2))
+        box.add_widget(self.comp_row)
         self.chan_label = _label('', wrap=True)
-        act.add_widget(self.chan_label)
+        box.add_widget(self.chan_label)
         self.ref_spinner = _spinner([REF_AUTO], REF_AUTO, self._ref_picked)
-        act.add_widget(_row(_label('Stitch on', height=28, size_hint_x=None, width=dp(62)),
+        box.add_widget(_row(_label('Stitch on', height=28, size_hint_x=None, width=dp(62)),
                             self.ref_spinner))
-        act.add_widget(_label('(places every channel\'s tiles; each then flattened)'))
-        self.shade_btn = _toggle('Shading correction', lambda b: self._shade(b.state == 'down'),
-                                 state='down')
-        act.add_widget(self.shade_btn)
-        self.even_btn = _toggle('Even out each well (meniscus, any hot spots)',
-                                lambda b: self._even(b.state == 'down'), state='down')
-        act.add_widget(self.even_btn)
+
+        self._section(box, 'Field correction (every tile)')
+        self.flat_btn = _toggle('Flatten each field with Quark (lens / meniscus)',
+                                lambda b: self._flatten_on(b.state == 'down'),
+                                state='down' if (self.flatten_on and quark_ok) else 'normal')
+        self.flat_btn.disabled = not quark_ok
+        box.add_widget(self.flat_btn)
+        self.flat_box = BoxLayout(orientation='vertical', size_hint_y=None, spacing=dp(4))
+        self.flat_box.bind(minimum_height=self.flat_box.setter('height'))
+        self.flat_model_spinner = _spinner(
+            [lab for _m, lab in dv.quark_stitch.FLAT_MODELS],
+            dv.quark_stitch.FLAT_LABELS[self.flatten_model], self._flatten_model)
+        self.flat_box.add_widget(_row(_label('Shape', height=28, size_hint_x=None,
+                                             width=dp(54)), self.flat_model_spinner))
+        self.flat_strength = Slider(min=0.0, max=dv.quark_stitch.MAX_STRENGTH, step=0.05,
+                                    value=self.flatten_strength, size_hint_y=None,
+                                    height=dp(24))
+        self.flat_strength_label = _label(f'{self.flatten_strength:.2f}', height=24,
+                                          size_hint_x=None, width=dp(36))
+        self.flat_strength.bind(value=lambda *_: self._flatten_strength_moved())
+        self.flat_box.add_widget(_row(_label('Strength', height=24, size_hint_x=None,
+                                             width=dp(54)), self.flat_strength,
+                                      self.flat_strength_label, height=24))
+        self.flat_box.add_widget(_label('Colours flattened:'))
+        self.flat_chan_row = GridLayout(cols=3, size_hint_y=None, height=dp(28),
+                                        spacing=dp(2))
+        self.flat_box.add_widget(self.flat_chan_row)
+        box.add_widget(self.flat_box)
+        self.flat_note = _label('' if quark_ok else
+                                'Quark is not installed here: ' +
+                                dv.quark_stitch.why_unavailable(), wrap=True)
+        box.add_widget(self.flat_note)
+        self.shade_btn = _toggle('One flat field for the run (other colours)',
+                                 lambda b: self._shade(b.state == 'down'),
+                                 state='down' if self.shade_on else 'normal')
+        box.add_widget(self.shade_btn)
         self.petals_btn = _toggle('Darkfield petals removed',
-                                  lambda b: self._petals(b.state == 'down'), state='down')
-        act.add_widget(self.petals_btn)
-        # What is made: the stitched pictures always (the rest is made from
-        # them); each of the others can be left out.
-        act.add_widget(_label('Made (all unless switched off; the raw data is never changed):'))
+                                  lambda b: self._petals(b.state == 'down'),
+                                  state='down' if self.petals_on else 'normal')
+        box.add_widget(self.petals_btn)
+        self._section(box, 'After stitching')
+        self.even_btn = _toggle('Even out each well (meniscus, hot spots)',
+                                lambda b: self._even(b.state == 'down'),
+                                state='down' if self.even_on else 'normal')
+        box.add_widget(self.even_btn)
+
+        self._section(box, 'Files made (raw data never changed)')
         self.out_stitch_btn = _toggle('1  Stitched picture per well and timepoint',
                                       lambda b: self._outputs(stitched=b.state == 'down'),
                                       state='down')
-        act.add_widget(self.out_stitch_btn)
         self.out_comp_btn = _toggle('2  Composite slices (2+ channels)',
                                     lambda b: self._outputs(composite=b.state == 'down'),
                                     state='down')
@@ -1190,40 +1255,225 @@ class DataViewer:
         self.out_clapse_btn = _toggle('4  Composite time-lapse (2+ channels)',
                                       lambda b: self._outputs(clapse=b.state == 'down'),
                                       state='down')
-        for b in (self.out_comp_btn, self.out_lapse_btn, self.out_clapse_btn):
-            act.add_widget(b)
-        act.add_widget(_row(_button('Preview (this well, this timepoint)', self.preview)))
-        go = _button('START processing\n(all wells, all timepoints)...', self.process_all,
-                     accent=True, height=dp(44), halign='center', valign='middle')
-        go.bind(size=lambda w, v: setattr(w, 'text_size', v))
-        act.add_widget(_row(go, height=44))
-        box = act
+        for b in (self.out_stitch_btn, self.out_comp_btn, self.out_lapse_btn,
+                  self.out_clapse_btn):
+            b.halign = 'left'
+            b.bind(size=lambda w, v: setattr(w, 'text_size', (v[0] - dp(10), None)))
+            box.add_widget(b)
 
-        box.add_widget(_label('VIDEO or TIME-LAPSE TIFF (one per well)', dim=False))
+        # Always on screen at the bottom of the tab.
+        self.preview_btn = _toggle('Preview', lambda b: self._preview_toggle(b.state == 'down'),
+                                   height=dp(32))
+        outer.add_widget(_row(self.preview_btn,
+                              _label('this well, this timepoint, as it will be made',
+                                     wrap=True), height=32))
+        go = _button('START processing (all wells, all timepoints)...', self.process_all,
+                     accent=True, height=dp(36))
+        outer.add_widget(_row(go, height=36))
+        self._paint_flatten()
+        return outer
+
+    def _export_tab(self):
+        sv, box = self._tab_scroll()
+        self._section(box, 'Video or time-lapse TIFF')
+        box.add_widget(_label('One per well, the channels shown above the picture as a '
+                              'composite, with the PROCESS settings.', wrap=True))
         names = [n for n, f in VIDEO_FORMATS
                  if f in vt.offered() or (f == 'hyperstack' and 'tiff' in vt.offered())] or ['-']
         self.fmt_spinner = _spinner(names, names[0])
         self.fps_spinner = _spinner(VIDEO_SPEEDS, '5', size_hint_x=None, width=dp(50))
-        box.add_widget(_row(_label('Format', height=28, size_hint_x=None, width=dp(44)),
+        box.add_widget(_row(_label('Format', height=28, size_hint_x=None, width=dp(48)),
                             self.fmt_spinner))
-        box.add_widget(_row(_label('Speed', height=28, size_hint_x=None, width=dp(44)),
+        box.add_widget(_row(_label('Speed', height=28, size_hint_x=None, width=dp(48)),
                             self.fps_spinner,
-                            _label('frames per s', height=28, size_hint_x=None, width=dp(80)),
-                            Widget()))
+                            _label('frames per s', height=28)))
         self.what_spinner = _spinner([WHAT_ONE, WHAT_ALL], WHAT_ONE)
-        box.add_widget(_row(_label('What', height=28, size_hint_x=None, width=dp(44)),
+        box.add_widget(_row(_label('Wells', height=28, size_hint_x=None, width=dp(48)),
                             self.what_spinner))
-        box.add_widget(_row(_button('START video(s)...', self.make_videos, accent=True)))
+        box.add_widget(_row(_button('START video(s)...', self.make_videos, accent=True,
+                                    height=dp(34)), height=34))
+        self._section(box, 'Picture')
+        box.add_widget(_row(_button('Save the view as PNG', lambda: self.export('png'))))
+        return sv
 
-        box.add_widget(_row(_button('Export view PNG', lambda: self.export('png')),
-                            _button('Open output folder', self.open_output)))
-        box.add_widget(_row(_button('Stop job', self.stop_job)))
-        self.job_label = _label('', wrap=True)
-        box.add_widget(self.job_label)
-        col = BoxLayout(orientation='vertical', size_hint_x=None, width=dp(262), spacing=dp(2))
-        col.add_widget(sv)
-        col.add_widget(act)
-        return col
+    # ------------------------------------------------- channels and playing
+
+    def _chip(self, colour: str, on: bool, cb):
+        """A channel's toggle in its own colour (on: filled, off: dim)."""
+        tint = dv.tint_of(colour) if colour else (0.6, 0.6, 0.6)
+        b = ToggleButton(text=colour or '-', state='down' if on else 'normal',
+                         background_normal='', background_down='', font_size='12sp',
+                         bold=True, size_hint=(None, None), size=(dp(64), dp(26)))
+
+        def paint(*_):
+            if b.state == 'down':
+                b.background_color = (0.25 + 0.6 * tint[0], 0.25 + 0.6 * tint[1],
+                                      0.25 + 0.6 * tint[2], 1)
+                b.color = (0.05, 0.05, 0.05, 1) if sum(tint) > 1.2 else TXT
+            else:
+                b.background_color = PANEL2
+                b.color = TXT_DIM
+        b.bind(state=paint)
+        paint()
+        b.bind(on_release=lambda *_: cb(colour, b.state == 'down'))
+        return b
+
+    def _fill_chips(self, colours):
+        """The channels above the picture: any one, any combination or all
+        of them shown (two or more: a composite)."""
+        self.chip_row.clear_widgets()
+        self._chips = {}
+        if len(colours) <= 1:
+            self.chip_bar.height, self.chip_bar.opacity = 0, 0
+            return
+        self.chip_bar.height, self.chip_bar.opacity = dp(30), 1
+        for c in colours:
+            b = self._chip(c, c in self.view_set, self._chip_pressed)
+            self._chips[c] = b
+            self.chip_row.add_widget(b)
+
+    def _chip_pressed(self, colour: str, on: bool):
+        if on and colour not in self.view_set:
+            self.view_set.append(colour)
+        elif not on and colour in self.view_set:
+            if len(self.view_set) == 1:         # (one is always shown)
+                self._chips[colour].state = 'down'
+                return
+            self.view_set.remove(colour)
+        self._view_set_changed()
+
+    def show_all_channels(self):
+        self.view_set = list(self._colours)
+        self._view_set_changed()
+
+    def show_only(self, colour: str):
+        self.view_set = [colour]
+        self._view_set_changed()
+
+    def _view_set_changed(self):
+        order = list(self._colours)
+        self.view_set = [c for c in order if c in self.view_set] or order[:1]
+        for c, b in self._chips.items():
+            b.state = 'down' if c in self.view_set else 'normal'
+        self.composite_on = len(self.view_set) > 1
+        self.composite_set = list(self.view_set)
+        if self.colour not in self.view_set and self.view_set:
+            self.colour = self.view_set[0]
+            self._quiet = True
+            self.colour_spinner.text = self.colour
+            self._quiet = False
+            self._sync_brightness()
+        self.colour_spinner.values = list(self.view_set)
+        self.request(keep_view=True)
+
+    def _play_bars(self):
+        """Under the picture: the timepoint (play, step, slider, time, speed,
+        the smooth player) and, for a z-stack, the plane."""
+        self.play_btn = _toggle('Play', lambda b: self.play(b.state == 'down'),
+                                size_hint_x=None, width=dp(64))
+        self.play_btn.bold = True
+        self.t_slider = Slider(min=0, max=1, step=1, value=0, size_hint_y=None,
+                               height=dp(30))
+        self.t_slider.bind(value=lambda *_: self._slider_moved())
+        self.t_label = _label('', dim=False, height=30, size_hint_x=None, width=dp(190))
+        self.rate_spinner = _spinner(PLAY_RATES, '2', self._rate_picked, size_hint_x=None,
+                                     width=dp(52))
+        self.t_bar = _row(self.play_btn,
+                          _button('<', lambda: self.step_time(-1), size_hint_x=None,
+                                  width=dp(30)),
+                          self.t_slider,
+                          _button('>', lambda: self.step_time(1), size_hint_x=None,
+                                  width=dp(30)),
+                          self.t_label, self.rate_spinner,
+                          _label('/s', height=30, size_hint_x=None, width=dp(18)),
+                          _button('Smooth player...', lambda: self.open_player(),
+                                  size_hint_x=None, width=dp(118)),
+                          height=30)
+        self.z_slider = Slider(min=0, max=1, step=1, value=0, size_hint_y=None,
+                               height=dp(28))
+        self.z_slider.bind(value=lambda *_: self._slider_moved())
+        self.z_label = _label('', dim=False, height=28, size_hint_x=None, width=dp(190))
+        self.max_btn = _toggle('Max projection', lambda b: self._max_proj(b.state == 'down'),
+                               size_hint_x=None, width=dp(118))
+        self.z_bar = _row(_label('  Z plane', dim=False, height=28, size_hint_x=None,
+                                 width=dp(64)),
+                          self.z_slider, self.z_label, self.max_btn, height=28)
+        return self.t_bar, self.z_bar
+
+    def _show_play_bars(self):
+        for bar, n, h in ((self.t_bar, self.n_t, 30), (self.z_bar, self.n_z, 28)):
+            on = n > 1
+            bar.height = dp(h) if on else 0
+            bar.opacity = 1 if on else 0
+            bar.disabled = not on
+
+    # ------------------------------------------------- field flattening
+
+    def _flatten_spec(self):
+        if not (self.flatten_on and dv.quark_stitch.available()):
+            return None
+        return {'model': self.flatten_model, 'strength': round(self.flatten_strength, 2),
+                'colours': [c for c in self._colours if c in self.flatten_set]}
+
+    def _paint_flatten(self):
+        on = bool(self.flatten_on and dv.quark_stitch.available())
+        self.flat_box.opacity = 1 if on else 0.35
+        self.flat_box.disabled = not on
+        self.flat_chan_row.clear_widgets()
+        self._flat_chips = {}
+        for c in self._colours:
+            b = self._chip(c, c in self.flatten_set, self._flatten_chip)
+            self._flat_chips[c] = b
+            self.flat_chan_row.add_widget(b)
+        self.flat_chan_row.height = dp(30) * max((len(self._colours) + 2) // 3, 1)
+        if dv.quark_stitch.available():
+            spec = self._flatten_spec()
+            self.flat_note.text = (
+                'Each tile\'s own lens / meniscus shading divided out by Quark before '
+                'stitching, in the Preview, the processed files and the videos.'
+                if spec and spec['colours'] else
+                'Tick the colours to flatten.' if on else '')
+
+    def _flatten_changed(self):
+        self._paint_flatten()
+        if self.mode == 'preview':
+            self.request(keep_view=True)
+
+    def _flatten_on(self, on: bool):
+        self.flatten_on = on
+        if on and not self.flatten_set:
+            self.flatten_set = dv.flatten_colours(self._colours) or list(self._colours[:1])
+        self._flatten_changed()
+
+    def _flatten_model(self, text):
+        self.flatten_model = next((m for m, lab in dv.quark_stitch.FLAT_MODELS
+                                   if lab == text), 'auto')
+        self._flatten_changed()
+
+    def _flatten_strength_moved(self):
+        self.flatten_strength = float(self.flat_strength.value)
+        self.flat_strength_label.text = f'{self.flatten_strength:.2f}'
+        # (the preview is made again once the slider rests)
+        if self._flat_ev is not None:
+            self._flat_ev.cancel()
+        self._flat_ev = Clock.schedule_once(lambda dt: self._flatten_changed(), 0.6)
+
+    def _flatten_chip(self, colour: str, on: bool):
+        if on:
+            self.flatten_set.add(colour)
+        else:
+            self.flatten_set.discard(colour)
+        self._flatten_changed()
+
+    def _preview_toggle(self, on: bool):
+        """Preview on: the well as it will be made; off: back to it as stored."""
+        if on:
+            self.preview()
+            if self.mode != 'preview':
+                self.preview_btn.state = 'normal'
+        elif self.mode == 'preview':
+            self.set_mode('well')
+
 
     # ------------------------------------------------------------ status
 
@@ -1402,12 +1652,23 @@ class DataViewer:
         open now (a run, or a picture file); brightness back to automatic."""
         self._quiet = True
         colours = list(colours)
-        self.colour_spinner.values = colours
-        self.colour = colours[0] if colours else ''
-        self.colour_spinner.text = self.colour
         sel = self._selection()
+        same = colours == self._colours
         self._colours = colours
-        self.composite_set = sel.keep_colours(colours)
+        # The channels shown: kept when the same channels come again (the
+        # next well of a run), else all of them (owner's wish, 2026-12-21).
+        if not same or not self.view_set:
+            self.view_set = list(colours)
+        self.composite_on = len(self.view_set) > 1
+        self.composite_set = list(self.view_set)
+        self.colour_spinner.values = list(self.view_set)
+        if self.colour not in self.view_set:
+            self.colour = self.view_set[0] if self.view_set else ''
+        self.colour_spinner.text = self.colour
+        self._fill_chips(colours)
+        if not same:
+            self.flatten_set = set(dv.flatten_colours(colours))
+        self._paint_flatten()
         self.comp_row.clear_widgets()
         self._chan_btns = {}
         for c in colours:
@@ -1416,15 +1677,6 @@ class DataViewer:
             self._chan_btns[c] = b
             self.comp_row.add_widget(b)
         self.comp_row.height = dp(30) * max((len(colours) + 2) // 3, 1)
-        # The same ticks in PROCESS, beside its START button.
-        self.proc_chan_row.clear_widgets()
-        self._proc_chan_btns = {}
-        for c in colours:
-            b = _toggle(c, lambda b, c=c: self._tick(c, b.state == 'down'),
-                        state='normal' if c in sel.colours else 'down')
-            self._proc_chan_btns[c] = b
-            self.proc_chan_row.add_widget(b)
-        self.proc_chan_row.height = dp(30) * max((len(colours) + 2) // 3, 1)
         # (the reference channel stays when the new data has it)
         self.ref_spinner.values = [REF_AUTO] + colours
         if self.stitch_ref not in colours:
@@ -1449,6 +1701,7 @@ class DataViewer:
         self.auto.clear()
         self.data_top.clear()
         self._fill_slices()
+        self._show_play_bars()
         self._tz_labels()
         self._paint_selection()
 
@@ -1480,14 +1733,21 @@ class DataViewer:
         z_out = self.n_z > 1 and self.z in sel.z
         n_t_out = sum(1 for i in range(self.n_t) if self._t_value(i) in sel.t)
         n_z_out = sum(1 for z in range(self.n_z) if z in sel.z) if self.n_z > 1 else 0
-        self.t_label.text = (f'Timepoint {self.t_index + 1} of {self.n_t}'
-                             + ('   REJECTED' if t_out else '')
-                             + (f'   ({n_t_out} rejected)' if n_t_out else ''))
-        self.z_label.text = (f'Z plane {self.z + 1} of {self.n_z}'
-                             + ('   REJECTED' if z_out else '')
-                             + (f'   ({n_z_out} rejected)' if n_z_out else ''))
-        self.t_label.color = OUT if t_out else TXT_DIM
-        self.z_label.color = OUT if z_out else TXT_DIM
+        when = ''
+        if self.picture is None and self.cat is not None and self.n_t > 1:
+            try:
+                secs = dv.time_of(self.cat, self._t_value(), self.group or None)
+                when = f'   {dv.stamp_clock(secs)}' if secs is not None else ''
+            except Exception:
+                when = ''
+        self.t_label.text = (f't {self.t_index + 1} / {self.n_t}{when}'
+                             + ('  REJECTED' if t_out else '')
+                             + (f'  ({n_t_out} out)' if n_t_out and not t_out else ''))
+        self.z_label.text = (f'plane {self.z + 1} / {self.n_z}'
+                             + ('  REJECTED' if z_out else '')
+                             + (f'  ({n_z_out} out)' if n_z_out and not z_out else ''))
+        self.t_label.color = OUT if t_out else TXT
+        self.z_label.color = OUT if z_out else TXT
         self.t_rej_btn.text = ('Take the timepoint shown back' if t_out
                                else 'Reject the timepoint shown')
         self.z_rej_btn.text = ('Take the z plane shown back' if z_out
@@ -1832,10 +2092,14 @@ class DataViewer:
                 if isinstance(b, ToggleButton):
                     b.state = 'normal'
             self._fill_sites()
+        # (from the preview back to the well: the same place in the picture)
+        same_place = self.mode == 'preview' and mode == 'well'
         self.mode = mode
         for m, b in self.mode_buttons.items():
             b.state = 'down' if m == mode else 'normal'
-        self.request(keep_view=False)
+        if hasattr(self, 'preview_btn'):
+            self.preview_btn.state = 'down' if mode == 'preview' else 'normal'
+        self.request(keep_view=same_place)
 
     def open_group(self, key: str):
         if self.cat is None or key not in self.cat.groups:
@@ -2035,6 +2299,8 @@ class DataViewer:
         self.mode = 'preview'
         for b in self.mode_buttons.values():
             b.state = 'normal'
+        if hasattr(self, 'preview_btn'):
+            self.preview_btn.state = 'down'
         self.request(keep_view=False)
 
     def _outlines(self, on):
@@ -2163,7 +2429,8 @@ class DataViewer:
                                         if p.site not in gone for v in p.parts}))
             anchor = (ts[0], None) if ts else None
         if self.mode == 'preview':
-            colours = sel.keep_colours(names) or [self.colour]
+            kept = sel.keep_colours(names)
+            colours = [c for c in kept if c in self.view_set] or kept or [self.colour]
             wells = tuple(self._process_groups())
         z = int(self.z)
         if self.max_proj and self.n_z > 1:
@@ -2175,7 +2442,7 @@ class DataViewer:
                'shading': self.shading, 'run': self.run_label, 'pic': pic, 'plevel': 0,
                'sel': sel, 'anchor': anchor, 'wells': wells, 'shade': self.shade_on,
                'even': self.even_on, 'petals': self.petals_on,
-               'ref': self.stitch_ref}
+               'flatten': self._flatten_spec(), 'ref': self.stitch_ref}
         if pic is not None:
             lvl = pic.auto_level(VIEW_SIDE) if self.level == 'auto' else int(self.level)
             while max(pic.shape) // (2 ** lvl) > SHOW_SIDE:
@@ -2193,8 +2460,11 @@ class DataViewer:
                else sel.key()[:2] if prm['mode'] == 'plate' else ())
         if prm['mode'] == 'preview':
             # (one flat field for the run: it depends on all that is rejected)
+            flat = prm.get('flatten')
             out = (sel.key()[:2], sel.key()[3], prm.get('shade'), prm.get('wells'),
-                   prm.get('even'), prm.get('petals'))
+                   prm.get('even'), prm.get('petals'),
+                   (flat['model'], flat['strength'], colour in flat['colours'])
+                   if flat else None)
         return (prm['mode'], prm['group'], prm['site'] if prm['mode'] == 'image' else '',
                 '', colour, prm['t'], prm['z'],
                 prm['level'], prm['method'] if prm['mode'] == 'well' else '', prm['shading'],
@@ -2275,10 +2545,11 @@ class DataViewer:
             sel = prm.get('sel') or dv.Selection()
             wells = list(prm.get('wells') or ())
             fix = None
-            if prm.get('shade') or prm.get('petals'):
+            if prm.get('shade') or prm.get('petals') or prm.get('flatten'):
                 self.say(f'Preview: the corrections of {colour} (measured once for the run)...')
                 fix = dv.run_fixes(cat, [colour], sel, wells, bool(prm.get('shade')),
-                                   bool(prm.get('petals')))[colour]
+                                   bool(prm.get('petals')),
+                                   flatten=prm.get('flatten'))[colour]
                 if fix is None and prm.get('shade'):
                     words = dv.process_gain(cat, colour, sel, wells)[1]
                     self.say_job(f'Preview: {colour} {words}; it is left as stored')
@@ -2937,6 +3208,7 @@ class DataViewer:
         run = dv.run_of_groups(cat, groups, label)
         shade = self.shade_on
         even, petals = self.even_on, self.petals_on
+        flatten = self._flatten_spec()
         ref = self.stitch_ref
         ranges = {c: v for c, v in self.ranges.items() if c in channels}
         many = len(channels) > 1
@@ -2954,7 +3226,7 @@ class DataViewer:
                                         status_cb=self.say_job, cancel=cancel,
                                         groups=groups, run=label, carry_on=carry,
                                         ref=ref, ranges=ranges, even=even, petals=petals,
-                                        **outputs)
+                                        flatten=flatten, **outputs)
                 self._last_out = folder
                 doc = dv.processed_info(folder) or {}
                 left = [f'{c}: {w}' for c, w in (doc.get('gains') or {}).items()
@@ -3040,7 +3312,10 @@ class DataViewer:
         z = int(self.z) if self.n_z > 1 else None
         shade = self.shade_on
         even, petals = self.even_on, self.petals_on
+        flatten = self._flatten_spec()
         ref = self.stitch_ref
+        # (the video shows the channels shown above the picture)
+        channels = [c for c in channels if c in self.view_set] or channels
 
         def chosen(dest):
             try:
@@ -3053,7 +3328,7 @@ class DataViewer:
                 done = dv.make_videos(cat, dest, wells, fmt, fps, channels=channels,
                                       shading=shade, selection=sel, ranges=ranges, z=z,
                                       status_cb=self.say_job, cancel=cancel, ref=ref,
-                                      even=even, petals=petals)
+                                      even=even, petals=petals, flatten=flatten)
                 self._last_out = os.path.join(dest, dv.VIDEO_DIR)
                 if not done:
                     return 'No video was made'

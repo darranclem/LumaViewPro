@@ -564,3 +564,35 @@ def test_processing_after_the_run_makes_everything_inside_the_run(tmp_path):
     empty.mkdir()
     res = post_process.run_after(str(empty), video=False)
     assert res['error'] and res['folder'] is None
+
+
+def test_fields_flattened_by_quark_in_the_processed_files(tmp_path):
+    """Owner's wish, 2026-12-21: each field's lens / meniscus shading divided
+    out by Quark before stitching, for the colours chosen, recorded, and in
+    place of the run's flat field for those colours."""
+    import pytest
+    import quark_stitch
+    assert dv.flatten_spec(None) is None
+    spec = dv.flatten_spec({'strength': 5}, ['BF', 'PC', 'DF', 'GREEN'])
+    assert spec == {'model': 'auto', 'strength': quark_stitch.MAX_STRENGTH,
+                    'colours': ['BF', 'PC']}           # transmitted, not DF / fluorescence
+    with pytest.raises(ValueError):
+        dv.flatten_spec({'model': 'nonsense'})
+    fix = dv.tile_fix(None, None, {'model': 'rings', 'strength': 0.5})
+    assert callable(fix) and 'flattened by Quark' in fix.words and '0.5' in fix.words
+    assert dv.tile_fix(None, None, None) is None
+    if not quark_stitch.available():
+        pytest.skip('Quark is not installed here')
+    folder, cat = run_and_cat(tmp_path, timepoints=2, planes=1)
+    before = snapshot(folder)
+    out = dv.process_run(cat, str(tmp_path / 'out'), stamp='f', timelapses=False,
+                         flatten={'model': 'curve', 'strength': 1.0, 'colours': ['BF']})
+    doc = read_doc(out)
+    assert doc['field_flatten'] == {'model': 'curve', 'strength': 1.0, 'colours': ['BF']}
+    assert doc['gains']['BF'].startswith('not used: each field is flattened by Quark')
+    assert not doc['gains']['GREEN'].startswith('not used')
+    assert stitched_in(files_in(out))
+    # carrying on needs the same flattening
+    with pytest.raises(ValueError):
+        dv.process_run(cat, out, carry_on=True, timelapses=False)
+    assert snapshot(folder) == before

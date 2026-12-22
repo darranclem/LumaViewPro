@@ -3148,34 +3148,83 @@ def even_mode(colour: str) -> str | None:
     return 'divide' if well_file.is_transmitted(colour) else None
 
 
-def tile_fix(gain=None, petals=None):
+FLATTEN_DEFAULT = {'model': 'auto', 'strength': 1.0}
+
+
+def flatten_colours(colours) -> list:
+    """The colours flattened by default (owner's wish, 2026-12-21: the lens
+    and meniscus shading of transmitted light): brightfield and phase, not
+    darkfield (its petals are subtracted) nor fluorescence."""
+    return [c for c in colours if well_file.is_transmitted(c) and not is_darkfield(c)]
+
+
+def flatten_spec(flatten, colours=None) -> dict | None:
+    """``flatten`` made plain: None (off) or {'model', 'strength', 'colours'}
+    (``colours`` None: ``flatten_colours`` of ``colours``)."""
+    if not flatten:
+        return None
+    f = dict(FLATTEN_DEFAULT, **(flatten if isinstance(flatten, dict) else {}))
+    model = f.get('model') or 'auto'
+    if model not in dict(quark_stitch.FLAT_MODELS):
+        raise ValueError(f'flattening shape must be one of '
+                         f'{[m for m, _ in quark_stitch.FLAT_MODELS]}, not {model!r}')
+    strength = min(max(float(f.get('strength', 1.0)), 0.0), quark_stitch.MAX_STRENGTH)
+    chosen = f.get('colours')
+    if chosen is None:
+        chosen = flatten_colours(colours or ())
+    return {'model': model, 'strength': round(strength, 3), 'colours': list(chosen)}
+
+
+def tile_fix(gain=None, petals=None, flatten=None):
     """One correction of every tile of a colour: the darkfield petals
-    subtracted, then the flat field divided out (either may be None).
-    Returns the gain itself when there are no petals (None: nothing)."""
-    if petals is None:
+    subtracted, then the field flattened from itself by Quark (``flatten``:
+    {'model', 'strength'}: the lens / meniscus shading of that field), then
+    the flat field divided out (any may be None). Returns the gain itself
+    when there is nothing else (None: nothing)."""
+    if petals is None and not flatten:
         return gain
     import shading_models
+    model = (flatten or {}).get('model')
+    strength = float((flatten or {}).get('strength', 1.0))
 
     def fix(img):
-        img = petals.apply(img)
+        if petals is not None:
+            img = petals.apply(img)
+        if flatten:
+            img = _flatten(img, model, strength)
         return shading_models.divide(img, gain) if gain is not None else img
-    fix.words = petals.words + ('; one flat field of the run divided out'
-                                if gain is not None else '')
+    words = []
+    if petals is not None:
+        words.append(petals.words)
+    if flatten:
+        words.append(f'each field flattened by Quark ('
+                     f'{quark_stitch.FLAT_LABELS.get(model or "auto", model)}, '
+                     f'strength {strength:g})')
+    if gain is not None:
+        words.append('one flat field of the run divided out')
+    fix.words = '; '.join(words)
     return fix
 
 
 def run_fixes(cat: Catalogue, channels, selection: Selection | None = None, groups=None,
-              shading: bool = True, petals: bool = True, cancel=None) -> dict:
+              shading: bool = True, petals: bool = True, cancel=None,
+              flatten=None) -> dict:
     """Each colour's correction of every tile for the whole run, as the
     processing makes it: {colour: ``tile_fix`` or None} (darkfield: its
-    petals subtracted instead of a flat field; others: the flat field)."""
+    petals subtracted instead of a flat field; the colours of ``flatten``
+    (``flatten_spec``): each field flattened by Quark instead of the flat
+    field; others: the flat field)."""
+    spec = flatten_spec(flatten, channels)
+    if spec and not quark_stitch.available():
+        raise quark_stitch.QuarkUnavailable(quark_stitch.why_unavailable())
     out = {}
     for c in channels:
+        flat = spec if spec and c in spec['colours'] else None
         pet = process_petals(cat, c, selection, groups, cancel)[0] \
             if petals and is_darkfield(c) else None
         gain = process_gain(cat, c, selection, groups, cancel)[0] \
-            if shading and pet is None else None
-        out[c] = tile_fix(gain, pet)
+            if shading and pet is None and flat is None else None
+        out[c] = tile_fix(gain, pet, flat)
     return out
 
 
@@ -3590,7 +3639,8 @@ def process_run(cat: Catalogue, dest_root: str | None = None, channels=None, sha
                 stamp: str | None = None, ref=None, composite: bool = True,
                 ranges: dict | None = None, tints: dict | None = None,
                 timelapses: bool = True, composite_timelapses: bool = True,
-                stitched: bool = True, even: bool = True, petals: bool = True) -> str:
+                stitched: bool = True, even: bool = True, petals: bool = True,
+                flatten=None) -> str:
     """Every kept well of a run at every kept timepoint, shading-corrected
     and stitched as one picture, in a NEW folder inside the run's own folder,
     ``<run>/processed_<YYYYmmdd_HHMM>`` (owner's wish, 2026-12-22;
@@ -3671,17 +3721,26 @@ def process_run(cat: Catalogue, dest_root: str | None = None, channels=None, sha
     stitched = bool(stitched)
     if not (stitched or composite or timelapses):
         raise ValueError('nothing to make: switch on at least one product')
+    flat_spec = flatten_spec(flatten, channels)
+    if flat_spec is not None:
+        flat_spec['colours'] = [c for c in flat_spec['colours'] if c in channels]
+        if not flat_spec['colours']:
+            flat_spec = None
+    if flat_spec is not None and not quark_stitch.available():
+        raise ValueError('flattening the fields needs Quark, which is not installed here: '
+                         + quark_stitch.why_unavailable())
     settings = {'channels': list(channels), 'shading': bool(shading), 'level': int(level),
                 'rejected': sel.to_json()['rejected'], 'stitch_reference': reference,
                 'composite': composite, 'timelapse_channels': timelapses,
                 'timelapse_composite': composite_timelapses,
                 'keep_stitched': stitched, 'even_out': bool(even),
-                'darkfield_petals': bool(petals)}
+                'darkfield_petals': bool(petals), 'field_flatten': flat_spec}
     # (folders made before these were switches had them on)
     defaults = {'stitch_reference': 'auto', 'composite': False,
                 'timelapse_channels': True,
                 'timelapse_composite': len(channels) > 1,
-                'keep_stitched': True, 'even_out': False, 'darkfield_petals': False}
+                'keep_stitched': True, 'even_out': False, 'darkfield_petals': False,
+                'field_flatten': None}
     ranges_view = dict(ranges or {})        # (``ranges`` is the file's below)
     sources = _sources(cat)
     if carry_on:
@@ -3781,6 +3840,11 @@ def process_run(cat: Catalogue, dest_root: str | None = None, channels=None, sha
     if shading:
         for c in channels:
             _check(cancel)
+            if flat_spec is not None and c in flat_spec['colours']:
+                gains[c] = None         # (each field flattened by Quark instead)
+                doc['gains'].setdefault(c, 'not used: each field is flattened by Quark '
+                                           'instead')
+                continue
             if pets.get(c) is not None:
                 gains[c] = None         # (darkfield: the petals instead)
                 doc['gains'].setdefault(c, 'not used: the darkfield petals are subtracted '
@@ -3802,7 +3866,9 @@ def process_run(cat: Catalogue, dest_root: str | None = None, channels=None, sha
                     np.save(f, gain)
                 _swap(gpath + '.part', gpath)
     _write_json(side, doc)
-    fixes = {c: tile_fix(gains.get(c), pets.get(c)) for c in channels}
+    fixes = {c: tile_fix(gains.get(c), pets.get(c),
+                         flat_spec if flat_spec and c in flat_spec['colours'] else None)
+             for c in channels}
     evens: dict = {}
 
     def evening_of(g, t0):
@@ -4023,7 +4089,7 @@ def make_videos(cat: Catalogue, dest: str, wells, fmt: str = 'mp4', fps: float =
                 channels=None, shading: bool = True, selection: Selection | None = None,
                 ranges: dict | None = None, tints: dict | None = None, z=None,
                 size='1080p', status_cb=None, cancel=None, ref=None, even: bool = True,
-                petals: bool = True) -> list[dict]:
+                petals: bool = True, flatten=None) -> list[dict]:
     """One video per well in ``<dest>/videos/<well>_<fps>fps.<ext>``: the kept
     timepoints, the kept channels as a composite with fixed brightness
     (``ranges``; a colour without one: from the first frame), fitted to
@@ -4088,7 +4154,8 @@ def make_videos(cat: Catalogue, dest: str, wells, fmt: str = 'mp4', fps: float =
 
         def _stitched_frames(g, ts):
             if not gains:
-                gains.update(run_fixes(cat, channels, sel, None, shading, petals, cancel))
+                gains.update(run_fixes(cat, channels, sel, None, shading, petals, cancel,
+                                               flatten=flatten))
             lvl = auto_level(list(cat.groups[g].positions.values()), VIDEO_SIDE)
             for t in ts:
                 got = process_planes(cat, g, t, channels, gains, sel,
@@ -4121,7 +4188,8 @@ def make_videos(cat: Catalogue, dest: str, wells, fmt: str = 'mp4', fps: float =
                 n_t = len(times)
             else:
                 if not gains:
-                    gains.update(run_fixes(cat, channels, sel, None, shading, petals, cancel))
+                    gains.update(run_fixes(cat, channels, sel, None, shading, petals, cancel,
+                                               flatten=flatten))
                 lvl = auto_level(ps, HYPERSTACK_SIDE)
                 got_um = []
 
