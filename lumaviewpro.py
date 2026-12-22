@@ -114,6 +114,7 @@ from experiment_wizard import ExperimentWizardMixin
 from live_experiment_ui import LiveExperimentMixin
 from shading_tools_ui import ShadingToolsMixin
 from wizard_layout import WizardLayoutMixin
+from workspace_ui import WorkspaceMixin
 from run_review_ui import RunReviewMixin
 import run_review
 
@@ -293,7 +294,7 @@ class ColumnSplitter(Splitter):
 
 class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
                      ShadingToolsMixin, WizardLayoutMixin, RunReviewMixin,
-                     App):
+                     WorkspaceMixin, App):
     title = 'LumaViewPro Navigator'
 
     status_msg = StringProperty('Starting...')
@@ -6834,8 +6835,13 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
 
     def _collapsibles(self):
         import plate_navigator as pn
-        return [w for w in self.root.walk()
-                if isinstance(w, pn.Collapsible)] if self.root else []
+        if not self.root:
+            return []
+        found = [w for w in self.root.walk() if isinstance(w, pn.Collapsible)]
+        # (and the sections the workspace has taken out of the window)
+        for top in self.ws_hidden_widgets():
+            found += [w for w in top.walk() if isinstance(w, pn.Collapsible)]
+        return found
 
     # ------------------------------------------------ column dividers
 
@@ -8469,6 +8475,7 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
             'bit_depth': int(self.bit_depth_wanted),
             'live_design': self.live_to_settings(),
             'field_flatten': self.flat_to_settings(),
+            **self.ws_to_settings(),
         }
         try:
             acq.save_settings(payload)
@@ -8509,6 +8516,7 @@ class LumaViewProApp(ExperimentWizardMixin, LiveExperimentMixin,
         self.buffer_delete_on = bool(d.get('buffer_delete_on', True))
         self.live_from_settings(d)
         self.flat_from_settings(d)
+        self.ws_from_settings(d)
         self.zman_mode = ('centre' if d.get('zman_mode') == 'centre'
                           else 'ends')
         self.zman_order = ('channel' if d.get('zman_order') == 'channel'

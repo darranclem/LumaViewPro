@@ -89,6 +89,9 @@ class Collapsible(BoxLayout):
     title = StringProperty('')
     open = BooleanProperty(False)
     show_header = BooleanProperty(True)
+    # The section as a module of the workflow bar (workspaces.MODULES);
+    # '' for a section inside another.
+    module = StringProperty('')
 
     def __init__(self, **kwargs):
         self._body = None

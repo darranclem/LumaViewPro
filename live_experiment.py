@@ -167,6 +167,22 @@ def frap(colour: str = 'GREEN', bleach: str | None = None) -> Design:
     ])
 
 
+def flip(colour: str = 'GREEN', bleach: str | None = None,
+         cycles: int = 20) -> Design:
+    """Fluorescence loss in photobleaching: imaging and bleaching in turn,
+    ``cycles`` times, the loss of fluorescence followed in the drawn
+    region. The Lumascope lights the WHOLE field, so every bleach reaches
+    the whole field (no bleach spot): the loss measured is that of the
+    region under repeated whole-field bleaching, against a region or a cell
+    outside the field when one is wanted."""
+    bleach = bleach or colour
+    return Design(name='FLIP', repeats=max(int(cycles), 1), phases=[
+        Phase('image', 'Image', [colour], interval_s=1.0, frames=3),
+        Phase('stimulus', 'Bleach', light=bleach, current_ma=MAX_CURRENT_MA,
+              on_s=2.0),
+    ])
+
+
 def optogenetics(colour: str = 'RED', light: str = 'GREEN') -> Design:
     """Baseline, a train of activation pulses, then the response. The
     GREEN channel's light is the blue (about 470 nm) LED that drives

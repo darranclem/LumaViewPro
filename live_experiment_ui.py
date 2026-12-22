@@ -154,25 +154,8 @@ class LiveExperimentMixin:
         """'plate': the plate map in the image area and the plate panels;
         'single': the camera in the image area and the live experiment
         designer."""
-        mode = 'single' if mode == 'single' else 'plate'
-        if mode == 'single' and getattr(self, 'fmap_active', False):
-            # Leaving would close the wizard and lose the points set so far.
-            self._set_status('Finish or cancel the focus map (step 7) first; '
-                             '"Show camera view" under the image shows the '
-                             'camera')
-            return
-        self.view_mode = mode
-        if mode == 'plate':
-            self.set_map_big(not self.no_plate_on)
-            self._set_status('Plate mode: the plate map is the image area '
-                             '("Show camera view" under it for the camera)')
-        else:
-            if getattr(self, 'wiz_active', False):
-                self.wiz_close()
-            self.set_map_big(False)
-            self.live_refresh()
-            self._set_status('Single view: the camera fills the image area; '
-                             'LIVE EXPERIMENT on the right')
+        # (the workflow bar decides: workspace_ui.set_workspace)
+        self.set_workspace('live' if mode == 'single' else 'plate')
 
     def live_on_start(self):
         """From on_start: the designer as it was last, and plate mode."""
@@ -182,7 +165,10 @@ class LiveExperimentMixin:
             self.live_design = le.frap()
         self.live_refresh_files()
         Clock.schedule_once(lambda dt: self.live_rebuild(), 0)
-        Clock.schedule_once(lambda dt: self.set_view_mode('plate'), 0.5)
+        # The panels of every workspace are found first (all in the window
+        # then), then the workspace used last is opened.
+        Clock.schedule_once(lambda dt: self.ws_register(), 0)
+        Clock.schedule_once(lambda dt: self.set_workspace(self.workspace), 0.5)
         Clock.schedule_interval(self._live_plot_tick, 0.5)
 
     # ---------------------------------------------------- settings file
@@ -362,6 +348,8 @@ class LiveExperimentMixin:
             ('BLUE', 'GREEN', 'RED') else None
         if name == 'frap':
             self.live_design = le.frap(colour or 'GREEN')
+        elif name == 'flip':
+            self.live_design = le.flip(colour or 'GREEN')
         elif name == 'opto':
             self.live_design = le.optogenetics(colour or 'RED')
         else:

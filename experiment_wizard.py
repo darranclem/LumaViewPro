@@ -176,8 +176,8 @@ class ExperimentWizardMixin:
     # ---------------------------------------------------------- stepping
 
     def wiz_start(self):
-        if getattr(self, 'view_mode', 'plate') != 'plate':
-            self.set_view_mode('plate')
+        if getattr(self, 'workspace', 'plate') != 'plate':
+            self.set_workspace('plate')
         self.wiz_active = True
         self._wiz_goto(0)
         # The window stays as it is (controls left, plate map / camera in
@@ -194,10 +194,10 @@ class ExperimentWizardMixin:
                      None)
         if index is None:
             return
-        if getattr(self, 'view_mode', 'plate') != 'plate':
-            # The wizard panel is shown in plate mode only; the image area
+        if getattr(self, 'workspace', 'plate') != 'plate':
+            # The wizard panel is in HIGH THROUGHPUT only; the image area
             # stays as it is (the camera).
-            self.view_mode = 'plate'
+            self.set_workspace('plate', show_map=False)
         if self.wiz_active:
             self._wiz_leave()
         self.wiz_active = True

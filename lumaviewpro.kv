@@ -423,24 +423,40 @@ LumaViewProMainLayout:
             size_hint_x: None
             width: '180dp'
         FlatButton:
-            text: 'PLATE'
+            # the workflow bar (workspace_ui.py): LIVE
+            text: 'LIVE'
             size_hint_x: None
-            width: '64dp'
-            bold: app.view_mode == 'plate'
-            background_color: ACCENT if app.view_mode == 'plate' else PANEL2
-            on_press: app.set_view_mode('plate')
+            width: '56dp'
+            bold: app.workspace == 'live'
+            background_color: ACCENT if app.workspace == 'live' else PANEL2
+            on_press: app.set_workspace('live')
         FlatButton:
-            text: 'SINGLE VIEW'
+            # the workflow bar (workspace_ui.py): HIGH THROUGHPUT
+            text: 'HIGH THROUGHPUT'
             size_hint_x: None
-            width: '96dp'
-            bold: app.view_mode == 'single'
-            background_color: ACCENT if app.view_mode == 'single' else PANEL2
-            on_press: app.set_view_mode('single')
+            width: '124dp'
+            bold: app.workspace == 'plate'
+            background_color: ACCENT if app.workspace == 'plate' else PANEL2
+            on_press: app.set_workspace('plate')
         FlatButton:
-            text: 'DATA VIEWER'
+            # the workflow bar (workspace_ui.py): DYNAMIC
+            text: 'DYNAMIC'
             size_hint_x: None
-            width: '96dp'
-            on_press: app.open_data_viewer()
+            width: '80dp'
+            bold: app.workspace == 'dynamic'
+            background_color: ACCENT if app.workspace == 'dynamic' else PANEL2
+            on_press: app.set_workspace('dynamic')
+        FlatButton:
+            text: 'DATA'
+            size_hint_x: None
+            width: '56dp'
+            on_press: app.set_workspace('data')
+        FlatButton:
+            text: 'Modules...'
+            size_hint_x: None
+            width: '80dp'
+            color: (0.3, 0.85, 1.0, 1)
+            on_press: app.ws_modules_open()
         Label:
             text: 'Objective:'
             color: TXT_DIM
@@ -536,6 +552,7 @@ LumaViewProMainLayout:
 
                     Collapsible:
                         title: 'LAYOUT'
+                        module: 'layout'
                         FieldRow:
                             SmallInput:
                                 id: layout_name_input
@@ -559,6 +576,7 @@ LumaViewProMainLayout:
                     Collapsible:
                         id: live_panel
                         title: 'LIVE CHANNEL'
+                        module: 'live_channel'
                         open: True
                         FlatButton:
                             text: 'Next channel  >>'
@@ -707,6 +725,7 @@ LumaViewProMainLayout:
                     Collapsible:
                         id: channel_panel
                         title: 'AUTOFOCUS CHANNEL SETTINGS' if app.selected_channel == 'AF' else 'CHANNEL SETTINGS: ' + app.selected_channel
+                        module: 'channel_settings'
                         open: True
                         # ---- only while the Autofocus channel is the one shown
                         Collapsible:
@@ -870,6 +889,7 @@ LumaViewProMainLayout:
 
                     Collapsible:
                         title: 'CORRECTIONS (optional)'
+                        module: 'corrections'
                         FlatButton:
                             text: 'Focus surface: ' + ('ON' if app.use_surface_on else 'off')
                             background_color: ACCENT if app.use_surface_on else PANEL2
@@ -883,6 +903,7 @@ LumaViewProMainLayout:
 
                     Collapsible:
                         title: 'SHADING CORRECTION (optional)'
+                        module: 'shading'
                         WrapLabel:
                             text: 'Uneven illumination divided out. Off unless chosen; the raw images of a protocol run are never changed.'
                         FieldRow:
@@ -980,6 +1001,7 @@ LumaViewProMainLayout:
 
                     Collapsible:
                         title: 'SHADING / FIELD FLATTENING (Quark)'
+                        module: 'flatten'
                         WrapLabel:
                             text: 'The illumination of a picture measured from the picture itself (Quark), any picture: one field or stitched. Choose its shape, or let the picture choose; "Curve" is lens vignetting, "Circular" rings about the bright spot (lens, meniscus). Strength: how much is divided out (100 % = all; up to 200 % brightens a dark edge further).'
                             font_size: '10sp'
@@ -1109,6 +1131,7 @@ LumaViewProMainLayout:
 
                     Collapsible:
                         title: 'LOAD / WORK POSITION, COARSE FOCUS'
+                        module: 'load_work'
                         WrapLabel:
                             text: app.lens_pos_info
                             color: (0.3, 0.85, 1.0, 1)
@@ -1147,6 +1170,7 @@ LumaViewProMainLayout:
                     Collapsible:
                         id: af_panel
                         title: 'AUTOFOCUS'
+                        module: 'autofocus'
                         FlatButton:
                             text: 'Autofocus channel is live (settings: top of this column)' if app.live_channel == 'AF' else 'Show the Autofocus channel and its settings'
                             background_color: ACCENT if app.live_channel == 'AF' else PANEL2
@@ -1211,6 +1235,7 @@ LumaViewProMainLayout:
 
                     Collapsible:
                         title: 'FOCUS SURFACE'
+                        module: 'focus_surface'
                         FieldRow:
                             FlatButton:
                                 text: '+ point here'
@@ -1228,6 +1253,7 @@ LumaViewProMainLayout:
 
                     Collapsible:
                         title: 'Z-STACK'
+                        module: 'zstack'
                         PanelLabel:
                             text: '1. Set the stack by'
                         FieldRow:
@@ -1392,6 +1418,7 @@ LumaViewProMainLayout:
 
                     Collapsible:
                         title: 'TILE SCAN'
+                        module: 'tile_scan'
                         FieldRow:
                             PanelLabel:
                                 text: 'Rows'
@@ -1459,6 +1486,7 @@ LumaViewProMainLayout:
 
                     Collapsible:
                         title: 'EXPERIMENT TOOLS (from the wizard)'
+                        module: 'exp_tools'
                         PanelLabel:
                             text: 'Each opens that one tool in the wizard panel on the right, without running the whole wizard.'
                             height: '32dp'
@@ -1498,6 +1526,7 @@ LumaViewProMainLayout:
 
                     Collapsible:
                         title: 'PROTOCOL / TIMELAPSE'
+                        module: 'protocol'
                         PanelLabel:
                             text: 'Final destination (image data folder)'
                         SmallInput:
@@ -1614,6 +1643,7 @@ LumaViewProMainLayout:
 
                     Collapsible:
                         title: 'FAST TIME-LAPSE (one colour, here)'
+                        module: 'fast_tl'
                         WrapLabel:
                             text: app.fast_plan(app.selected_channel, fast_frames_input.text, fast_duration_input.text, fast_cycle_input.text, fast_lines_input.text, app.roi_on, app.roi_info)
                         FieldRow:
@@ -1667,6 +1697,7 @@ LumaViewProMainLayout:
 
                     Collapsible:
                         title: 'SAVED PROTOCOLS'
+                        module: 'saved_protocols'
                         PanelLabel:
                             text: 'Autosave directory'
                         SmallInput:
@@ -1714,6 +1745,7 @@ LumaViewProMainLayout:
 
                     Collapsible:
                         title: 'IMAGE SCALE / CENTERING'
+                        module: 'image_scale'
                         AccentButton:
                             text: 'Auto-calibrate centering (moves 0.1mm)'
                             on_press: app.calibrate_image_motion()
@@ -1812,9 +1844,9 @@ LumaViewProMainLayout:
             # experiment runs (and after it, until hidden).
             BoxLayout:
                 size_hint_y: None
-                height: '180dp' if (app.view_mode == 'single' and app.live_plot_shown) else 0
-                opacity: 1 if (app.view_mode == 'single' and app.live_plot_shown) else 0
-                disabled: not (app.view_mode == 'single' and app.live_plot_shown)
+                height: '180dp' if (app.workspace == 'dynamic' and app.live_plot_shown) else 0
+                opacity: 1 if (app.workspace == 'dynamic' and app.live_plot_shown) else 0
+                disabled: not (app.workspace == 'dynamic' and app.live_plot_shown)
                 spacing: '4dp'
                 RecoveryPlot:
                     id: live_plot
@@ -2054,9 +2086,10 @@ LumaViewProMainLayout:
                         # Plate mode: the wizard and the plate panels
                         Collapsible:
                             show_header: False
-                            open: app.view_mode == 'plate'
+                            open: True
                             Collapsible:
                                 title: 'EXPERIMENT SETUP WIZARD'
+                                module: 'wizard'
                                 open: True
                                 AccentButton:
                                     text: 'Set up an experiment...'
@@ -2902,6 +2935,7 @@ LumaViewProMainLayout:
 
                             Collapsible:
                                 title: 'PLATE NAVIGATOR'
+                                module: 'plate_nav'
                                 open: True
                                 FieldRow:
                                     height: '28dp'
@@ -2946,7 +2980,7 @@ LumaViewProMainLayout:
                                         background_color: ACCENT if app.map_flip_x else PANEL2
                                         on_press: app.toggle_map_flip()
                                 PanelLabel:
-                                    text: 'The plate map is the image area (PLATE mode). Ctrl + mouse wheel zooms, right-drag pans, the wheel alone focuses. The live image is drawn on the plate at its real size. Zoomed in, a double-click goes to the exact point.'
+                                    text: 'The plate map is the image area (HIGH THROUGHPUT). Ctrl + mouse wheel zooms, right-drag pans, the wheel alone focuses. The live image is drawn on the plate at its real size. Zoomed in, a double-click goes to the exact point.'
                                     height: '44dp'
                                     valign: 'top'
                                     text_size: self.width, None
@@ -2964,6 +2998,7 @@ LumaViewProMainLayout:
 
                             Collapsible:
                                 title: 'PLATE CALIBRATION'
+                                module: 'calibration'
                                 PanelLabel:
                                     text: app.cal_info
                                     height: '30dp'
@@ -3019,6 +3054,7 @@ LumaViewProMainLayout:
 
                             Collapsible:
                                 title: 'PROTOCOL POSITIONS'
+                                module: 'positions'
                                 PanelLabel:
                                     text: app.positions_info
                                     height: '30dp'
@@ -3089,9 +3125,10 @@ LumaViewProMainLayout:
                         # Single view: timed experiments at one place
                         Collapsible:
                             show_header: False
-                            open: app.view_mode == 'single'
+                            open: True
                             Collapsible:
-                                title: 'LIVE EXPERIMENT (FRAP, activation, optogenetics)'
+                                title: 'LIVE EXPERIMENT (FRAP, FLIP, activation, optogenetics)'
+                                module: 'live_exp'
                                 open: True
                                 WrapLabel:
                                     text: 'Phases run one after the other on one clock, at the place the stage is: imaging (one or more colours, a set time start to start, the whole frame, the drawn region or a strip of lines), stimulus (a light at a set current, one pulse or a train: bleaching or activation; the light of a colour is the LED that excites its dye, e.g. GREEN = the ~470 nm LED for GFP or channelrhodopsin; the Lumascope lights the whole field) and wait. The whole list can be repeated.'
@@ -3104,6 +3141,10 @@ LumaViewProMainLayout:
                                         text: 'FRAP'
                                         height: '26dp'
                                         on_press: app.live_preset('frap')
+                                    FlatButton:
+                                        text: 'FLIP'
+                                        height: '26dp'
+                                        on_press: app.live_preset('flip')
                                     FlatButton:
                                         text: 'Optogenetics'
                                         height: '26dp'
@@ -3205,6 +3246,7 @@ LumaViewProMainLayout:
 
                 Collapsible:
                     title: 'STAGE'
+                    module: 'stage'
                     open: True
                     Label:
                         text: app.stage_coord_str
