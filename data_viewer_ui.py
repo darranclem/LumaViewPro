@@ -48,8 +48,9 @@ colours cannot shift against each other; each colour is then flattened and
 levelled on its own; Auto = up to three colours together), "Shading
 correction" (one flat field per channel for the whole run), "Preview (this
 well, this timepoint)" (shown, not written) and "START processing (all
-wells, all timepoints)..." (a folder is asked for; ``data_viewer.process_run`` makes
-``<run>_processed_<time>`` in it: 1_stitched_flattened, 2_composite_slices,
+wells, all timepoints)..." (a folder is asked for, the run's own folder first;
+``data_viewer.process_run`` makes ``processed_<time>`` in it, elsewhere
+``<run>_processed_<time>``: 1_stitched_flattened, 2_composite_slices,
 3_timelapse_channels (one per channel per well),
 4_composite_timelapse (assembled from those, 2 channels or more). VIDEO has
 a format, a speed, the well shown or every well, and "START video(s)..."
@@ -2908,15 +2909,18 @@ class DataViewer:
             return True
         return False
 
-    def _run_parent(self, run) -> str:
+    def _run_folder(self, run) -> str:
+        """The run's own folder: where its processed files go (owner's
+        wish, 2026-12-22), in a folder ``processed_<time>``."""
         path = (run.path if run is not None else self.cat.root).rstrip('\\/')
-        return os.path.dirname(path) or path
+        return path if os.path.isdir(path) else (os.path.dirname(path) or path)
 
     def process_all(self):
         """Every kept well at every kept timepoint, shading-corrected (when
         on) and stitched as one picture, the ticked channels with their
-        look-up tables, in a NEW folder inside the one chosen
-        (``data_viewer.process_run``). Never in the run's own folders."""
+        look-up tables, in a NEW folder inside the one chosen, the run's
+        own folder first: ``<run>/processed_<time>``
+        (``data_viewer.process_run``). Never in the run's data folders."""
         if self.cat is None or not self.cat.groups or self.picture is not None:
             self.say_job('Open a run and show its Plate or a Well first')
             return
@@ -2994,9 +2998,10 @@ class DataViewer:
                                 _button('New folder', lambda: pick(False)),
                                 _button('Cancel', pop.dismiss)))
             pop.open()
-        self._choose_dest(self._run_parent(run),
-                          'Where the processed run goes (a new folder is made in it; not '
-                          'inside the run)', chosen)
+        self._choose_dest(self._run_folder(run),
+                          'Where the processed run goes: the run\'s own folder (a new '
+                          'folder processed_<time> is made in it), or another folder',
+                          chosen)
 
     def make_videos(self):
         """A video of the well shown, or one of every kept well, in
@@ -3060,11 +3065,16 @@ class DataViewer:
                         + ('from ' if d['from'].startswith('the ') else '') + f"{d['from']})"
                         + (f"; {d['note']}" if d['note'] else ''))
             self._run_job('Video' + ('' if len(wells) == 1 else 's'), fn)
-        start = self._last_out if os.path.isdir(self._last_out or '') else self._run_parent(run)
+        start = self._last_out if os.path.isdir(self._last_out or '') else ''
+        if not start:
+            # (the run's newest processed folder, else the run's own folder)
+            made = dv.processed_folders(self._run_folder(run))
+            start = made[-1] if made else self._run_folder(run)
         if os.path.basename(start) == dv.VIDEO_DIR:
             start = os.path.dirname(start)
-        self._choose_dest(start, 'Where the videos go (in a folder "videos" there; not inside '
-                                 'the run)', chosen)
+        self._choose_dest(start, 'Where the videos go (in a folder "videos" there): a '
+                                 'processed folder of the run, the run\'s own folder, or '
+                                 'another folder', chosen)
 
     def export(self, kind: str):
         if self.shown is None or self.cat is None:

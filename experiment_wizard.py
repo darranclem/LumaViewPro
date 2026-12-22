@@ -102,7 +102,7 @@ WIZARD_STEPS = [
      'colour for the whole run), stitched as one picture, composited and '
      'made into a time-lapse, and an MP4 video per well (untick "Videos" '
      'when MP4 / AVI videos are not needed). It all goes into a new folder '
-     'beside the run, <run>_processed_<date time>; the raw data is never '
+     'inside the run\'s folder, processed_<date time>; the raw data is never '
      'changed. It runs in the background; the live view can be used.'),
     ('save', 'Check, save and run',
      'Online compositing and stitching run while the experiment goes on: '

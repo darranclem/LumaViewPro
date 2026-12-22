@@ -72,6 +72,8 @@ OUTPUT_DIRS = frozenset({'quark', SHADING_OUT, FLATTEN_OUT, 'stitched', 'composi
                          'previews', 'shading', '_processing_planes'})
 # Copies written beside their original by an earlier version: not fields either.
 FLATTENED_SUFFIX = '_flattened'
+# A run's processed files (data_viewer.process_run): <run>/processed_<time>, not fields either.
+PROCESSED_PREFIX = 'processed_'
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _MODULE_DIR = os.path.join(_HERE, 'lib', 'quark')
 _module = None
@@ -275,9 +277,10 @@ def saved_corrected(folder: str) -> str:
 
 def _walk(folder: str):
     """``os.walk`` of a folder without the sub-folders that hold what was made from its images
-    (``OUTPUT_DIRS``)."""
+    (``OUTPUT_DIRS``, a run's ``processed_<time>`` folders)."""
     for root, dirs, files in os.walk(folder):
-        dirs[:] = sorted(d for d in dirs if d not in OUTPUT_DIRS)
+        dirs[:] = sorted(d for d in dirs if d not in OUTPUT_DIRS
+                         and not d.lower().startswith(PROCESSED_PREFIX))
         yield root, dirs, sorted(files)
 
 

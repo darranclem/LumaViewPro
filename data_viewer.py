@@ -560,8 +560,8 @@ class _Indexer:
             for d in sorted(dirs):
                 if d in PRODUCT_DIRS:
                     self._products(os.path.join(root, d))
-            dirs[:] = sorted((d for d in dirs if d not in SKIP_DIRS and d not in stores),
-                             key=_natural)
+            dirs[:] = sorted((d for d in dirs if d not in SKIP_DIRS and d not in stores
+                              and not is_processed_dir(d)), key=_natural)
             for d in sorted(stores, key=_natural):
                 self._well_file(root, d)
             for name in sorted(files, key=_natural):
@@ -2935,8 +2935,10 @@ def video_frames(cat: Catalogue | None, view: dict, steps, draw: dict | None = N
 # 2026-12-14): every well stitched as one picture at every timepoint, with
 # one flat field per colour divided out first, the colours with their
 # look-up tables; and videos of wells. Wells stay single entities: nothing
-# here puts several wells into one picture. Nothing is ever written into
-# the run.
+# here puts several wells into one picture. The processed files go INSIDE
+# the run's folder (owner's wish, 2026-12-22: raw and processed together),
+# in a folder of their own, ``<run>/processed_<time>``; nothing is written
+# anywhere else in the run, and never over the data.
 
 PROCESSED_FILE = 'processing.json'
 PROCESSED_FORMAT = 'lvp-processed-run-2'
@@ -2947,6 +2949,7 @@ SLICES_DIR = '2_composite_slices'          # t0001/<well>[_z01].tiff (z01/ for a
 TIMELAPSE_DIR = '3_timelapse_channels'     # <well>_<colour>_timelapse.tif, each colour
 COMPOSITE_DIR = '4_composite_timelapse'    # <well>_composite_timelapse.tif (2+ colours)
 VIDEO_DIR = 'videos'
+PROCESSED_PREFIX = 'processed_'            # <run>/processed_<YYYYmmdd_HHMM>
 VIDEO_SIDE = 2160           # a video frame is made from a picture about this size
 
 
@@ -2969,17 +2972,61 @@ def data_folders(cat: Catalogue) -> list[str]:
     return sorted(out)
 
 
+def run_folders(cat: Catalogue) -> list[str]:
+    """The folder of every run (without runs: the folder opened): where a
+    ``processed_<time>`` folder may be made."""
+    out = {_norm(r.path) for r in cat.runs.values() if r.path}
+    if not out and cat.root and os.path.isdir(cat.root):
+        out.add(_norm(cat.root))
+    return sorted(out)
+
+
+def is_processed_dir(name: str) -> bool:
+    """Whether a folder's name is that of processed files inside a run
+    (``processed_<time>``): never read as data."""
+    return str(name).lower().startswith(PROCESSED_PREFIX)
+
+
+def processed_place(cat: Catalogue, path: str) -> str | None:
+    """The run folder ``path`` belongs to as a place for processed files: the
+    run's folder itself, or a ``processed_...`` folder directly in it (and
+    anything inside that). None for everywhere else."""
+    for top in run_folders(cat):
+        if _norm(path) == top:
+            return top
+        if _inside(path, top):
+            first = os.path.relpath(_norm(path), top).split(os.sep)[0]
+            if is_processed_dir(first):
+                return top
+    return None
+
+
 def check_destination(cat: Catalogue, dest: str) -> str:
-    """``dest`` when new files may go there; ValueError when it is a run's
-    folder, one of its well / data folders, or anything inside them."""
+    """``dest`` when new files may go there: a folder outside the data, a
+    run's own folder (the processed files get a folder ``processed_<time>``
+    in it), or such a processed folder. ValueError for a run's well / data
+    folders and anything else inside a run."""
     if not dest or not str(dest).strip():
         raise ValueError('no folder chosen')
     dest = os.path.abspath(str(dest).strip().strip('"'))
+    if processed_place(cat, dest) is not None:
+        return dest
     for folder in data_folders(cat):
         if _inside(dest, folder):
-            raise ValueError(f'{dest} is inside the original data ({folder}): choose a '
-                             f'folder outside the run, nothing new is written into it')
+            raise ValueError(f'{dest} is inside the original data ({folder}): choose the '
+                             f'run\'s own folder (a folder {PROCESSED_PREFIX}<time> is made '
+                             f'in it) or a folder outside the run')
     return dest
+
+
+def processed_folders(run_dir: str) -> list[str]:
+    """The processed folders inside a run's folder, oldest first."""
+    try:
+        names = sorted(os.listdir(run_dir))
+    except OSError:
+        return []
+    return [os.path.join(run_dir, n) for n in names if is_processed_dir(n)
+            and os.path.isfile(os.path.join(run_dir, n, PROCESSED_FILE))]
 
 
 def run_of_groups(cat: Catalogue, groups=None, run: str | None = None) -> Run | None:
@@ -3003,9 +3050,18 @@ def processed_info(folder: str, cat: Catalogue | None = None, run: Run | None = 
         return None
     if cat is not None:
         src = (run or run_of_groups(cat)).path if (run or cat.runs) else cat.root
-        if _norm(str(doc.get('source', ''))) != _norm(src):
+        if not _of_source(folder, doc, src):
             return None
     return doc
+
+
+def _of_source(folder: str, doc: dict, source: str) -> bool:
+    """Whether a processed folder is of the run in ``source``: the run it
+    names, or the run it lies in (a run copied or moved with its processed
+    folder inside names the place it was made at)."""
+    return _norm(str(doc.get('source', ''))) == _norm(source) or (
+        is_processed_dir(os.path.basename(str(folder).rstrip('\\/')))
+        and _norm(os.path.dirname(str(folder).rstrip('\\/'))) == _norm(source))
 
 
 def eta_text(seconds: float) -> str:
@@ -3517,12 +3573,17 @@ def _assemble_composite(folder: str, cat: Catalogue, g: str, lapses: list[dict],
     return rec
 
 
-def processed_name(run_name: str, stamp: str | None = None) -> str:
+def processed_name(run_name: str | None = None, stamp: str | None = None) -> str:
+    """The processed folder's name: ``processed_<time>`` inside the run,
+    ``<run>_processed_<time>`` anywhere else (``run_name`` given)."""
     import time
-    return f'{_clean(run_name)}_processed_{stamp or time.strftime("%Y%m%d_%H%M")}'
+    stamp = stamp or time.strftime("%Y%m%d_%H%M")
+    if not run_name:
+        return f'{PROCESSED_PREFIX}{stamp}'
+    return f'{_clean(run_name)}_processed_{stamp}'
 
 
-def process_run(cat: Catalogue, dest_root: str, channels=None, shading: bool = True,
+def process_run(cat: Catalogue, dest_root: str | None = None, channels=None, shading: bool = True,
                 selection: Selection | None = None, timepoints=None, status_cb=None,
                 cancel=None, *, groups=None, run: str | None = None,
                 carry_on: bool = False, level: int = 0, max_pixels: float = FILE_PIXELS,
@@ -3531,7 +3592,9 @@ def process_run(cat: Catalogue, dest_root: str, channels=None, shading: bool = T
                 timelapses: bool = True, composite_timelapses: bool = True,
                 stitched: bool = True, even: bool = True, petals: bool = True) -> str:
     """Every kept well of a run at every kept timepoint, shading-corrected
-    and stitched as one picture, in a NEW folder
+    and stitched as one picture, in a NEW folder inside the run's own folder,
+    ``<run>/processed_<YYYYmmdd_HHMM>`` (owner's wish, 2026-12-22;
+    ``dest_root`` None or the run's folder), or, with another ``dest_root``,
     ``<dest_root>/<run folder's name>_processed_<YYYYmmdd_HHMM>``:
 
     - ``1_stitched_flattened/<well>/<well>_t0001.tiff`` ...: all kept colours
@@ -3580,16 +3643,20 @@ def process_run(cat: Catalogue, dest_root: str, channels=None, shading: bool = T
     ``carry_on``: ``dest_root`` IS a processed folder of this run made with
     the same settings; its finished files are left and the rest are made.
 
-    Nothing is written into the run (``check_destination``); every file goes
-    through ``.part``; a file that is there and is not one this folder's own
-    ``processing.json`` lists is never written over. Returns the folder."""
+    Nothing is written into the run outside that folder
+    (``check_destination``, and every path is checked against the data);
+    every file goes through ``.part``; a file that is there and is not one
+    this folder's own ``processing.json`` lists is never written over.
+    Returns the folder."""
     import time
     import online_processing as op
     sel = selection if selection is not None else Selection()
-    dest_root = check_destination(cat, dest_root)
     all_groups = list(cat.groups) if groups is None else list(groups)
     src = run_of_groups(cat, all_groups, run)
     source = src.path if src is not None else cat.root
+    if dest_root is None:
+        dest_root = source
+    dest_root = check_destination(cat, dest_root)
     groups = [g for g in sel.groups(all_groups) if sel.sites(cat, g)]
     channels = sel.keep_colours(cat.colours) if channels is None else \
         [c for c in channels if c in cat.colours]
@@ -3620,8 +3687,9 @@ def process_run(cat: Catalogue, dest_root: str, channels=None, shading: bool = T
     if carry_on:
         folder = dest_root
         doc = processed_info(folder)
-        if doc is None or _norm(str(doc.get('source', ''))) != _norm(source):
+        if doc is None or not _of_source(folder, doc, source):
             raise ValueError(f'{folder} is not a processed folder of this run')
+        doc['source'] = source
         other = [k for k, v in settings.items() if doc.get(k, defaults.get(k)) != v]
         if other:
             raise ValueError('that folder was made with other settings ('
@@ -3635,7 +3703,14 @@ def process_run(cat: Catalogue, dest_root: str, channels=None, shading: bool = T
         doc.setdefault('petals', {})
         doc.setdefault('evened', {})
     else:
-        name = processed_name(os.path.basename(source.rstrip('\\/')) or 'run', stamp)
+        place = processed_place(cat, dest_root)
+        if place is not None and place != _norm(dest_root):
+            # (a processed folder chosen for a new one: beside it, in the run)
+            dest_root = os.path.dirname(dest_root.rstrip('\\/'))
+            while processed_place(cat, dest_root) != _norm(dest_root):
+                dest_root = os.path.dirname(dest_root)
+        name = processed_name(None if place is not None else
+                              os.path.basename(source.rstrip('\\/')) or 'run', stamp)
         folder = os.path.join(dest_root, name)
         k = 2
         while os.path.exists(folder):
@@ -3666,7 +3741,10 @@ def process_run(cat: Catalogue, dest_root: str, channels=None, shading: bool = T
     originals = data_folders(cat)
 
     def guard(path):
-        if _norm(path) in sources or any(_inside(path, d) for d in originals):
+        # (only inside the processed folder, which may lie in the run's own
+        # folder but never in or over one of its data folders or files)
+        if _norm(path) in sources or not _inside(path, folder) or any(
+                _inside(path, d) and not _inside(folder, d) for d in originals):
             raise ValueError(f'{path} is in the original data: not written')
         rel = os.path.relpath(path, folder).replace('\\', '/')
         if os.path.exists(path) and rel not in mine and rel != PROCESSED_FILE \
@@ -3953,8 +4031,8 @@ def make_videos(cat: Catalogue, dest: str, wells, fmt: str = 'mp4', fps: float =
     scale bar bottom right. When ``dest`` is a processed folder of this run
     the frames come from its files; otherwise each frame is stitched (and
     shading-corrected, ``shading``; darkfield petals, ``petals``; the well
-    evened out, ``even``) as ``process_run`` would. Never inside
-    the run, never over a file. Returns ``video_tools.write``'s record of
+    evened out, ``even``) as ``process_run`` would. In the run
+    only in its own folder or a processed folder, never over a file. Returns ``video_tools.write``'s record of
     each video (with 'well' and 'from')."""
     import video_tools as vt
     sel = selection if selection is not None else Selection()

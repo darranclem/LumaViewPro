@@ -1,7 +1,8 @@
 """Processing a run into a NEW folder (data_viewer.process_run): every kept
 well at every kept timepoint, shading-corrected with one flat field per
 colour and stitched as one picture, the colours with their look-up tables;
-videos of wells; and that nothing is ever written into the run."""
+videos of wells; inside the run only in its own ``processed_<time>`` folder
+(owner's wish, 2026-12-22), never in or over its data."""
 
 from __future__ import annotations
 
@@ -160,10 +161,11 @@ def test_a_flat_field_that_is_refused_leaves_the_colour_as_stored(tmp_path, monk
                           plain['planes'][(0, 'BF')])
 
 
-def test_nothing_is_written_into_the_run(tmp_path):
+def test_nothing_is_written_into_the_runs_data_folders(tmp_path):
     folder, cat = run_and_cat(tmp_path, timepoints=1, planes=1)
     before = snapshot(folder)
-    inside = [folder, os.path.join(folder, 'B2'), os.path.join(folder, 'B2', 'new'),
+    inside = [os.path.join(folder, 'B2'), os.path.join(folder, 'B2', 'new'),
+              os.path.join(folder, 'B2', 'processed_x'),
               os.path.join(folder, 'viewer_export'), os.path.join(folder, 'anything', 'deep')]
     for dest in inside:
         with pytest.raises(ValueError, match='inside the original data'):
@@ -184,6 +186,7 @@ def test_nothing_is_written_into_the_run(tmp_path):
     assert len(both.runs) == 2
     with pytest.raises(ValueError):
         dv.check_destination(both, os.path.join(str(tmp_path / 'data'), 'protocol_2', 'x'))
+    assert dv.check_destination(both, os.path.join(str(tmp_path / 'data'), 'protocol_2'))
     out = dv.process_run(both, str(tmp_path / 'data'), run='protocol_2',
                          groups=[k for k, g in both.groups.items() if g.run == 'protocol_2'])
     assert os.path.basename(out).startswith('protocol_2_processed_')
@@ -484,10 +487,61 @@ def test_only_the_products_asked_for_are_kept(tmp_path):
     assert snapshot(folder) == before
 
 
-def test_processing_after_the_run_makes_everything_beside_the_run(tmp_path):
+def unprocessed(folder):
+    """The run's files without its processed folders and the lines the
+    processing adds to run.log."""
+    return {k: v for k, v in snapshot(folder).items()
+            if not dv.is_processed_dir(k.split(os.sep)[0]) and k != 'run.log'}
+
+
+def test_processed_files_go_into_a_folder_of_their_own_inside_the_run(tmp_path):
+    """Owner's wish, 2026-12-22: raw and processed together."""
+    folder, cat = run_and_cat(tmp_path, timepoints=3, planes=1)
+    before = snapshot(folder)
+    out = dv.process_run(cat, stamp='20261222_1000')
+    assert out == os.path.join(folder, 'processed_20261222_1000')
+    assert dv.process_run(cat, folder, stamp='20261222_1000') == out + '_2'
+    names = files_in(out)
+    assert stitched_in(names) == [f'{w}/{w}_t{t:04d}.tiff' for w in ('B2', 'C3')
+                                  for t in (1, 2, 3)]
+    assert read_doc(out)['complete'] is True
+    assert dv.processed_folders(folder) == [out, out + '_2']
+    # The run's own files: byte for byte as they were.
+    assert unprocessed(folder) == before
+    # Opened again, the run is the same: processed files are not read as data.
+    again = dv.open_folder(folder)
+    assert list(again.groups) == list(cat.groups) and again.colours == cat.colours
+    assert {g: sorted(v.positions) for g, v in again.groups.items()} == \
+        {g: sorted(v.positions) for g, v in cat.groups.items()}
+    assert dv._sources(again) == dv._sources(cat)
+    # It is carried on there, videos go into it, and a new one is made beside it.
+    assert dv.check_destination(again, out) == out
+    assert dv.process_run(again, out, carry_on=True) == out
+    assert dv.process_run(again, out, stamp='b') == os.path.join(folder, 'processed_b')
+    if vt.available()['avi']['ok']:
+        done = dv.make_videos(again, out, ['B2'], 'avi')
+        assert os.path.dirname(done[0]['path']) == os.path.join(out, 'videos')
+        assert done[0]['from'].startswith('the ')               # from the processed files
+    # Other code that reads a folder's tiles leaves the processed files out.
+    import quark_stitch
+    assert not [r for r, _d, _f in quark_stitch._walk(folder)
+                if 'processed_' in os.path.relpath(r, folder)]
+    # A run copied elsewhere with its processed folder inside: still its own.
+    import shutil
+    copy = str(tmp_path / 'elsewhere' / 'protocol_20261211_120000')
+    shutil.copytree(folder, copy)
+    moved = dv.open_folder(copy)
+    there = os.path.join(copy, 'processed_20261222_1000')
+    assert dv.processed_info(there, moved) is not None
+    assert dv.process_run(moved, there, carry_on=True) == there
+    assert unprocessed(folder) == before
+
+
+def test_processing_after_the_run_makes_everything_inside_the_run(tmp_path):
     """post_process.run_after (owner's wish, 2026-12-16): flattened,
     stitched, composited, time-lapses and (unless left out) videos, in a new
-    folder beside the run; the run is not changed."""
+    folder inside the run's folder (2026-12-22); the run's own files are not
+    changed."""
     import post_process
     folder, _ = run_and_cat(tmp_path, timepoints=3, planes=1)
     before = snapshot(folder)
@@ -495,8 +549,8 @@ def test_processing_after_the_run_makes_everything_beside_the_run(tmp_path):
     res = post_process.run_after(folder, video=False, log_cb=lines.append)
     assert res['error'] is None, res
     out = res['folder']
-    assert os.path.dirname(out) == os.path.dirname(folder)
-    assert os.path.basename(out).startswith(os.path.basename(folder) + '_processed_')
+    assert os.path.dirname(out) == folder
+    assert os.path.basename(out).startswith('processed_')
     names = files_in(out)
     assert stitched_in(names)
     assert [n for n in names if n.startswith(dv.SLICES_DIR + '/')]
@@ -504,7 +558,7 @@ def test_processing_after_the_run_makes_everything_beside_the_run(tmp_path):
     assert [n for n in names if n.startswith(dv.COMPOSITE_DIR + '/')]
     assert not [n for n in names if n.startswith('videos/')]
     assert res['videos'] == [] and any('time-lapses' in s for s in lines)
-    assert snapshot(folder) == before
+    assert unprocessed(folder) == before
     # a folder with nothing in it: said, nothing raised
     empty = tmp_path / 'data' / 'protocol_empty'
     empty.mkdir()

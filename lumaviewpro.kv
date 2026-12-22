@@ -2737,7 +2737,7 @@ LumaViewProMainLayout:
                                             background_color: ACCENT if app.post_video_on else PANEL2
                                             on_press: app.toggle_post_process('video')
                                         WrapLabel:
-                                            text: 'After the run: ' + app.post_process_text() + ('.' if not app.post_process_on else '. Into <folder the run is in>/<run>_processed_<date time>/ (videos in its videos/ folder). The raw data is kept as taken.') + ' ' + str(app.post_video_on)[:0]
+                                            text: 'After the run: ' + app.post_process_text() + ('.' if not app.post_process_on else '. Into <run folder>/processed_<date time>/ (videos in its videos/ folder). The raw data is kept as taken.') + ' ' + str(app.post_video_on)[:0]
 
                                     # ---- 11 save
                                     Collapsible:

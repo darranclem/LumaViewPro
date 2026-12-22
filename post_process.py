@@ -6,9 +6,10 @@ video per well, without anyone pressing a button.
 
 It is the data viewer's PROCESS job (``data_viewer.process_run``) with every
 product on, and its VIDEO job (``data_viewer.make_videos``) into the same
-folder: ``<folder the run is in>/<run>_processed_<YYYYmmdd_HHMM>/`` (the run
-itself is never written to), videos in its ``videos/``. Rejections made in
-the data viewer (``viewer_selection.json``) are honoured.
+folder, INSIDE the run's folder (owner's wish, 2026-12-22: raw and processed
+together): ``<run>/processed_<YYYYmmdd_HHMM>/``, videos in its ``videos/``.
+The run's own files are never changed. Rejections made in the data viewer
+(``viewer_selection.json``) are honoured.
 
 No Kivy here: ``run_after`` is called on a thread of its own by the app.
 """
@@ -42,9 +43,8 @@ def run_after(run_dir: str, *, video: bool = True, ref=None,
         if not cat.groups:
             raise ValueError('no images in the run')
         sel = _selection(dv, run_dir)
-        parent = os.path.dirname(os.path.abspath(run_dir))
         folder = dv.process_run(
-            cat, parent, shading=True, selection=sel, cancel=cancel,
+            cat, os.path.abspath(run_dir), shading=True, selection=sel, cancel=cancel,
             status_cb=lambda s: status_cb and status_cb(
                 f'PROCESSING AFTER THE RUN: {s}'),
             ref=ref, stitched=True, composite=True, timelapses=True,
