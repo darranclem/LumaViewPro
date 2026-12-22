@@ -359,3 +359,178 @@ def petals(fields) -> Petals:
         return petals_from_fields(fields)
     except ValueError:
         return petals_from_image(fields[0])
+
+
+# ------------------------------------------------- petals around a well
+#
+# In a well the darkfield ring light's LEDs are mirrored by the meniscus
+# and the wall: a ring of highlights around the WELL's centre, one per LED,
+# evenly spaced in angle (owner, 2026-12-22: "a repeating wave pattern,
+# there must be some way of mathematically isolating such a pattern";
+# 35 a turn in a 96-well plate at 4x). They differ from well to well and
+# drift as the meniscus changes, so they are measured on each picture from
+# their repetition alone:
+#
+#   the picture is unrolled around the well's centre (angle x radius); the
+#   strongest angular frequency gives the spacing; each petal is found, all
+#   are laid on one another and the MEDIAN taken: the specimen differs
+#   under every petal and drops out, the shape they share stays. That
+#   shape, at each petal's own brightness (per band of radii, robustly),
+#   never more than the light that is there above the level between
+#   petals, is subtracted. What only one petal has is left alone.
+
+RIM_THETA = 4096            # angles of the unrolled picture
+RIM_SIDE = 700              # radius in px the petals are measured at, at most
+RIM_FREQS = (15, 80)        # petals a turn looked for
+RIM_PEAK = 3.0              # the spacing's power over the typical power: a repetition
+RIM_FOUND = 0.5             # share of the places a petal must be found at
+RIM_BAND = (0.40, 0.85)     # radii (of the well's) the petals are located in
+RIM_COVER = 0.4             # share of that ring that must be in the picture
+RIM_BANDS = 6               # bands of radii, each with its own brightness
+
+
+@dataclass
+class RimPetals:
+    """The petals of one picture of a well, to subtract (``excess`` None:
+    none were found, ``words`` says why, the picture is left as it is)."""
+    excess: np.ndarray | None
+    count: int = 0
+    words: str = ''
+
+    def apply(self, img: np.ndarray) -> np.ndarray:
+        a = np.asarray(img)
+        if self.excess is None or self.excess.shape != a.shape:
+            return a
+        out = np.maximum(a.astype(np.float32) - self.excess, 0.0)
+        out[a == 0] = 0.0               # (the empty canvas stays empty)
+        return _to_dtype(out, a)
+
+
+def well_petals(img: np.ndarray, centre, radius: float) -> RimPetals:
+    """The repeating highlights around a well in a darkfield picture of it
+    (``centre`` (x, y) and ``radius`` of the well in the picture's px; zeros
+    are empty canvas). See above. Refused (``excess`` None) when too little
+    of the ring is in the picture or nothing repeats clearly."""
+    from scipy.ndimage import percentile_filter
+    from scipy.signal import find_peaks
+    a = np.asarray(img)
+    if a.ndim != 2:
+        raise ValueError('one plane at a time')
+    h, w = a.shape
+    R = float(radius)
+    if not (R > 20 and math.isfinite(R)):
+        return RimPetals(None, 0, 'petals: the well\'s outline is not known')
+    f = max(R / float(RIM_SIDE), 1.0)             # measured on a reduced copy
+    small = a.astype(np.float32)
+    if f > 1.0:
+        small = _resize(small, max(int(round(w / f)), 4), max(int(round(h / f)), 4))
+    sh, sw = small.shape
+    cx, cy, Rs = float(centre[0]) / f, float(centre[1]) / f, R / f
+    nth, nr = RIM_THETA, max(int(Rs), 16)
+    flags = cv2.WARP_POLAR_LINEAR + cv2.INTER_LINEAR
+    pol = cv2.warpPolar(small, (nr, nth), (cx, cy), nr, flags)
+    val = cv2.warpPolar((small > 0).astype(np.float32), (nr, nth), (cx, cy), nr, flags) > 0.99
+    b0, b1 = int(RIM_BAND[0] * nr), int(RIM_BAND[1] * nr)
+    if float(val[:, b0:b1].mean()) < RIM_COVER:
+        return RimPetals(None, 0, 'petals: too little of the well\'s ring is in the picture')
+
+    # The spacing: the strongest angular frequency of the ring.
+    seg = np.where(val[:, b0:b1], pol[:, b0:b1], np.nan)
+    seg = np.nan_to_num(seg - np.nanmean(seg, axis=0, keepdims=True))
+    spec = np.abs(np.fft.rfft(seg, axis=0)).mean(axis=1)
+    lo, hi = RIM_FREQS
+    k = lo + int(np.argmax(spec[lo:hi]))
+    strength = float(spec[max(k - 1, lo):k + 2].max() / max(np.median(spec[lo:hi]), 1e-9))
+    if strength < RIM_PEAK:
+        return RimPetals(None, 0, f'petals: nothing repeats around the well '
+                                  f'(strongest spacing {strength:.1f} x the typical)')
+    P = nth / float(k)
+
+    # The light above the level between the petals.
+    # (smooth, so measured on a copy reduced 8 x in angle and 4 x in radius)
+    pad = int(2 * P)
+    wrap = np.concatenate([pol[-pad:], pol, pol[:pad]])
+    red = cv2.resize(wrap, (max(nr // 4, 4), max(wrap.shape[0] // 8, 8)),
+                     interpolation=cv2.INTER_AREA)
+    base = percentile_filter(red, 20, size=(int(1.5 * P / 8.0) | 1, 1))
+    base = cv2.GaussianBlur(base, (0, 0), sigmaX=1, sigmaY=P / 24.0)
+    base = cv2.resize(base, (nr, wrap.shape[0]), interpolation=cv2.INTER_LINEAR)[pad:-pad]
+    E = np.where(val, pol - base, np.nan).astype(np.float32)
+
+    # Where the petals are (a place hidden by the specimen: evenly between).
+    s = np.nan_to_num(np.nanmean(np.where(val[:, b0:b1], E[:, b0:b1], np.nan), axis=1))
+    s3 = cv2.GaussianBlur(np.concatenate([s, s, s]).reshape(-1, 1).astype(np.float32),
+                          (0, 0), sigmaX=1, sigmaY=P / 8.0).ravel()
+    pk, _ = find_peaks(s3, distance=0.6 * P, prominence=0.15 * float(np.std(s3)))
+    pk = pk[(pk >= nth) & (pk < 2 * nth)] - nth
+    if len(pk) < max(RIM_FOUND * k, 4):
+        return RimPetals(None, 0, f'petals: only {len(pk)} of about {k} places show one')
+    pts = [float(pk[0])]
+    for p0, p1 in zip(list(pk), list(pk[1:]) + [pk[0] + nth]):
+        n = max(int(round((p1 - p0) / P)), 1)
+        pts += [p0 + (p1 - p0) * j / n for j in range(1, n + 1)]
+    pts = np.asarray(pts, dtype=np.float64)       # (the last is the first, a turn on)
+    n_pet = len(pts) - 1
+
+    # Every interval between two petals at one length (phase), laid on one another.
+    NP = max(int(round(P)), 8)
+    E3 = np.concatenate([E, E, E])
+
+    def cut(p0, p1):
+        x = np.linspace(p0, p1, NP, endpoint=False) + nth
+        i0 = np.floor(x).astype(int)
+        fr = (x - i0)[:, None]
+        return E3[i0] * (1 - fr) + E3[i0 + 1] * fr
+    stack = np.stack([cut(p0, p1) for p0, p1 in zip(pts[:-1], pts[1:])])
+    edges = np.linspace(0, nr, RIM_BANDS + 1).astype(int)
+    mid = (edges[:-1] + edges[1:]) / 2.0
+    amp = np.ones((n_pet, RIM_BANDS), dtype=np.float32)
+
+    def amp_r(i):
+        return np.interp(np.arange(nr), mid, amp[i]).astype(np.float32)
+    import warnings
+    T = None
+    for _ in range(4):
+        scaled = np.stack([stack[i] / np.maximum(amp_r(i), 0.05)[None, :]
+                           for i in range(n_pet)])
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')        # (radii outside the picture)
+            T = np.nan_to_num(np.nanmedian(scaled, axis=0)).astype(np.float32)
+        # Only what repeats: above the level between the petals at each radius.
+        T = np.clip(T - np.percentile(T, 15, axis=0)[None, :], 0, None)
+        T = cv2.GaussianBlur(T, (0, 0), 1.0)
+        top = float(np.percentile(T, 99))
+        if top <= 0:
+            return RimPetals(None, 0, 'petals: no shape the petals share')
+        strong = T > 0.35 * top
+        for i in range(n_pet):
+            for b in range(RIM_BANDS):
+                sl = slice(edges[b], edges[b + 1])
+                m = strong[:, sl] & np.isfinite(stack[i][:, sl])
+                if int(m.sum()) >= 30:
+                    # (the median ratio: specimen on a petal is an outlier)
+                    amp[i, b] = float(np.clip(
+                        np.median(stack[i][:, sl][m] / T[:, sl][m]), 0.0, 4.0))
+
+    M = np.zeros_like(pol)
+    for i, (p0, p1) in enumerate(zip(pts[:-1], pts[1:])):
+        i0, i1 = int(math.ceil(p0)), int(math.ceil(p1))
+        if i1 <= i0:
+            continue
+        ph = (np.arange(i0, i1) - p0) / (p1 - p0) * NP
+        j = np.clip(np.floor(ph).astype(int), 0, NP - 1)
+        fr = (ph - j)[:, None].astype(np.float32)
+        M[np.arange(i0, i1) % nth] = amp_r(i)[None, :] * (T[j] * (1 - fr)
+                                                         + T[(j + 1) % NP] * fr)
+    M = cv2.GaussianBlur(M, (0, 0), 1.0)
+    # Never more than the light that is there: nothing is made darker than
+    # the level between the petals.
+    M = np.minimum(M, np.clip(np.nan_to_num(E), 0, None))
+    ex = cv2.warpPolar(M, (sw, sh), (cx, cy), nr, flags + cv2.WARP_INVERSE_MAP)
+    if f > 1.0:
+        ex = _resize(ex, w, h, area=False)
+    ex = np.where(a > 0, np.clip(ex, 0, None), 0).astype(np.float32)
+    return RimPetals(ex, n_pet,
+                     f'darkfield petals around the well subtracted ({n_pet} a turn, found '
+                     f'from their repetition, {strength:.1f} x the typical; up to '
+                     f'{float(ex.max()):.0f} counts)')

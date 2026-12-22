@@ -874,10 +874,14 @@ class DataViewer:
         # (off by default, owner's rule 2026-12-22: what is made shows what
         # was acquired; switched on only when asked for)
         self.even_on = False            # PROCESS: each well evened out (meniscus)
-        self.petals_on = False          # PROCESS: darkfield petals subtracted
+        # (on: around a round well they are found from their repetition and
+        # a picture without any is left as it is, even_out.well_petals)
+        self.petals_on = True           # PROCESS: darkfield petals subtracted
         # PROCESS: each field flattened by Quark (lens / meniscus shading),
-        # for the colours in flatten_set (owner's wish, 2026-12-21)
-        self.flatten_on = False
+        # for the colours in flatten_set (owner's wish, 2026-12-21); ON by
+        # default for brightfield and phase (2026-12-22: it removes each
+        # tile's meniscus hot spot, which stitched showed as a double centre)
+        self.flatten_on = True
         self.flatten_model = 'auto'
         self.flatten_strength = 1.0
         self.flatten_set: set = set()
@@ -2609,6 +2613,18 @@ class DataViewer:
                                exclude=sel.tiles_of(prm['group']), anchor=prm.get('anchor'),
                                ref=prm.get('ref'))
             img = m.image
+            if prm.get('petals') and dv.is_darkfield(colour):
+                # As the processing does it: the ring light's highlights
+                # around a round well, found from their repetition.
+                circle = dv.well_circle(cat, prm['group'], m)
+                if circle is not None:
+                    import even_out
+                    self.say(f'Preview: {colour} petals around the well...')
+                    rim = even_out.well_petals(img, circle[:2], circle[2])
+                    img = rim.apply(img)
+                    m.how += '; ' + rim.words
+                    if rim.excess is None:
+                        self.say_job(f'Preview: {colour} {rim.words}')
             if prm.get('even') and dv.even_mode(colour) is not None:
                 anchor_t = (prm.get('anchor') or (None,))[0]
                 ev, words = dv.well_evening(cat, prm['group'], colour, sel, anchor_t, fix,

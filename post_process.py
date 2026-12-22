@@ -5,7 +5,11 @@ MEASURED from the tiles), stitched as one picture, composited and made into
 time-lapses, and (unless switched off) one MP4 video per well, without
 anyone pressing a button. Owner's rule (2026-12-22): everything made must
 show what was acquired, the videos must look like the raw data played, so
-nothing is evened out, no petals are subtracted and no shading is guessed.
+nothing is evened out and no shading is guessed. Two corrections that are
+measured from each picture are made: brightfield and phase fields are
+flattened by Quark (each tile's meniscus hot spot), and the darkfield ring
+light's highlights around a round well are taken out where they repeat
+(``even_out.well_petals``; a picture without any is left as it is).
 
 It is the data viewer's PROCESS job (``data_viewer.process_run``) with every
 product on, and its VIDEO job (``data_viewer.make_videos``) into the same
@@ -46,12 +50,16 @@ def run_after(run_dir: str, *, video: bool = True, ref=None,
         if not cat.groups:
             raise ValueError('no images in the run')
         sel = _selection(dv, run_dir)
+        # Brightfield and phase: each field flattened by Quark before
+        # stitching (each tile's meniscus hot spot; stitched, it showed as a
+        # double centre). Darkfield and fluorescence as acquired.
+        flatten = dict(dv.FLATTEN_DEFAULT) if dv.quark_stitch.available() else None
         folder = dv.process_run(
             cat, os.path.abspath(run_dir), shading=True, selection=sel, cancel=cancel,
             status_cb=lambda s: status_cb and status_cb(
                 f'PROCESSING AFTER THE RUN: {s}'),
             ref=ref, stitched=True, composite=True, timelapses=True,
-            composite_timelapses=True, even=False, petals=False)
+            composite_timelapses=True, even=False, petals=True, flatten=flatten)
         out['folder'] = folder
         say(f'PROCESSING AFTER THE RUN: flattened, stitched, composited and '
             f'time-lapses in {folder}')
@@ -59,7 +67,8 @@ def run_after(run_dir: str, *, video: bool = True, ref=None,
             wells = list(sel.groups(list(cat.groups)))
             vids = dv.make_videos(
                 cat, folder, wells, fmt=VIDEO_FORMAT, fps=VIDEO_FPS,
-                selection=sel, cancel=cancel, ref=ref, even=False, petals=False,
+                selection=sel, cancel=cancel, ref=ref, even=False, petals=True,
+                flatten=flatten,
                 status_cb=lambda s: status_cb and status_cb(
                     f'PROCESSING AFTER THE RUN, videos: {s}'))
             out['videos'] = [v.get('path') for v in vids if v.get('path')]

@@ -235,3 +235,70 @@ def test_player_render_keeps_brightness_fixed():
     b = tp.render({'BF': np.full((8, 8), 3000, np.uint16)}, ranges, {})
     assert ranges == first                              # the first frame's range is kept
     assert a.shape == (8, 8, 3) and b.shape == (8, 8, 3)
+
+
+def _well_with_petals(n=30, seed=5, petals=True):
+    """A darkfield picture of a round well (centre and radius known): a
+    specimen of small bright blobs at random places and, around the well,
+    ``n`` curved highlights, one per LED of the ring light, each with its
+    own brightness. Returns (picture, specimen alone, petals alone, centre,
+    radius)."""
+    rng = np.random.default_rng(seed)
+    h, w = 700, 900
+    cx, cy, R = 450.0, 350.0, 420.0
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    r = np.hypot(xx - cx, yy - cy)
+    th = np.arctan2(yy - cy, xx - cx)
+    spec = np.zeros((h, w), np.float32)
+    for _ in range(400):
+        x, y = rng.uniform(40, w - 40), rng.uniform(40, h - 40)
+        spec += rng.uniform(150, 500) * np.exp(-((xx - x) ** 2 + (yy - y) ** 2)
+                                               / (2 * rng.uniform(2, 5) ** 2))
+    base = 300.0 + 200.0 * np.exp(-(r / (0.5 * R)) ** 2)
+    pet = np.zeros((h, w), np.float32)
+    if petals:
+        amp = rng.uniform(0.6, 1.6, n)
+        for i in range(n):
+            # (curved: the angle of the highlight moves with the radius)
+            t0 = 2 * np.pi * i / n + 0.35 * (r / R - 0.6)
+            d = np.angle(np.exp(1j * (th - t0)))
+            pet += amp[i] * 400.0 * np.exp(-(d / 0.035) ** 2) \
+                * np.exp(-((r / R - 0.62) / 0.12) ** 2)
+    img = base + spec + pet + rng.normal(0, 6, (h, w)).astype(np.float32)
+    return (np.clip(img, 1, 4095).astype(np.uint16), spec, pet, (cx, cy), R)
+
+
+def test_the_petals_around_a_well_are_found_from_their_repetition_and_taken_out():
+    """Owner, 2026-12-22: "a repeating wave pattern, there must be some way
+    of mathematically isolating such a pattern". Unrolled around the well's
+    centre the petals repeat in angle; the shape they share is subtracted,
+    the specimen (different under every petal) is not."""
+    img, spec, pet, centre, R = _well_with_petals(30)
+    rp = even_out.well_petals(img, centre, R)
+    assert rp.excess is not None and 27 <= rp.count <= 33 and 'repetition' in rp.words
+    out = rp.apply(img).astype(np.float32)
+    assert out.dtype == np.float32 and rp.apply(img).dtype == img.dtype
+    lit = pet > 40                                   # where the petals were
+    left = np.abs(out - (img.astype(np.float32) - pet))[lit].mean()
+    assert left < 0.3 * pet[lit].mean()              # most of each petal is gone
+    # The specimen stays: where it is bright and no petal lies, nothing changed.
+    cells = (spec > 150) & (pet < 5)
+    assert np.abs(out - img)[cells].mean() < 0.03 * spec[cells].mean()
+    # Never darker than the level between the petals (no dark ghosts).
+    assert (out >= img.astype(np.float32) - rp.excess - 0.5).all()
+    assert rp.excess.min() >= 0 and (rp.excess <= img).all()
+    # The empty canvas stays empty.
+    holed = img.copy()
+    holed[:40] = 0
+    assert (even_out.well_petals(holed, centre, R).apply(holed)[:40] == 0).all()
+
+
+def test_a_well_without_petals_is_left_exactly_as_it_is():
+    img, _spec, _pet, centre, R = _well_with_petals(petals=False)
+    rp = even_out.well_petals(img, centre, R)
+    assert rp.excess is None and 'nothing repeats' in rp.words
+    assert rp.apply(img) is img or np.array_equal(rp.apply(img), img)
+    # Too little of the ring in the picture: refused as well.
+    part = even_out.well_petals(img[:120, :200], centre, R)
+    assert part.excess is None
+    assert even_out.well_petals(img, centre, 0).excess is None

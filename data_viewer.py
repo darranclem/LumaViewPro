@@ -3237,8 +3237,11 @@ def run_fixes(cat: Catalogue, channels, selection: Selection | None = None, grou
     out = {}
     for c in channels:
         flat = spec if spec and c in spec['colours'] else None
+        # (round wells: the petals are around each well, taken out of the
+        # stitched picture, ``process_planes(petals=)``; one pattern per
+        # field made them worse, 2026-12-22)
         pet = process_petals(cat, c, selection, groups, cancel)[0] \
-            if petals and is_darkfield(c) else None
+            if petals and is_darkfield(c) and not wells_are_round(cat, groups) else None
         gain = process_gain(cat, c, selection, groups, cancel)[0] \
             if shading and pet is None and flat is None else None
         out[c] = tile_fix(gain, pet, flat)
@@ -3309,11 +3312,64 @@ def well_evening(cat: Catalogue, group: str, colour: str, selection: Selection |
     return out
 
 
+def well_circle(cat: Catalogue, group: str, m: 'Mosaic'):
+    """The round well of ``group`` in the stitched picture ``m``: (centre x,
+    centre y, radius) in its pixels, from the plate as the run's wells and
+    stage positions give it (``fit_plate``); None when the group is not a
+    round well of a plate that could be fitted."""
+    g = cat.groups.get(group)
+    if g is None or not g.is_well:
+        return None
+    fits = cat.__dict__.setdefault('_plate_fits', {})
+    run = g.run if g.run in cat.runs else None
+    if run not in fits:
+        try:
+            fits[run] = fit_plate(cat, run)
+        except Exception:
+            fits[run] = None
+    fit = fits[run]
+    if fit is None or str(fit.shape).lower() != 'round':
+        return None
+    rc = well_rc(fit.true_name(g.name))
+    if rc is None or rc[0] >= fit.rows or rc[1] >= fit.cols:
+        return None
+    x, y = fit.centre_um(*rc)
+    if m.A is None:
+        X, Y = (x - m.ref[0]) / m.ref[2], (y - m.ref[1]) / m.ref[2]
+    else:
+        X, Y = -(np.asarray(m.A, dtype=np.float64) @ np.array([x - m.ref[0], y - m.ref[1]]))
+    um = m.um_per_px
+    if not um:
+        return None
+    return (float((X - m.origin_px[0]) / m.px_scale), float((Y - m.origin_px[1]) / m.px_scale),
+            float(0.5 * (fit.size_x_um + fit.size_y_um) / 2.0 / um))
+
+
+def wells_are_round(cat: Catalogue, groups=None) -> bool:
+    """Whether the wells' outlines are known circles: their darkfield
+    petals are then taken out around each well (``even_out.well_petals``)
+    and not as one pattern per field."""
+    for k in (groups if groups is not None else list(cat.groups)):
+        g = cat.groups.get(k)
+        if g is None or not g.is_well:
+            continue
+        run = g.run if g.run in cat.runs else None
+        fits = cat.__dict__.setdefault('_plate_fits', {})
+        if run not in fits:
+            try:
+                fits[run] = fit_plate(cat, run)
+            except Exception:
+                fits[run] = None
+        fit = fits[run]
+        return fit is not None and str(fit.shape).lower() == 'round'
+    return False
+
+
 def process_planes(cat: Catalogue, group: str, t: int, channels, gains: dict | None = None,
                    selection: Selection | None = None, *, level: int | None = 0,
                    max_pixels: float = FILE_PIXELS, z='all', anchor_t: int | None = None,
                    cancel=None, status_cb=None, ref=None, evening: dict | None = None,
-                   denoise: dict | None = None, fuse: bool = False):
+                   denoise: dict | None = None, fuse: bool = False, petals: bool = False):
     """One well at one timepoint as the processing makes it: each colour's
     flat field (``gains``: {colour: map, ``tile_fix`` or None}) divided out
     of every kept tile, then the tiles stitched as one picture (placed by the overlaps at
@@ -3330,7 +3386,10 @@ def process_planes(cat: Catalogue, group: str, t: int, channels, gains: dict | N
     colour's noise measured on its first picture of the well (pass the same
     dict for every timepoint: measured once, used for all) and taken out
     after the evening out. ``fuse``: with darkfield and brightfield (or phase
-    contrast), the fused picture as one more colour, ``enhance.FUSED``."""
+    contrast), the fused picture as one more colour, ``enhance.FUSED``.
+    ``petals``: a darkfield picture of a round well has the ring light's
+    highlights around the well taken out, measured on THAT picture from
+    their repetition (``even_out.well_petals``; they drift over a run)."""
     sel = selection if selection is not None else Selection()
     gone = sel.tiles_of(group)
     ps = [p for p in cat.groups[group].positions.values() if p.site not in gone]
@@ -3353,6 +3412,16 @@ def process_planes(cat: Catalogue, group: str, t: int, channels, gains: dict | N
                             max_pixels=max_pixels, cancel=cancel, status_cb=status_cb,
                             exclude=gone, anchor=anchor, ref=ref)
             img = m.image
+            rim = None
+            if petals and is_darkfield(c):
+                circle = well_circle(cat, group, m)
+                if circle is not None:
+                    import even_out
+                    try:
+                        rim = even_out.well_petals(img, circle[:2], circle[2])
+                        img = rim.apply(img)
+                    except Exception as e:      # the picture is left as it is
+                        rim = even_out.RimPetals(None, 0, f'petals not taken out ({e})')
             ev = (evening or {}).get(c)
             if ev is not None:
                 img = ev.apply(img)
@@ -3363,7 +3432,8 @@ def process_planes(cat: Catalogue, group: str, t: int, channels, gains: dict | N
             um = m.um_per_px
             geometry = geometry or m
             if k == len(zlist) // 2:
-                hows[c] = (m.how + (f'; {ev.words}' if ev is not None else '')
+                hows[c] = (m.how + (f'; {rim.words}' if rim is not None else '')
+                           + (f'; {ev.words}' if ev is not None else '')
                            + (f'; {dz.words}' if dz is not None else ''))
     hh = min(v.shape[0] for v in planes.values())
     ww = min(v.shape[1] for v in planes.values())
@@ -3986,7 +4056,7 @@ def process_run(cat: Catalogue, dest_root: str | None = None, channels=None, sha
         got = process_planes(cat, g, t, channels, fixes, sel, level=level,
                              max_pixels=max_pixels, anchor_t=t0, cancel=cancel,
                              ref=reference, evening=evening_of(g, t0),
-                             denoise=dn_state, fuse=fuse)
+                             denoise=dn_state, fuse=fuse, petals=petals)
         doc['denoised'].update(dn_state.get('words', {}))
         if got is None:
             if status_cb is not None:
@@ -4239,7 +4309,7 @@ def make_videos(cat: Catalogue, dest: str, wells, fmt: str = 'mp4', fps: float =
                                      z='mid' if z is None else z, anchor_t=ts[0],
                                      cancel=cancel, ref=ref,
                                      evening=evening_of(g, ts[0]),
-                                     denoise=dn_state, fuse=fuse)
+                                     denoise=dn_state, fuse=fuse, petals=petals)
                 if got is None:
                     continue
                 mid = len(got['z']) // 2
@@ -4278,7 +4348,7 @@ def make_videos(cat: Catalogue, dest: str, wells, fmt: str = 'mp4', fps: float =
                                              z='all' if z is None else z, anchor_t=ts[0],
                                              cancel=cancel, ref=ref,
                                              evening=evening_of(g, ts[0]),
-                                             denoise=dn_state, fuse=fuse)
+                                             denoise=dn_state, fuse=fuse, petals=petals)
                         if got is None:
                             continue
                         got_um.append(got['um_per_px'])
