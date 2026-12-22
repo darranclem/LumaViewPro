@@ -534,3 +534,97 @@ def well_petals(img: np.ndarray, centre, radius: float) -> RimPetals:
                      f'darkfield petals around the well subtracted ({n_pet} a turn, found '
                      f'from their repetition, {strength:.1f} x the typical; up to '
                      f'{float(ex.max()):.0f} counts)')
+
+
+# ------------------------------------------ what is left of a hot spot
+#
+# The meniscus' bright spot in a transmitted-light field is a bright core
+# with rings around it, beside the well's centre and often cut by the
+# field's edge. Flattening a field from itself (Quark) takes the broad part
+# out and leaves a little of the core and a darker ring beside it; stitched,
+# a well's fields showed that as "a slight double shadow" (owner,
+# 2026-12-22). A second pass: around the core's centre what is left
+# depends on the distance from it alone, the specimen on the direction as
+# well, so the MEDIAN around each circle is what is left, and is divided
+# out, out to ``SPOT_REACH`` of the field, fading to nothing there.
+
+SPOT_WINDOW = 0.12      # of the field's side: how far from where it must be it is looked for
+SPOT_SHIFT = 0.09       # the spot lies this share of the way from the well's centre to the field's
+SPOT_CORE = 1.25        # the core in the raw field: at least this over the field's lit level
+SPOT_REACH = 0.35       # of the field's side: how far the rings are evened out
+SPOT_LIMITS = (0.7, 1.4)  # no sample is changed by more
+
+
+def spot_place(well_centre, shape) -> tuple[float, float]:
+    """Where the hot spot must lie in a field of ``shape`` whose well's
+    centre is at ``well_centre`` (x, y in the field's px, may be outside):
+    beside the well's centre, a little toward the field's middle."""
+    h, w = shape[:2]
+    cx, cy = float(well_centre[0]), float(well_centre[1])
+    return (cx + SPOT_SHIFT * (w / 2.0 - cx), cy + SPOT_SHIFT * (h / 2.0 - cy))
+
+
+def hot_spot_rest(raw: np.ndarray, flat: np.ndarray, near) -> tuple[np.ndarray, str]:
+    """``flat`` (the field ``raw`` after its flattening) with what is left
+    of the hot spot's core and rings divided out; ``near``: where the spot
+    must lie (x, y in px, ``spot_place``). Returns (field, words); the field
+    is ``flat`` itself when no bright core is found there."""
+    a = np.asarray(raw, dtype=np.float32)
+    f = np.asarray(flat)
+    if a.ndim != 2 or a.shape != f.shape or near is None:
+        return f, ''
+    h, w = a.shape
+    side = float(max(h, w))
+    k = side / 950.0
+    if side < 64:
+        return f, ''
+    med = float(np.median(a))
+    if med <= 0:
+        return f, ''
+    lit0 = (cv2.GaussianBlur(a, (0, 0), max(4 * k, 1)) > 0.5 * med).astype(np.uint8)
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(lit0, connectivity=4)
+    if n <= 1:
+        return f, ''
+    lit = lab == 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))   # the inside of the well
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    # The compact bright core, looked for only where it must be.
+    dog = cv2.GaussianBlur(a, (0, 0), 14 * k) - cv2.GaussianBlur(a, (0, 0), 45 * k)
+    window = lit & (np.hypot(xx - float(near[0]), yy - float(near[1])) <= SPOT_WINDOW * side)
+    if int(window.sum()) < 50:
+        return f, ''
+    hy, hx = np.unravel_index(int(np.argmax(np.where(window, dog, -np.inf))), dog.shape)
+    level = float(np.median(a[lit]))
+    core = float(cv2.GaussianBlur(a, (0, 0), 6 * k)[hy, hx]) / max(level, 1e-6)
+    if core < SPOT_CORE:
+        return f, ''
+    r = np.hypot(xx - hx, yy - hy)
+    rmax = SPOT_REACH * side
+    nb = max(int(rmax / max(3 * k, 1)), 16)
+    idx = np.minimum((r / rmax * nb).astype(np.int32), nb)
+    fs = cv2.GaussianBlur(f.astype(np.float32), (0, 0), max(2 * k, 0.8))
+    prof = np.full(nb, np.nan, dtype=np.float64)
+    order = np.argsort(idx[lit], kind='stable')
+    vals, bins = fs[lit][order], idx[lit][order]
+    cuts = np.searchsorted(bins, np.arange(nb + 1))
+    for b in range(nb):
+        seg = vals[cuts[b]:cuts[b + 1]]
+        if seg.size > 40:
+            prof[b] = float(np.median(seg))
+    ok = np.isfinite(prof)
+    if int(ok.sum()) < nb // 2:
+        return f, ''
+    prof = np.interp(np.arange(nb), np.where(ok)[0], prof[ok])
+    far = float(np.median(prof[int(0.75 * nb):]))
+    if far <= 0:
+        return f, ''
+    prof = cv2.GaussianBlur(prof.reshape(1, -1).astype(np.float32), (0, 0), 1.5).ravel()
+    before = (float(prof.min()) / far - 1.0, float(prof.max()) / far - 1.0)
+    c = np.clip(far / np.maximum(prof, 1e-6), *SPOT_LIMITS)
+    c = 1.0 + (c - 1.0) * np.clip((1.0 - np.arange(nb) / float(nb)) / 0.25, 0.0, 1.0)
+    cmap = np.interp(r.ravel(), (np.arange(nb) + 0.5) * rmax / nb, c,
+                     right=1.0).reshape(h, w).astype(np.float32)
+    out = f.astype(np.float32) * cmap
+    if np.issubdtype(f.dtype, np.integer):
+        out = np.clip(np.rint(out), 0, np.iinfo(f.dtype).max)
+    return out.astype(f.dtype), (f'what was left of the hot spot at ({hx}, {hy}) evened out '
+                                 f'({100 * before[0]:+.1f} to {100 * before[1]:+.1f} % around it)')

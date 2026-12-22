@@ -302,3 +302,56 @@ def test_a_well_without_petals_is_left_exactly_as_it_is():
     part = even_out.well_petals(img[:120, :200], centre, R)
     assert part.excess is None
     assert even_out.well_petals(img, centre, 0).excess is None
+
+
+def _field_with_a_hot_spot(seed=7):
+    """A transmitted-light field (raw, and as a flattening left it): the
+    hot spot's core and rings beside the left edge, the wall dark on the
+    right, cells as small dark blobs. Returns (raw, flattened, what was
+    left of the spot as a factor, the spot's centre)."""
+    rng = np.random.default_rng(seed)
+    h = w = 600
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    hx, hy = 55.0, 300.0
+    r = np.hypot(xx - hx, yy - hy)
+    spot = 1.0 + 1.2 * np.exp(-(r / 40.0) ** 2) + 0.35 * np.exp(-((r - 150.0) / 40.0) ** 2)
+    cells = np.ones((h, w), np.float32)
+    for _ in range(150):
+        x, y = rng.uniform(0, w), rng.uniform(0, h)
+        cells -= 0.25 * np.exp(-((xx - x) ** 2 + (yy - y) ** 2) / (2 * rng.uniform(3, 6) ** 2))
+    wall = np.where(xx > 520, 0.15, 1.0).astype(np.float32)
+    raw = 1500.0 * spot * cells * wall + rng.normal(0, 8, (h, w))
+    # what the flattening left: a little of the core, a darker ring beside it
+    left = 1.0 + 0.09 * np.exp(-(r / 35.0) ** 2) - 0.05 * np.exp(-((r - 90.0) / 25.0) ** 2)
+    flat = 1500.0 * left * cells * wall + rng.normal(0, 8, (h, w))
+    return (np.clip(raw, 0, 4095).astype(np.uint16), np.clip(flat, 0, 4095).astype(np.uint16),
+            left, (hx, hy))
+
+
+def test_what_a_flattening_leaves_of_the_hot_spot_is_evened_out_around_it():
+    """Owner, 2026-12-22: "a small amount of the hotspot in the middle,
+    which has been over-corrected and is now a slight double shadow"."""
+    raw, flat, left, (hx, hy) = _field_with_a_hot_spot()
+    near = even_out.spot_place((30.0, 300.0), raw.shape)      # the well's centre, by the edge
+    assert abs(near[0] - 55.0) < 30 and abs(near[1] - 300.0) < 5
+    out, words = even_out.hot_spot_rest(raw, flat, near)
+    assert out.dtype == flat.dtype and 'hot spot' in words
+    lit = np.asarray(raw) > 700
+    yy, xx = np.mgrid[0:600, 0:600]
+    r = np.hypot(xx - hx, yy - hy)
+    truth = flat.astype(np.float32) / left                    # the field without what was left
+    for zone in (r < 25, (r > 75) & (r < 105)):               # the core, the darker ring
+        m = zone & lit
+        before = abs(float(np.mean(flat[m] / truth[m])) - 1.0)
+        after = abs(float(np.mean(out[m] / truth[m])) - 1.0)
+        assert before > 0.03 and after < 0.35 * before
+    # Far from the spot nothing is changed; the cells keep their depth.
+    far = (r > 0.36 * 600) & lit
+    assert np.array_equal(out[far], flat[far])
+    # No bright core where it must be: the field is left exactly as it is.
+    dull = np.full_like(raw, 1500)
+    same, said = even_out.hot_spot_rest(dull, flat, near)
+    assert same is flat and said == ''
+    # A core far from where it must be is not taken for it.
+    assert even_out.hot_spot_rest(raw, flat, (450.0, 80.0))[0] is flat
+    assert even_out.hot_spot_rest(raw, flat, None)[0] is flat

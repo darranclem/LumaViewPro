@@ -687,3 +687,30 @@ def test_round_wells_get_no_field_pattern_of_petals(tmp_path, monkeypatch):
     monkeypatch.setattr(dv, 'wells_are_round', lambda cat, groups=None: False)
     with pytest.raises(AssertionError, match='field pattern'):
         dv.process_run(cat, str(tmp_path / 'out2'), petals=True)
+
+
+def test_a_flattened_tile_is_told_where_its_hot_spot_must_be(tmp_path, monkeypatch):
+    """The second pass after Quark's flattening (``even_out.hot_spot_rest``)
+    looks for the hot spot only beside the well's centre: every tile's
+    correction is given that place; a correction that does not flatten is
+    called as before."""
+    import even_out
+    folder, cat = run_and_cat(tmp_path, timepoints=1, planes=1)
+    p = next(iter(cat.groups['B2'].positions.values()))
+    img = dv.read_plane(p, 'BF', 0, None, 0)
+    got = []
+
+    def flat(img, spot=None):
+        got.append(spot)
+        return img
+    flat.wants_spot = True
+    monkeypatch.setattr(dv, 'spot_hint', lambda cat, p, shape: (12.0, 34.0))
+    assert dv._fix_tile(flat, img, cat, p) is img and got == [(12.0, 34.0)]
+    plain = []
+    assert dv._fix_tile(lambda im: plain.append(1) or im, img, cat, p) is img and plain == [1]
+    # The run's correction asks for it exactly when it flattens.
+    assert dv.tile_fix(None, None, {'model': 'auto', 'strength': 1.0}).wants_spot is True
+    assert 'hot spot' in dv.tile_fix(None, None, {'model': 'auto', 'strength': 1.0}).words
+    # Where it must be: beside the well's centre, a little toward the field's middle.
+    x, y = even_out.spot_place((0.0, 50.0), (100, 200))
+    assert 0 < x < 20 and y == 50.0

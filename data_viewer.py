@@ -1660,6 +1660,46 @@ def _flatten(img: np.ndarray, model=None, strength: float = 1.0) -> np.ndarray:
         return img                  # too dark to measure: as it is
 
 
+def spot_hint(cat: 'Catalogue', p: 'Position', shape):
+    """Where the meniscus' hot spot must lie in a picture of tile ``p`` of
+    ``shape`` (any reduced level): (x, y) in its px, beside its round well's
+    centre (``even_out.spot_place``); None when the tile is not of a round
+    well of a fitted plate, or the well's centre is far outside the tile."""
+    g = cat.groups.get(p.group)
+    if g is None or not g.is_well or not p.xy_known or not p.um:
+        return None
+    fits = cat.__dict__.setdefault('_plate_fits', {})
+    run = g.run if g.run in cat.runs else None
+    if run not in fits:
+        try:
+            fits[run] = fit_plate(cat, run)
+        except Exception:
+            fits[run] = None
+    fit = fits[run]
+    if fit is None or str(fit.shape).lower() != 'round':
+        return None
+    rc = well_rc(fit.true_name(g.name))
+    if rc is None or rc[0] >= fit.rows or rc[1] >= fit.cols:
+        return None
+    import even_out
+    x, y = fit.centre_um(*rc)
+    h, w = shape[:2]
+    k = w / float(p.shape[1])                   # this picture's px per level-0 px
+    cx = w / 2.0 + (x - p.x_um) / p.um * k
+    cy = h / 2.0 + (y - p.y_um) / p.um * k
+    if not (-0.25 * w <= cx <= 1.25 * w and -0.25 * h <= cy <= 1.25 * h):
+        return None
+    return even_out.spot_place((cx, cy), (h, w))
+
+
+def _fix_tile(shade_fn, img, cat, p):
+    """A tile's correction made, with where its hot spot must be when the
+    correction asks for it (``tile_fix``)."""
+    if getattr(shade_fn, 'wants_spot', False):
+        return shade_fn(img, spot_hint(cat, p, img.shape))
+    return shade_fn(img)
+
+
 def _shader(cat, colour, shading, groups, t, z, cancel, model=None, skip=()):
     """(function tile -> corrected tile, words). ``shading`` may be a gain
     map itself (one flat field measured elsewhere, ``process_gain``)."""
@@ -1867,7 +1907,7 @@ def _well_mosaic(cat, well, positions, colour, t, z, level, method, shading, max
     def read(p, lvl):
         img = read_plane(p, colour, t, z, lvl)
         if img is not None and shade_fn is not None:
-            img = shade_fn(img)
+            img = _fix_tile(shade_fn, img, cat, p)
         return img
 
     if use_quark:
@@ -2049,7 +2089,7 @@ def _seamless_mosaic(cat: Catalogue, well: str, positions, colour, t, z, level, 
         if img is None:
             continue
         if shade_fn is not None:
-            img = shade_fn(img)
+            img = _fix_tile(shade_fn, img, cat, p)
         if k > 1:
             img = _resize(img, max(img.shape[1] // k, 1), max(img.shape[0] // k, 1))
         if img.shape != shape:
@@ -2292,7 +2332,7 @@ def plate_overview(cat: Catalogue, colour: str, t: int = 0, z=None,
             return None
         img = read_plane(p, colour, t, z, lvl)
         if img is not None and shade_fn is not None:
-            img = shade_fn(img)
+            img = _fix_tile(shade_fn, img, cat, p)
         return img
 
     canvas, rects, origin = _assemble(positions, read, px_scale, level_for, A, cancel,
@@ -3204,19 +3244,31 @@ def tile_fix(gain=None, petals=None, flatten=None):
     model = (flatten or {}).get('model')
     strength = float((flatten or {}).get('strength', 1.0))
 
-    def fix(img):
+    def fix(img, spot=None):
         if petals is not None:
             img = petals.apply(img)
         if flatten:
+            raw = img
             img = _flatten(img, model, strength)
+            if spot is not None and img is not raw:
+                # (a second pass: what Quark leaves of the meniscus' hot
+                # spot, a little core and a darker ring, "a slight double
+                # shadow" once stitched; even_out.hot_spot_rest)
+                import even_out
+                try:
+                    img = even_out.hot_spot_rest(raw, img, spot)[0]
+                except Exception:
+                    pass                # the field as Quark flattened it
         return shading_models.divide(img, gain) if gain is not None else img
+    fix.wants_spot = bool(flatten)
     words = []
     if petals is not None:
         words.append(petals.words)
     if flatten:
         words.append(f'each field flattened by Quark ('
                      f'{quark_stitch.FLAT_LABELS.get(model or "auto", model)}, '
-                     f'strength {strength:g})')
+                     f'strength {strength:g}), then what is left of the hot spot beside '
+                     f'the well\'s centre evened out around it')
     if gain is not None:
         words.append('one flat field of the run divided out')
     fix.words = '; '.join(words)
