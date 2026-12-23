@@ -696,11 +696,18 @@ WELL_SIDE = 512             # px: the light is measured on a copy this size at m
 WELL_RING = 2.0             # px (of that copy): width of the rings at the core, growing by
 WELL_GROW = 0.03            # ... this share of the radius
 WELL_CORE = 0.06            # of the field's side: how far from where it must be the core is looked for
+WELL_DOT = 0.035            # of the side: darkfield's dot is looked for this far from brightfield's core
 WELL_FINE = 0.06            # of the side: the core and its rings, kept fine out to here
 WELL_HARMONIC = 0.15        # of the side: rings wider than this may lean to one side
 WELL_LIMITS = (1 / 3.0, 3.0)  # a divided field changes no sample by more
 WELL_INSIDE = 0.97          # of the well's radius: the light is measured and corrected inside
 WELL_ZONE = (0.45, 0.75)    # of the radius: the ring whose light is the level kept
+
+
+def bright_own(mode: str) -> bool:
+    """Whether the meniscus' core is bright in a channel's own picture
+    (transmitted light) or a dark dot (darkfield)."""
+    return mode == 'divide'
 
 
 @dataclass
@@ -852,6 +859,19 @@ def well_field(img: np.ndarray, well_centre, radius: float, near=None,
         gi = g[inside]
         if float(g.ravel()[j]) > 3.0 * 1.4826 * float(np.median(np.abs(gi - np.median(gi)))):
             c, found = (float(j % w), float(j // w)), True
+    if look is not a and not bright_own(mode) and found:
+        # Darkfield led by brightfield: the dark dot is the same axis seen
+        # in darkfield, but lay up to 10 px beside brightfield's core, and
+        # taken out about that the dot stayed (seen in the first 30 - 40
+        # timepoints of the 18 Dec run). The dot itself is looked for, only
+        # in a small window about brightfield's core.
+        g2 = cv2.GaussianBlur(a, (0, 0), 12 * k) - cv2.GaussianBlur(a, (0, 0), 3 * k)
+        win2 = inside & (np.hypot(xx - c[0], yy - c[1]) <= WELL_DOT * side)
+        if int(win2.sum()) > 10:
+            j2 = int(np.argmax(np.where(win2, g2, -np.inf)))
+            gi2 = g2[inside]
+            if float(g2.ravel()[j2]) > 3.0 * 1.4826 * float(np.median(np.abs(gi2 - np.median(gi2)))):
+                c = (float(j2 % w), float(j2 // w))
     # Twice: about the core (its rings are fine), then, on what that
     # leaves, about the well's centre (the bowl's edge is a circle about
     # the well, a little beside the core: about the core alone it left a
