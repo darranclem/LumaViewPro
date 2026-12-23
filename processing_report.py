@@ -621,6 +621,11 @@ table.params td:first-child{color:var(--soft)}
 figure{margin:16px 0}
 figure img{width:100%;border:1px solid var(--line);border-radius:8px;display:block}
 figcaption{font-size:13px;color:var(--soft);margin-top:6px}
+figcaption.ft{font-size:14.5px;font-weight:600;color:var(--ink);margin:0 0 6px}
+figure img{cursor:zoom-in}
+#lb{display:none;position:fixed;inset:0;background:rgba(10,14,20,.92);z-index:9;align-items:center;justify-content:center;cursor:zoom-out;overflow:auto}
+#lb img{max-width:none;width:auto;max-height:none;border:0;border-radius:0}
+#lb.fit img{max-width:98vw;max-height:98vh}
 code{font-family:Consolas,"SFMono-Regular",monospace;font-size:13px;background:#eef1f4;padding:1px 5px;border-radius:4px;overflow-wrap:anywhere}
 details{margin:10px 0}summary{cursor:pointer;color:var(--accent);font-weight:600}
 footer{margin-top:44px;padding-top:14px;border-top:1px solid var(--line);color:var(--soft);font-size:12.5px}
@@ -640,74 +645,235 @@ def _card(k, v, d='') -> str:
             + (f'<div class="d">{_e(d)}</div>' if d else '') + '</div>')
 
 
-def figure(folder: str, doc: dict, cat=None, side: int = 620) -> tuple[str, str] | None:
-    """One well before and after, every channel: (JPEG as base64, caption).
-    The middle timepoint of the first well; "as acquired" is the tiles
-    stitched with no correction. None when it cannot be made."""
-    try:
-        import cv2
-        import numpy as np
-        import tifffile
-        import data_viewer as dv
-        recs = [r for r in doc.get('files', ()) if not r.get('removed')]
-        if not recs:
-            return None
-        well = recs[0]['well']
-        mine = sorted((r for r in recs if r['well'] == well), key=lambda r: int(r['timepoint']))
-        rec = mine[len(mine) // 2]
-        path = os.path.join(folder, *str(rec['file']).split('/'))
-        if not os.path.isfile(path):
-            return None
-        if cat is None:
-            cat = dv.open_folder(doc.get('source') or '')
-        cols = list(rec['colours'])
-        zs = list(rec.get('z_planes') or [1])
-        t = int(rec['timepoint']) - 1
-        sel = dv.Selection.from_json({'rejected': doc.get('rejected') or {}})
-        raw_cols = [c for c in cols if c in cat.colours]
-        ps = list(cat.groups[well].positions.values())
-        raw = dv.process_planes(cat, well, t, raw_cols, None, sel, level=dv.auto_level(ps, 2 * side),
-                                max_pixels=float(2 * side) ** 2 * 2, z='mid',
-                                anchor_t=int(mine[0]['timepoint']) - 1) if raw_cols else None
-        inner = dv.well_inner(cat, well)
+FIG_WELLS = 6           # wells shown before and after, at most
+FIG_SIDE = 760          # px: width of one panel
+DETAIL = 0.22           # of the well's picture: the side of the magnified region
 
-        def show(a, label):
-            a = np.asarray(a, dtype=np.float32)
-            lo, hi = dv.auto_range(a, inner=inner)
-            im = np.clip((a - lo) / max(hi - lo, 1e-6) * 255, 0, 255).astype(np.uint8)
-            k = side / float(max(im.shape))
-            im = cv2.resize(im, (max(int(im.shape[1] * k), 1), max(int(im.shape[0] * k), 1)),
-                            interpolation=cv2.INTER_AREA)
-            im = cv2.cvtColor(im, cv2.COLOR_GRAY2BGR)
-            cv2.rectangle(im, (0, 0), (im.shape[1], 24), (255, 255, 255), -1)
-            cv2.putText(im, label, (8, 17), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (40, 40, 40), 1,
-                        cv2.LINE_AA)
-            return im
-        rows = []
-        with tifffile.TiffFile(path) as tf:
-            for ci, c in enumerate(cols):
-                done = show(tf.pages[(len(zs) // 2) * len(cols) + ci].asarray(), f'{c}: processed')
-                if raw is not None and c in raw['colours']:
-                    before = show(raw['planes'][(0, c)], f'{c}: as acquired (tiles stitched only)')
-                    before = cv2.resize(before, (done.shape[1], done.shape[0]))
-                else:
-                    before = np.full_like(done, 245)
-                    cv2.putText(before, f'{c}: computed channel', (8, 17),
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (40, 40, 40), 1, cv2.LINE_AA)
-                gap = np.full((done.shape[0], 8, 3), 255, np.uint8)
-                rows.append(np.hstack([before, gap, done]))
-        w = min(r.shape[1] for r in rows)
-        sheet = np.vstack([np.vstack([r[:, :w], np.full((8, w, 3), 255, np.uint8)]) for r in rows])
-        ok, buf = cv2.imencode('.jpg', sheet, [cv2.IMWRITE_JPEG_QUALITY, 82])
-        if not ok:
-            return None
-        cap = (f'Well {well}, timepoint {rec["timepoint"]}: each channel as acquired (left; tiles '
-               f'placed and blended, no correction) and as processed (right). Each panel is '
-               f'displayed between the 0.5th and 99.8th percentiles of its own central region, so '
-               f'the two panels of a pair do not share a grey scale.')
-        return base64.b64encode(buf.tobytes()).decode('ascii'), cap
+
+def _jpeg(img) -> str:
+    import cv2
+    ok, buf = cv2.imencode('.jpg', img, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    return base64.b64encode(buf.tobytes()).decode('ascii') if ok else ''
+
+
+def _panel(a, label: str, side: int, inner=None):
+    """A grey picture of ``a`` scaled between the 0.5th and 99.8th
+    percentiles of its middle (``inner``), ``side`` px wide, labelled."""
+    import cv2
+    import numpy as np
+    import data_viewer as dv
+    a = np.asarray(a, dtype=np.float32)
+    lo, hi = dv.auto_range(a, inner=inner)
+    im = np.clip((a - lo) / max(hi - lo, 1e-6) * 255, 0, 255).astype(np.uint8)
+    k = side / float(im.shape[1])
+    im = cv2.resize(im, (side, max(int(round(im.shape[0] * k)), 1)),
+                    interpolation=cv2.INTER_AREA if k < 1 else cv2.INTER_CUBIC)
+    im = cv2.cvtColor(im, cv2.COLOR_GRAY2BGR)
+    cv2.rectangle(im, (0, 0), (im.shape[1], 26), (255, 255, 255), -1)
+    cv2.putText(im, label, (8, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (30, 30, 30), 1, cv2.LINE_AA)
+    return im
+
+
+def _sheet(rows):
+    """Panels in rows (lists of pictures of one height each), white gaps."""
+    import numpy as np
+    out = []
+    for r in rows:
+        h = min(p.shape[0] for p in r)
+        parts = []
+        for i, p in enumerate(r):
+            if i:
+                parts.append(np.full((h, 10, 3), 255, np.uint8))
+            parts.append(p[:h])
+        out.append(np.hstack(parts))
+    w = max(r.shape[1] for r in out)
+    padded = []
+    for r in out:
+        if r.shape[1] < w:
+            r = np.hstack([r, np.full((r.shape[0], w - r.shape[1], 3), 255, np.uint8)])
+        padded.append(r)
+        padded.append(np.full((10, w, 3), 255, np.uint8))
+    return np.vstack(padded[:-1])
+
+
+def _as_acquired(cat, well, colours, t, sel):
+    """The well as acquired at timepoint ``t``: its tiles where the stage
+    put them, blended, nothing corrected, full size: {colour: picture}."""
+    import data_viewer as dv
+    gone = sel.tiles_of(well)
+    out = {}
+    for c in colours:
+        try:
+            m = dv.well_mosaic(cat, well, c, t, None, 0, method='stage', shading='none',
+                               max_pixels=dv.FILE_PIXELS, exclude=gone)
+            out[c] = m.image
+        except Exception:
+            pass
+    return out
+
+
+def _align(moving, fixed):
+    """``moving`` shifted onto ``fixed`` (two pictures of one well; the
+    stage positions and the stitched positions differ by a few px)."""
+    import cv2
+    import numpy as np
+    h, w = min(moving.shape[0], fixed.shape[0]), min(moving.shape[1], fixed.shape[1])
+    a, b = moving[:h, :w].astype(np.float32), fixed[:h, :w].astype(np.float32)
+    try:
+        hp = lambda x: x - cv2.GaussianBlur(x, (0, 0), 8)  # noqa: E731
+        (dx, dy), _r = cv2.phaseCorrelate(hp(b), hp(a))
     except Exception:
+        dx = dy = 0.0
+    M = np.float32([[1, 0, -dx], [0, 1, -dy]])
+    return cv2.warpAffine(moving.astype(np.float32), M, (fixed.shape[1], fixed.shape[0]),
+                          flags=cv2.INTER_LINEAR, borderValue=0)
+
+
+def _detail_box(img, inner_frac=0.6):
+    """Where to magnify: the square of side ``DETAIL`` of the picture's
+    height, within its middle, with the most structure."""
+    import cv2
+    import numpy as np
+    a = np.asarray(img, dtype=np.float32)
+    h, w = a.shape
+    side = max(int(DETAIL * h), 32)
+    tex = cv2.GaussianBlur(np.abs(a - cv2.GaussianBlur(a, (0, 0), 3)), (0, 0), side / 4.0)
+    m = np.zeros_like(tex, bool)
+    dy, dx = int(h * (1 - inner_frac) / 2), int(w * (1 - inner_frac) / 2)
+    m[dy + side // 2:h - dy - side // 2, dx + side // 2:w - dx - side // 2] = True
+    if not m.any():
+        return (w - side) // 2, (h - side) // 2, side
+    y, x = np.unravel_index(int(np.argmax(np.where(m, tex, -1))), tex.shape)
+    return int(x - side // 2), int(y - side // 2), side
+
+
+def comparisons(folder: str, doc: dict, cat=None, steps_of_well: bool = True):
+    """The before-and-after figures: [(title, JPEG base64, caption)], for
+    up to ``FIG_WELLS`` wells at their middle timepoint (every channel, as
+    acquired and as processed, and a magnified region), and for the first
+    well the effect of each step. [] when they cannot be made."""
+    import numpy as np
+    import tifffile
+    import data_viewer as dv
+    recs = [r for r in doc.get('files', ()) if not r.get('removed')]
+    if not recs:
+        return []
+    if cat is None:
+        cat = dv.open_folder(doc.get('source') or '')
+    sel = dv.Selection.from_json({'rejected': doc.get('rejected') or {}})
+    wells = list(dict.fromkeys(r['well'] for r in recs))
+    out = []
+    for well in wells[:FIG_WELLS]:
+        try:
+            mine = sorted((r for r in recs if r['well'] == well), key=lambda r: int(r['timepoint']))
+            rec = mine[len(mine) // 2]
+            path = os.path.join(folder, *str(rec['file']).split('/'))
+            if not os.path.isfile(path):
+                continue
+            cols, zs = list(rec['colours']), list(rec.get('z_planes') or [1])
+            t = int(rec['timepoint']) - 1
+            inner = dv.well_inner(cat, well)
+            with tifffile.TiffFile(path) as tf:
+                done = {c: tf.pages[(len(zs) // 2) * len(cols) + i].asarray()
+                        for i, c in enumerate(cols)}
+            raw = _as_acquired(cat, well, [c for c in cols if c in cat.colours], t, sel)
+            ref_c = next((c for c in cols if c in raw), None)
+            shift_ref = done[ref_c] if ref_c else None
+            raw = {c: _align(v, shift_ref) for c, v in raw.items()} if shift_ref is not None else raw
+            side = FIG_SIDE
+            rows, det = [], []
+            x0, y0, dside = _detail_box(done[ref_c] if ref_c else done[cols[0]])
+            for c in cols:
+                after = _panel(done[c], f'{c}  processed', side, inner)
+                if c not in raw:
+                    # (a computed channel: made the same way from the acquired images)
+                    try:
+                        import enhance
+                        base = enhance.fuse_base(list(raw)) if c == enhance.FUSED else None
+                        if base and 'DF' in raw:
+                            raw[c] = enhance.fuse(raw[base], raw['DF'])
+                    except Exception:
+                        pass
+                if c in raw:
+                    before = _panel(raw[c], f'{c}  as acquired' + (' (fused from the acquired images)'
+                                                                   if c not in cat.colours else ''),
+                                    side, inner)
+                else:
+                    before = np.full_like(after, 246)
+                    import cv2
+                    cv2.putText(before, f'{c}: a channel computed in processing', (8, 18),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.55, (60, 60, 60), 1, cv2.LINE_AA)
+                rows.append([before, after])
+                if c in raw:
+                    crop = lambda a: np.asarray(a)[y0:y0 + dside, x0:x0 + dside]  # noqa: E731
+                    det.append([_panel(crop(raw[c]), f'{c}  as acquired (detail)', side // 2 + 60),
+                                _panel(crop(done[c]), f'{c}  processed (detail)', side // 2 + 60)])
+            um = rec.get('um_per_px')
+            out.append((f'Well {well}, timepoint {rec["timepoint"]}', _jpeg(_sheet(rows)),
+                        f'Well {well} at timepoint {rec["timepoint"]} of {len(mine)}, every channel: '
+                        f'left as acquired (tiles placed at their recorded stage positions and '
+                        f'blended, no correction), right as processed and saved. Each panel is '
+                        f'displayed between the 0.5th and 99.8th percentiles of the central 60 % of '
+                        f'its own image, so the two panels of a pair do not share a grey scale. '
+                        f'Click an image to enlarge it.'))
+            if det:
+                pair = [p for r in det for p in r]
+                rows2 = [pair[i:i + 4] for i in range(0, len(pair), 4)]
+                out.append((f'Well {well}: detail', _jpeg(_sheet(rows2)),
+                            f'The region of well {well} with the most structure, magnified '
+                            f'({dside} x {dside} px'
+                            + (f', {dside * float(um):.0f} x {dside * float(um):.0f} \u00b5m' if um else '')
+                            + '), as acquired and as processed, each channel: fine structure is '
+                            'retained by the corrections.'))
+            if steps_of_well and well == wells[0]:
+                st = _step_figure(cat, doc, well, t, rec, done, raw, sel, inner)
+                if st is not None:
+                    out.append(st)
+        except Exception:
+            continue
+    return out
+
+
+def _step_figure(cat, doc, well, t, rec, done, raw, sel, inner):
+    """The effect of each step on one well at one timepoint: as acquired,
+    after the corrections of every field, after the pattern all wells
+    share, and as saved (reflections, gradient check, steady brightness)."""
+    import data_viewer as dv
+    cols = [c for c in rec['colours'] if c in raw]
+    if not cols:
         return None
+    kw = dict(shading=bool(doc.get('shading')), petals=bool(doc.get('darkfield_petals')),
+              flatten=doc.get('field_flatten'), bleed=bool(doc.get('transmitted_bleed')))
+    stages = [('As acquired', {c: raw[c] for c in cols})]
+    t0 = int(min(int(r['timepoint']) for r in doc['files'] if r['well'] == well)) - 1
+    try:
+        fx = dv.run_fixes(cat, cols, sel, None, shared=False, **kw)
+        if any(v is not None for v in fx.values()):
+            got = dv.process_planes(cat, well, t, cols, fx, sel, level=0, z='mid', anchor_t=t0)
+            stages.append(('Corrections of each field', {c: got['planes'][(0, c)] for c in got['colours']}))
+        if doc.get('shared_pattern'):
+            fx2 = dv.run_fixes(cat, cols, sel, None, shared=True, **kw)
+            got2 = dv.process_planes(cat, well, t, cols, fx2, sel, level=0, z='mid', anchor_t=t0)
+            stages.append(('+ pattern shared by all wells',
+                           {c: got2['planes'][(0, c)] for c in got2['colours']}))
+    except Exception:
+        pass
+    stages.append(('As saved (all steps)', {c: done[c] for c in cols}))
+    if len(stages) < 3:
+        return None
+    n = len(stages)
+    side = max(int(1520 / n) - 10, 200)
+    rows = []
+    for c in cols:
+        rows.append([_panel(v[c], f'{c}  {name}', side, inner) if c in v else None
+                     for name, v in stages])
+        rows[-1] = [p for p in rows[-1] if p is not None]
+    return (f'Well {well}: the effect of each step', _jpeg(_sheet(rows)),
+            f'Well {well} at timepoint {rec["timepoint"]}, each channel after successive stages of '
+            f'the processing, left to right: ' + '; '.join(name for name, _v in stages)
+            + '. The last column includes the steps applied to the stitched image (removal of '
+            'ring-light reflections, residual gradient correction, temporal normalisation). Each '
+            'panel has its own grey scale.')
 
 
 def json_ld(f: dict, st: list[dict], sw: dict, folder: str) -> dict:
@@ -776,11 +942,29 @@ def build(folder: str, cat=None, figures: bool = True) -> str:
         for s in st) + '</div><div class="sub">Order of operations; struck through: not applied '
         'in this processing.</div>')
 
-    P.append('<h2>1. Methods text</h2><p class="sub">A paragraph summarising the processing, '
+    n_sec = [0]
+
+    def sec(title):
+        n_sec[0] += 1
+        return f'<h2>{n_sec[0]}. {title}</h2>'
+    figs = comparisons(folder, doc, cat) if figures else []
+    if figs:
+        P.append(sec('Before and after')
+                 + '<p>Each processed well beside the same well as acquired, for every channel, '
+                 'followed by a magnified region and, for the first well, the effect of each stage '
+                 'of the processing. Click any image to view it full size.</p>')
+        for title, b64, cap in figs:
+            P.append(f'<figure><figcaption class="ft">{_e(title)}</figcaption>'
+                     f'<img alt="{_e(title)}" src="data:image/jpeg;base64,{b64}">'
+                     f'<figcaption>{_e(cap)}</figcaption></figure>')
+        n_w = len(f['wells'])
+        if n_w > FIG_WELLS:
+            P.append(f'<p class="sub">The first {FIG_WELLS} of {n_w} wells are shown.</p>')
+    P.append(sec('Methods text') + '<p class="sub">A paragraph summarising the processing, '
              'for adaptation in a manuscript.</p>'
              f'<div class="methods">{_e(methods_paragraph(f, st, sw))}</div>')
 
-    P.append('<h2>2. Source data</h2>')
+    P.append(sec('Source data'))
     rows = [('Acquired data (unchanged)', f.get('source') or ''),
             ('Protocol', acq.get('name')), ('Labware', acq.get('labware')),
             ('Objective', acq.get('objective')),
@@ -801,7 +985,7 @@ def build(folder: str, cat=None, figures: bool = True) -> str:
         P.append('<p class="sub">The acquisition record (<code>experiment.json</code>) was not '
                  'found beside the data; acquisition settings are therefore not listed.</p>')
 
-    P.append('<h2>3. Processing steps</h2><p>Steps are listed in the order in which they were '
+    P.append(sec('Processing steps') + '<p>Steps are listed in the order in which they were '
              'applied. Every correction is estimated from the images themselves and has '
              'acceptance criteria; where these were not met the correction was declined and the '
              'image left as acquired, as stated under "Outcome".</p>')
@@ -817,11 +1001,6 @@ def build(folder: str, cat=None, figures: bool = True) -> str:
                  + (f'<div class="outcome"><div class="lab">Outcome on this data set</div>'
                     f'{s["outcome"]}</div>' if s['outcome'] else '') + '</div>')
 
-    n_sec = [3]
-
-    def sec(title):
-        n_sec[0] += 1
-        return f'<h2>{n_sec[0]}. {title}</h2>'
     if f['qc']:
         import artefact_qc
         cols = list(f['qc'])
@@ -858,11 +1037,6 @@ def build(folder: str, cat=None, figures: bool = True) -> str:
                  'the centre and the periphery of a well, contributes to them; they are intended '
                  'for comparison of the same well before and after processing and between '
                  'timepoints.</p>')
-    fig = figure(folder, doc, cat) if figures else None
-    if fig is not None:
-        P.append(sec('Example') + '<figure><img alt="One well before and after processing" '
-                 f'src="data:image/jpeg;base64,{fig[0]}"><figcaption>{_e(fig[1])}</figcaption></figure>')
-
     pr = f['products']
     fo = f['folders']
     P.append(sec('Files produced'))
@@ -945,7 +1119,15 @@ def build(folder: str, cat=None, figures: bool = True) -> str:
             f'<title>Image processing report: {_e(f.get("run") or "")}</title>'
             f'<style>{CSS}</style>'
             f'<script type="application/ld+json">{ld}</script></head><body><div class="page">'
-            + '\n'.join(P) + '</div></body></html>\n')
+            + '\n'.join(P) + '</div>'
+            '<div id="lb" class="fit"><img alt=""></div><script>'
+            'var lb=document.getElementById("lb");'
+            'document.querySelectorAll("figure img").forEach(function(i){i.onclick=function(){'
+            'lb.firstChild.src=i.src;lb.className="fit";lb.style.display="flex";};});'
+            'lb.onclick=function(e){if(e.target.tagName=="IMG"&&lb.className=="fit"){'
+            'lb.className="";}else{lb.style.display="none";}};'
+            'document.onkeydown=function(e){if(e.key=="Escape")lb.style.display="none";};'
+            '</script></body></html>\n')
 
 
 def write(folder: str, cat=None, figures: bool = True) -> str:

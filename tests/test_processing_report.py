@@ -40,6 +40,10 @@ def test_a_processing_writes_its_report_when_asked(tmp_path):
     assert 'Methods text' in page and 'were processed with LumaViewPro' in page
     assert 'Files produced' in page and dv.STITCHED_DIR in page
     assert 'data:image/jpeg;base64,' in page                # one well before and after
+    assert page.index('Before and after') < page.index('Methods text')      # first
+    for w in ('B2', 'C3'):
+        assert f'Well {w}, timepoint' in page and f'Well {w}: detail' in page
+    assert 'id="lb"' in page                               # click to enlarge
     # The same as schema.org JSON-LD, for an RO-Crate.
     ld = json.loads(re.search(r'<script type="application/ld\+json">(.*?)</script>', page,
                               re.S).group(1).replace('<\\/', '</'))
