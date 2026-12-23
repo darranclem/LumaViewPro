@@ -700,12 +700,18 @@ def test_a_flattened_tile_is_told_where_its_hot_spot_must_be(tmp_path, monkeypat
     img = dv.read_plane(p, 'BF', 0, None, 0)
     got = []
 
-    def flat(img, spot=None):
-        got.append(spot)
+    def flat(img, spot=None, well=None):
+        got.append((spot, well))
         return img
     flat.wants_spot = True
-    monkeypatch.setattr(dv, 'spot_hint', lambda cat, p, shape: (12.0, 34.0))
-    assert dv._fix_tile(flat, img, cat, p) is img and got == [(12.0, 34.0)]
+    monkeypatch.setattr(dv, 'well_in_tile', lambda cat, p, shape: ((0.0, 50.0), 80.0))
+    assert dv._fix_tile(flat, img, cat, p) is img
+    (spot, well), = got
+    assert well == ((0.0, 50.0), 80.0)                  # the well's place in the tile
+    assert spot == even_out.spot_place((0.0, 50.0), img.shape[:2])
+    # (no round well known: the correction is called plainly)
+    monkeypatch.setattr(dv, 'well_in_tile', lambda cat, p, shape: None)
+    assert dv._fix_tile(flat, img, cat, p) is img and got[-1] == (None, None)
     plain = []
     assert dv._fix_tile(lambda im: plain.append(1) or im, img, cat, p) is img and plain == [1]
     # The run's correction asks for it exactly when it flattens.
@@ -741,3 +747,62 @@ def test_a_field_flattened_by_quark_keeps_its_level(monkeypatch):
     import inspect
     for fn in (dv.process_run, dv.make_videos, dv.process_planes):
         assert inspect.signature(fn).parameters['sweep'].default is False
+
+
+def test_round_wells_have_the_light_around_the_well_taken_out_not_a_free_form(tmp_path, monkeypatch):
+    """Owner, 2026-12-23: phase contrast "lost a lot of definition". Quark's
+    free-form flattening followed the specimen (a dense clump came out
+    hollow). Round wells: each field's light is what circles about the
+    meniscus' core share (``even_out.well_field``), divided out of
+    transmitted light, subtracted from darkfield when its petals are taken
+    out; Quark is then not needed, and stays for other vessels and for a
+    shape the user chose."""
+    folder, cat = run_and_cat(tmp_path, timepoints=1, planes=1)
+    spec = dv.flatten_spec({'model': 'auto'}, ['BF', 'DF', 'GREEN'])
+    monkeypatch.setattr(dv, 'wells_are_round', lambda cat, groups=None: True)
+    assert dv.around_mode(cat, 'BF', None, spec, petals=True) == 'divide'
+    assert dv.around_mode(cat, 'DF', None, spec, petals=True) == 'subtract'
+    assert dv.around_mode(cat, 'DF', None, spec, petals=False) is None
+    assert dv.around_mode(cat, 'GREEN', None, spec, petals=True) is None      # fluorescence: never
+    assert dv.around_mode(cat, 'BF', None, dv.flatten_spec({'model': 'rings'}, ['BF']), True) is None
+    monkeypatch.setattr(dv, 'wells_are_round', lambda cat, groups=None: False)
+    assert dv.around_mode(cat, 'BF', None, spec, petals=True) is None
+
+    # A tile of a round well: the well's light, not Quark.
+    def no_quark(*a, **k):
+        raise AssertionError('Quark was asked to flatten a field of a round well')
+    monkeypatch.setattr(dv, '_flatten', no_quark)
+    fix = dv.tile_fix(None, None, {'model': 'auto', 'strength': 1.0}, 'divide')
+    assert fix.wants_spot and fix.flat_tiles and 'around the well' in fix.words
+    yy, xx = np.mgrid[0:240, 0:240].astype(np.float32)
+    r = np.hypot(xx - 120, yy - 120)
+    img = (1500 * (1 + 0.8 * np.exp(-(r / 40.0) ** 2))).astype(np.uint16)
+    out = fix(img, (120.0, 120.0), ((120.0, 120.0), 400.0))
+    inner = out[40:200, 40:200].astype(np.float32)
+    assert inner.std() / inner.mean() < 0.02            # the bright core is gone
+    # Darkfield with its light subtracted: tiles may still differ by a slope.
+    df = dv.tile_fix(None, None, None, 'subtract')
+    assert df.wants_spot and not df.flat_tiles
+    # No well known for the tile: Quark's flattening as before.
+    called = []
+    monkeypatch.setattr(dv, '_flatten', lambda im, model, strength: called.append(1) or im)
+    fix(img)
+    assert called == [1]
+
+
+def test_a_wells_black_and_white_come_from_inside_the_well():
+    """The walls and the plastic around a well are far darker and brighter
+    than anything in it: black and white are set from the middle of a
+    well's picture, so the specimen has the range."""
+    rng = np.random.default_rng(5)
+    img = rng.normal(2000, 40, (400, 600)).astype(np.float32)
+    img[:, :60] = 150                                    # the wall
+    img[:, 540:] = 6000                                  # plastic outside
+    lo, hi = dv.auto_range(img)
+    li, hi_in = dv.auto_range(img, inner=dv.WELL_INNER)
+    assert lo < 400 and hi > 5000
+    assert 1800 < li < 2000 < hi_in < 2200
+    # A picture that is mostly empty in the middle: the whole of it.
+    hollow = img.copy()
+    hollow[70:330, 110:490] = 0
+    assert dv.auto_range(hollow, inner=dv.WELL_INNER) == dv.auto_range(hollow)

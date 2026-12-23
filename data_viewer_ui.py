@@ -885,6 +885,12 @@ class DataViewer:
         # PROCESS: the stitched picture swept for a gradient of the light,
         # where that applies (tile_sweep: decided from the picture)
         self.sweep_on = True
+        # every well's brightness steadied through its timepoints (no flicker),
+        # and the HTML report of what the processing did (owner, 2026-12-23)
+        self.steady_on = True
+        self.report_on = True
+        # fluorescence: the transmitted light in it taken out against brightfield
+        self.bleed_on = True
         self.flatten_model = 'auto'
         self.flatten_strength = 1.0
         self.flatten_set: set = set()
@@ -893,7 +899,7 @@ class DataViewer:
         self.view_set: list = []        # the channels shown (2+: a composite)
         self._chips: dict = {}
         self.denoise_level = 'off'      # PROCESS: enhance.DENOISE_LEVELS
-        self.fuse_on = False            # PROCESS: darkfield + brightfield fused (BF+DF)
+        self.fuse_on = True             # PROCESS: darkfield + brightfield fused (BF+DF)
         # PROCESS: which products are made (all by default; the stitched
         # pictures always, the others are made from them).
         self.out_stitched = True        # 1_stitched_flattened kept
@@ -1217,7 +1223,7 @@ class DataViewer:
                             self.ref_spinner))
 
         self._section(box, 'Field correction (every tile)')
-        self.flat_btn = _toggle('Flatten each field with Quark (lens / meniscus)',
+        self.flat_btn = _toggle('Flatten each field (lens / meniscus)',
                                 lambda b: self._flatten_on(b.state == 'down'),
                                 state='down' if (self.flatten_on and quark_ok) else 'normal')
         self.flat_btn.disabled = not quark_ok
@@ -1255,6 +1261,10 @@ class DataViewer:
                                   lambda b: self._petals(b.state == 'down'),
                                   state='down' if self.petals_on else 'normal')
         box.add_widget(self.petals_btn)
+        self.bleed_btn = _toggle('Fluorescence: transmitted light removed (against BF)',
+                                 lambda b: self._bleed(b.state == 'down'),
+                                 state='down' if self.bleed_on else 'normal')
+        box.add_widget(self.bleed_btn)
         self._section(box, 'After stitching')
         self.sweep_btn = _toggle('Sweep gradients (automatic, where it applies)',
                                  lambda b: self._sweep(b.state == 'down'),
@@ -1272,6 +1282,10 @@ class DataViewer:
                                 lambda b: self._fuse(b.state == 'down'),
                                 state='down' if self.fuse_on else 'normal')
         box.add_widget(self.fuse_btn)
+        self.steady_btn = _toggle('Steady brightness through the timepoints (no flicker)',
+                                  lambda b: setattr(self, 'steady_on', b.state == 'down'),
+                                  state='down' if self.steady_on else 'normal')
+        box.add_widget(self.steady_btn)
 
         self._section(box, 'Files made (raw data never changed)')
         self.out_stitch_btn = _toggle('1  Stitched picture per well and timepoint',
@@ -1286,8 +1300,11 @@ class DataViewer:
         self.out_clapse_btn = _toggle('4  Composite time-lapse (2+ channels)',
                                       lambda b: self._outputs(clapse=b.state == 'down'),
                                       state='down')
+        self.report_btn = _toggle('Report of what was done (HTML, for methods / RO-Crate)',
+                                  lambda b: setattr(self, 'report_on', b.state == 'down'),
+                                  state='down' if self.report_on else 'normal')
         for b in (self.out_stitch_btn, self.out_comp_btn, self.out_lapse_btn,
-                  self.out_clapse_btn):
+                  self.out_clapse_btn, self.report_btn):
             b.halign = 'left'
             b.bind(size=lambda w, v: setattr(w, 'text_size', (v[0] - dp(10), None)))
             box.add_widget(b)
@@ -2290,6 +2307,13 @@ class DataViewer:
         if self.mode == 'preview':
             self.request(keep_view=True)
 
+    def _bleed(self, on: bool):
+        """Fluorescence colours: the transmitted light in every tile taken out
+        against its brightfield image of the same time (``bleed.py``)."""
+        self.bleed_on = on
+        if self.mode == 'preview':
+            self.request(keep_view=True)
+
     def _sweep(self, on: bool):
         """Transmitted-light and darkfield colours: the stitched picture
         swept for a gradient of the light, decided from its background."""
@@ -2502,6 +2526,7 @@ class DataViewer:
                'shading': self.shading, 'run': self.run_label, 'pic': pic, 'plevel': 0,
                'sel': sel, 'anchor': anchor, 'wells': wells, 'shade': self.shade_on,
                'even': self.even_on, 'petals': self.petals_on, 'sweep': self.sweep_on,
+               'bleed': self.bleed_on,
                'flatten': self._flatten_spec(), 'denoise': self.denoise_level,
                'fuse': self.fuse_on, 'ref': self.stitch_ref}
         if pic is not None:
@@ -2523,7 +2548,7 @@ class DataViewer:
             # (one flat field for the run: it depends on all that is rejected)
             flat = prm.get('flatten')
             out = (sel.key()[:2], sel.key()[3], prm.get('shade'), prm.get('wells'),
-                   prm.get('even'), prm.get('petals'), prm.get('sweep'),
+                   prm.get('even'), prm.get('petals'), prm.get('sweep'), prm.get('bleed'),
                    (flat['model'], flat['strength'], colour in flat['colours'])
                    if flat else None, prm.get('denoise'), prm.get('fuse'),
                    tuple(prm.get('colours') or ()))
@@ -2613,11 +2638,12 @@ class DataViewer:
             sel = prm.get('sel') or dv.Selection()
             wells = list(prm.get('wells') or ())
             fix = None
-            if prm.get('shade') or prm.get('petals') or prm.get('flatten'):
+            if prm.get('shade') or prm.get('petals') or prm.get('flatten') or prm.get('bleed'):
                 self.say(f'Preview: the corrections of {colour} (measured once for the run)...')
                 fix = dv.run_fixes(cat, [colour], sel, wells, bool(prm.get('shade')),
                                    bool(prm.get('petals')),
-                                   flatten=prm.get('flatten'))[colour]
+                                   flatten=prm.get('flatten'),
+                                   bleed=bool(prm.get('bleed')))[colour]
                 if fix is None and prm.get('shade'):
                     words = dv.process_gain(cat, colour, sel, wells)[1]
                     self.say_job(f'Preview: {colour} {words}; it is left as stored')
@@ -3352,6 +3378,7 @@ class DataViewer:
         shade = self.shade_on
         even, petals = self.even_on, self.petals_on
         sweep = self.sweep_on
+        steady, report, bleed = self.steady_on, self.report_on, self.bleed_on
         flatten = self._flatten_spec()
         denoise, fuse = self.denoise_level, self.fuse_on
         ref = self.stitch_ref
@@ -3373,6 +3400,7 @@ class DataViewer:
                                         ref=ref, ranges=ranges, even=even, petals=petals,
                                         sweep=sweep,
                                         flatten=flatten, denoise=denoise, fuse=fuse,
+                                        steady=steady, report=report, bleed=bleed,
                                         **outputs)
                 self._last_out = folder
                 doc = dv.processed_info(folder) or {}
@@ -3460,6 +3488,7 @@ class DataViewer:
         shade = self.shade_on
         even, petals = self.even_on, self.petals_on
         sweep = self.sweep_on
+        steady, bleed = self.steady_on, self.bleed_on
         flatten = self._flatten_spec()
         denoise, fuse = self.denoise_level, self.fuse_on
         ref = self.stitch_ref
@@ -3482,7 +3511,7 @@ class DataViewer:
                                       even=even, petals=petals, flatten=flatten,
                                       sweep=sweep,
                                       denoise=denoise, fuse=fuse, gamma=gamma,
-                                      turned=turned)
+                                      turned=turned, steady=steady, bleed=bleed)
                 self._last_out = os.path.join(dest, dv.VIDEO_DIR)
                 if not done:
                     return 'No video was made'

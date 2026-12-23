@@ -1680,11 +1680,12 @@ def _flatten(img: np.ndarray, model=None, strength: float = 1.0) -> np.ndarray:
     return scaled.astype(np.asarray(out).dtype)
 
 
-def spot_hint(cat: 'Catalogue', p: 'Position', shape):
-    """Where the meniscus' hot spot must lie in a picture of tile ``p`` of
-    ``shape`` (any reduced level): (x, y) in its px, beside its round well's
-    centre (``even_out.spot_place``); None when the tile is not of a round
-    well of a fitted plate, or the well's centre is far outside the tile."""
+def well_in_tile(cat: 'Catalogue', p: 'Position', shape):
+    """The round well of tile ``p`` in a picture of it of ``shape`` (any
+    reduced level): ((centre x, centre y), radius) in its px, from the plate
+    as the run's wells and stage positions give it (``fit_plate``); None
+    when the tile is not of a round well of a fitted plate, or the well's
+    centre is far outside the tile."""
     g = cat.groups.get(p.group)
     if g is None or not g.is_well or not p.xy_known or not p.um:
         return None
@@ -1701,7 +1702,6 @@ def spot_hint(cat: 'Catalogue', p: 'Position', shape):
     rc = well_rc(fit.true_name(g.name))
     if rc is None or rc[0] >= fit.rows or rc[1] >= fit.cols:
         return None
-    import even_out
     x, y = fit.centre_um(*rc)
     h, w = shape[:2]
     k = w / float(p.shape[1])                   # this picture's px per level-0 px
@@ -1709,15 +1709,39 @@ def spot_hint(cat: 'Catalogue', p: 'Position', shape):
     cy = h / 2.0 + (y - p.y_um) / p.um * k
     if not (-0.25 * w <= cx <= 1.25 * w and -0.25 * h <= cy <= 1.25 * h):
         return None
-    return even_out.spot_place((cx, cy), (h, w))
+    return (cx, cy), 0.5 * (fit.size_x_um + fit.size_y_um) / 2.0 / p.um * k
 
 
-def _fix_tile(shade_fn, img, cat, p):
-    """A tile's correction made, with where its hot spot must be when the
-    correction asks for it (``tile_fix``)."""
+def spot_hint(cat: 'Catalogue', p: 'Position', shape):
+    """Where the meniscus' hot spot must lie in a picture of tile ``p`` of
+    ``shape`` (any reduced level): (x, y) in its px, beside its round well's
+    centre (``even_out.spot_place``); None as ``well_in_tile``."""
+    well = well_in_tile(cat, p, shape)
+    if well is None:
+        return None
+    import even_out
+    return even_out.spot_place(well[0], shape[:2])
+
+
+def _fix_tile(shade_fn, img, cat, p, t=None, z=None, level=0):
+    """A tile's correction made, with its round well's place and where its
+    hot spot must be when the correction asks for them, and the tile's
+    brightfield image of the same time and plane when it asks for that
+    (``tile_fix``)."""
+    kw = {}
+    bf = getattr(shade_fn, 'wants_colour', None)
+    if bf and t is not None:
+        try:
+            kw['other'] = read_plane(p, bf, t, z, level) if p.has(bf, t) else None
+        except Exception:
+            kw['other'] = None
     if getattr(shade_fn, 'wants_spot', False):
-        return shade_fn(img, spot_hint(cat, p, img.shape))
-    return shade_fn(img)
+        well = well_in_tile(cat, p, np.asarray(img).shape)
+        if well is None:
+            return shade_fn(img, **kw)
+        import even_out
+        return shade_fn(img, even_out.spot_place(well[0], np.asarray(img).shape[:2]), well, **kw)
+    return shade_fn(img, **kw)
 
 
 def _shader(cat, colour, shading, groups, t, z, cancel, model=None, skip=()):
@@ -1927,7 +1951,7 @@ def _well_mosaic(cat, well, positions, colour, t, z, level, method, shading, max
     def read(p, lvl):
         img = read_plane(p, colour, t, z, lvl)
         if img is not None and shade_fn is not None:
-            img = _fix_tile(shade_fn, img, cat, p)
+            img = _fix_tile(shade_fn, img, cat, p, t, z, lvl)
         return img
 
     if use_quark:
@@ -2109,7 +2133,7 @@ def _seamless_mosaic(cat: Catalogue, well: str, positions, colour, t, z, level, 
         if img is None:
             continue
         if shade_fn is not None:
-            img = _fix_tile(shade_fn, img, cat, p)
+            img = _fix_tile(shade_fn, img, cat, p, t, z, level)
         if k > 1:
             img = _resize(img, max(img.shape[1] // k, 1), max(img.shape[0] // k, 1))
         if img.shape != shape:
@@ -2122,7 +2146,7 @@ def _seamless_mosaic(cat: Catalogue, well: str, positions, colour, t, z, level, 
     # (tiles each flattened on their own differ by one factor each, not by
     # slopes: ``seamless.level(constants_only=)``)
     model = seamless.solve(tiles, pos[keep], do_register=False, cancel=stop,
-                           flat_tiles=bool(getattr(shade_fn, 'wants_spot', False)))
+                           flat_tiles=bool(getattr(shade_fn, 'flat_tiles', False)))
     model.matched, model.pairs = matched, pairs
     _check(cancel)
     img = seamless.blend(tiles, model, cancel=stop)
@@ -2355,7 +2379,7 @@ def plate_overview(cat: Catalogue, colour: str, t: int = 0, z=None,
             return None
         img = read_plane(p, colour, t, z, lvl)
         if img is not None and shade_fn is not None:
-            img = _fix_tile(shade_fn, img, cat, p)
+            img = _fix_tile(shade_fn, img, cat, p, t, z, lvl)
         return img
 
     canvas, rects, origin = _assemble(positions, read, px_scale, level_for, A, cancel,
@@ -2444,13 +2468,27 @@ def plate_overview(cat: Catalogue, colour: str, t: int = 0, z=None,
 
 # ---------------------------------------------------------------- display
 
+WELL_INNER = 0.6        # of a well's picture, about its middle: what sets black and white
+
+
 def auto_range(img: np.ndarray, low: float = 0.5, high: float = 99.8,
-               ignore_zero: bool = True) -> tuple[float, float]:
+               ignore_zero: bool = True, inner: float | None = None) -> tuple[float, float]:
     """Black and white points from the picture's percentiles (on a sample of
-    about a million samples; the empty zeros between tiles left out)."""
+    about a million samples; the empty zeros between tiles left out).
+    ``inner``: only this share of the picture about its middle is looked at
+    (a well's picture, ``WELL_INNER``: its walls and the plastic around it
+    are far darker and brighter than anything in the well, and set from
+    them the specimen had a small part of the range, "lost a lot of
+    definition", owner, 2026-12-23)."""
     a = np.asarray(img)
     if a.ndim == 3:
         a = a[..., :3].mean(axis=-1)
+    if inner and 0 < inner < 1 and min(a.shape[:2]) >= 32:
+        h, w = a.shape[:2]
+        dy, dx = int(h * (1 - inner) / 2), int(w * (1 - inner) / 2)
+        part = a[dy:h - dy, dx:w - dx]
+        if np.count_nonzero(part) >= 0.25 * part.size:
+            a = part
     step = max(int(math.sqrt(a.size / 1e6)), 1)
     s = a[::step, ::step].ravel()
     if ignore_zero:
@@ -2463,6 +2501,12 @@ def auto_range(img: np.ndarray, low: float = 0.5, high: float = 99.8,
     if hi <= lo:
         hi = lo + 1.0
     return float(lo), float(hi)
+
+
+def well_inner(cat: 'Catalogue', group) -> float | None:
+    """``WELL_INNER`` for a group that is a well, else None (``auto_range``)."""
+    g = cat.groups.get(group)
+    return WELL_INNER if g is not None and g.is_well else None
 
 
 def to_8bit(img: np.ndarray, lo: float, hi: float, gamma: float = 1.0) -> np.ndarray:
@@ -3255,22 +3299,48 @@ def flatten_spec(flatten, colours=None) -> dict | None:
     return {'model': model, 'strength': round(strength, 3), 'colours': list(chosen)}
 
 
-def tile_fix(gain=None, petals=None, flatten=None):
+def tile_fix(gain=None, petals=None, flatten=None, around=None, bleed=None, guide=None):
     """One correction of every tile of a colour: the darkfield petals
-    subtracted, then the field flattened from itself by Quark (``flatten``:
-    {'model', 'strength'}: the lens / meniscus shading of that field), then
-    the flat field divided out (any may be None). Returns the gain itself
-    when there is nothing else (None: nothing)."""
-    if petals is None and not flatten:
+    subtracted, then the light of the field taken out, then the flat field
+    divided out (any may be None). The light of the field: ``around``
+    ('divide' or 'subtract') for a tile of a round well, what circles about
+    the meniscus' core share (``even_out.well_field``: the specimen is not
+    followed); else, or where the well is not known, ``flatten`` ({'model',
+    'strength'}): the field flattened from itself by Quark, and what that
+    leaves of the hot spot evened out. ``bleed``: the name of the run's
+    brightfield colour: a fluorescence tile has the transmitted light in it
+    taken out first, against the brightfield tile of the same place, time
+    and plane (``bleed.remove``; declined when brightfield does not explain
+    its background). ``guide``: the brightfield colour's name for another
+    colour corrected ``around`` the well: the meniscus' core is located in
+    the brightfield tile (``even_out.well_field(guide=)``). Returns the gain
+    itself when there is nothing else (None: nothing)."""
+    if petals is None and not flatten and not around and not bleed:
         return gain
     import shading_models
     model = (flatten or {}).get('model')
     strength = float((flatten or {}).get('strength', 1.0))
 
-    def fix(img, spot=None):
+    def fix(img, spot=None, well=None, other=None):
+        if bleed and other is not None:
+            import bleed as bleed_mod
+            try:
+                img = bleed_mod.remove(img, other)[0]
+            except Exception:
+                pass                    # (the tile as it was taken)
         if petals is not None:
             img = petals.apply(img)
-        if flatten:
+        done = False
+        if around and well is not None:
+            import even_out
+            try:
+                wf = even_out.well_field(img, well[0], well[1], spot, around,
+                                         guide=other if guide else None)
+                if wf.field is not None:
+                    img, done = wf.apply(img), True
+            except Exception:
+                pass                    # (Quark's flattening, or as it is)
+        if flatten and not done:
             raw = img
             img = _flatten(img, model, strength)
             if spot is not None and img is not raw:
@@ -3283,12 +3353,30 @@ def tile_fix(gain=None, petals=None, flatten=None):
                 except Exception:
                     pass                # the field as Quark flattened it
         return shading_models.divide(img, gain) if gain is not None else img
-    fix.wants_spot = bool(flatten)
+    fix.wants_spot = bool(flatten or around)
+    fix.wants_colour = bleed or (guide if around else None) or None
+    # (fields flattened on their own differ by one factor each; darkfield
+    # with its light subtracted may still differ by a slope)
+    fix.flat_tiles = bool(flatten) or around == 'divide'
     words = []
+    if bleed:
+        words.append(f'the transmitted light in each field taken out against its {bleed} '
+                     f'image of the same time (bleed.remove: a x brightfield fitted to the '
+                     f'background and subtracted; declined where brightfield does not '
+                     f'explain it)')
     if petals is not None:
         words.append(petals.words)
+    if around:
+        words.append('round wells: the light around the well ('
+                     + ('the meniscus\' core, rings and bowl, divided out'
+                        if around == 'divide' else
+                        'darkfield\'s bright middle and dark dot, subtracted')
+                     + '), measured on each field from what circles about the core '
+                       'share, the specimen left as it is'
+                     + (f'; the core located in the {guide} image' if guide else ''))
     if flatten:
-        words.append(f'each field flattened by Quark ('
+        words.append(('other fields: ' if around else '')
+                     + f'each field flattened by Quark ('
                      f'{quark_stitch.FLAT_LABELS.get(model or "auto", model)}, '
                      f'strength {strength:g}), then what is left of the hot spot beside '
                      f'the well\'s centre evened out around it')
@@ -3298,28 +3386,69 @@ def tile_fix(gain=None, petals=None, flatten=None):
     return fix
 
 
+def bleed_colour(cat: 'Catalogue', colour: str) -> str | None:
+    """The run's brightfield colour when ``colour`` is a fluorescence colour
+    (not transmitted light, not darkfield) and the run has brightfield:
+    what the transmitted light in its images is taken out against."""
+    if well_file.is_transmitted(colour) or is_darkfield(colour):
+        return None
+    try:
+        import enhance
+        if colour == enhance.FUSED:
+            return None
+    except Exception:
+        pass
+    return next((c for c in cat.colours if well_file.channel_key(c) == 'BF'), None)
+
+
+def guide_colour(cat: 'Catalogue', colour: str) -> str | None:
+    """The run's brightfield colour, for another colour whose light around
+    the well is taken out: the meniscus' core is located in brightfield."""
+    bf = next((c for c in cat.colours if well_file.channel_key(c) == 'BF'), None)
+    return bf if bf and bf != colour else None
+
+
+def around_mode(cat: 'Catalogue', colour: str, groups=None, flat_spec=None,
+                petals: bool = False) -> str | None:
+    """How the light around a round well is taken out of this colour's
+    tiles (``even_out.well_field``): 'divide' for a colour that is flattened
+    with the automatic shape, 'subtract' for darkfield when its petals are
+    taken out, None otherwise or when the wells are not round."""
+    if not wells_are_round(cat, groups):
+        return None
+    if is_darkfield(colour):
+        return 'subtract' if petals else None
+    if flat_spec and colour in flat_spec['colours'] and flat_spec.get('model', 'auto') == 'auto':
+        return 'divide'
+    return None
+
+
 def run_fixes(cat: Catalogue, channels, selection: Selection | None = None, groups=None,
               shading: bool = True, petals: bool = False, cancel=None,
-              flatten=None) -> dict:
+              flatten=None, bleed: bool = False) -> dict:
     """Each colour's correction of every tile for the whole run, as the
     processing makes it: {colour: ``tile_fix`` or None} (darkfield: its
     petals subtracted instead of a flat field; the colours of ``flatten``
     (``flatten_spec``): each field flattened by Quark instead of the flat
     field; others: the flat field)."""
     spec = flatten_spec(flatten, channels)
-    if spec and not quark_stitch.available():
-        raise quark_stitch.QuarkUnavailable(quark_stitch.why_unavailable())
     out = {}
     for c in channels:
         flat = spec if spec and c in spec['colours'] else None
+        around = around_mode(cat, c, groups, spec, petals)
+        if flat and not quark_stitch.available():
+            if not around:
+                raise quark_stitch.QuarkUnavailable(quark_stitch.why_unavailable())
+            flat = None                 # (round wells need no Quark)
         # (round wells: the petals are around each well, taken out of the
         # stitched picture, ``process_planes(petals=)``; one pattern per
         # field made them worse, 2026-12-22)
         pet = process_petals(cat, c, selection, groups, cancel)[0] \
             if petals and is_darkfield(c) and not wells_are_round(cat, groups) else None
         gain = process_gain(cat, c, selection, groups, cancel)[0] \
-            if shading and pet is None and flat is None else None
-        out[c] = tile_fix(gain, pet, flat)
+            if shading and pet is None and flat is None and not around else None
+        out[c] = tile_fix(gain, pet, flat, around, bleed_colour(cat, c) if bleed else None,
+                          guide_colour(cat, c) if around else None)
     return out
 
 
@@ -3445,7 +3574,7 @@ def process_planes(cat: Catalogue, group: str, t: int, channels, gains: dict | N
                    max_pixels: float = FILE_PIXELS, z='all', anchor_t: int | None = None,
                    cancel=None, status_cb=None, ref=None, evening: dict | None = None,
                    denoise: dict | None = None, fuse: bool = False, petals: bool = False,
-                   sweep: bool = False):
+                   sweep: bool = False, scale: dict | None = None):
     """One well at one timepoint as the processing makes it: each colour's
     flat field (``gains``: {colour: map, ``tile_fix`` or None}) divided out
     of every kept tile, then the tiles stitched as one picture (placed by the overlaps at
@@ -3469,7 +3598,9 @@ def process_planes(cat: Catalogue, group: str, t: int, channels, gains: dict | N
     ``sweep``: the stitched picture of a transmitted-light or darkfield
     colour swept for a gradient of the light, where that applies
     (``tile_sweep.gradient``: decided from the picture's background; left
-    as it is otherwise, and the words say why)."""
+    as it is otherwise, and the words say why). ``scale``: {colour: factor}:
+    the colour's pictures multiplied by it (its brightness steadied through
+    the timepoints, ``well_levels``)."""
     sel = selection if selection is not None else Selection()
     gone = sel.tiles_of(group)
     ps = [p for p in cat.groups[group].positions.values() if p.site not in gone]
@@ -3528,6 +3659,16 @@ def process_planes(cat: Catalogue, group: str, t: int, channels, gains: dict | N
     hh = min(v.shape[0] for v in planes.values())
     ww = min(v.shape[1] for v in planes.values())
     planes = {k: v[:hh, :ww] for k, v in planes.items()}
+    for c in have:
+        f = float((scale or {}).get(c) or 1.0)
+        if abs(f - 1.0) > 1e-6:
+            for k in range(len(zlist)):
+                a = planes[(k, c)]
+                out = a.astype(np.float32) * f
+                if np.issubdtype(a.dtype, np.integer):
+                    out = np.clip(np.rint(out), 0, np.iinfo(a.dtype).max)
+                planes[(k, c)] = out.astype(a.dtype)
+            hows[c] += f'; brightness x {f:.4f} (steadied through the timepoints)'
     if fuse:
         import enhance
         base = enhance.fuse_base(have)
@@ -3538,6 +3679,77 @@ def process_planes(cat: Catalogue, group: str, t: int, channels, gains: dict | N
             hows[enhance.FUSED] = f'{base} with the darkfield detail (enhance.fuse)'
     return {'planes': planes, 'colours': have, 'z': zlist, 'um_per_px': um, 'how': hows,
             'tiles': [p.site for p in ps], 'geometry': geometry}
+
+
+def plane_level(img: np.ndarray, inner: float | None = None) -> float:
+    """The level of a picture: the median of what is not empty canvas, of
+    the middle ``inner`` share of it for a well's picture (``well_inner``);
+    nan when there is nothing."""
+    a = np.asarray(img)
+    if inner and 0 < inner < 1 and min(a.shape[:2]) >= 32:
+        h, w = a.shape[:2]
+        dy, dx = int(h * (1 - inner) / 2), int(w * (1 - inner) / 2)
+        part = a[dy:h - dy, dx:w - dx]
+        if np.count_nonzero(part) >= 0.25 * part.size:
+            a = part
+    v = a[a > 0]
+    return float(np.median(v)) if v.size else float('nan')
+
+
+def levels_record(timepoints, levels: dict) -> dict:
+    """What steadies each colour's levels (``time_level``): ``{colour:
+    {'timepoints': [from 1], 'level': [...], 'factor': [...], 'summary',
+    'words'}}`` from ``{colour: [level of each timepoint, nan: none]}``."""
+    import time_level
+    out = {}
+    for c, vals in levels.items():
+        fac = time_level.factors(vals)
+        summ = time_level.summary(vals, fac)
+        out[c] = {'timepoints': [int(t) + 1 for t in timepoints],
+                  'level': [None if v is None or not np.isfinite(v) else round(float(v), 2)
+                            for v in vals],
+                  'factor': [round(float(v), 5) for v in fac], 'summary': summ,
+                  'words': time_level.words(summ)}
+    return out
+
+
+def well_levels(cat: Catalogue, group: str, channels, timepoints, gains: dict | None = None,
+                selection: Selection | None = None, *, cancel=None, status_cb=None,
+                **how) -> dict:
+    """The level of a well's picture of every colour at every timepoint, and
+    what steadies it (``levels_record``). The well is made exactly as the
+    pictures to be steadied are (``process_planes`` with the same ``how``:
+    level, corrections, plane), so the factors fit them; a timepoint without
+    all its tiles has no level and is left as it is. (Measured on smaller
+    pictures the factors did not fit: 0.2 % of flicker stayed.)"""
+    ts = [int(t) for t in timepoints]
+    levels: dict = {}
+    inner = well_inner(cat, group)
+    for n, t in enumerate(ts):
+        _check(cancel)
+        if status_cb is not None and n % 10 == 0:
+            status_cb(f'{cat.groups[group].name}: its brightness through the timepoints '
+                      f'({n + 1} of {len(ts)})...')
+        got = process_planes(cat, group, t, channels, gains, selection, cancel=cancel, **how)
+        cols = list(got['colours']) if got is not None else []
+        mid = len(got['z']) // 2 if got is not None else 0
+        for c in cols:
+            levels.setdefault(c, [float('nan')] * n).append(
+                plane_level(got['planes'][(mid, c)], inner))
+        for c in levels:
+            if len(levels[c]) <= n:
+                levels[c].append(float('nan'))
+    return levels_record(ts, levels)
+
+
+def level_factors(levels: dict | None, t: int) -> dict:
+    """{colour: factor} of timepoint ``t`` (from 0) from ``well_levels``."""
+    out = {}
+    for c, rec in (levels or {}).items():
+        ts = rec.get('timepoints') or []
+        if (int(t) + 1) in ts:
+            out[c] = float(rec['factor'][ts.index(int(t) + 1)])
+    return out
 
 
 def _denoiser_of(denoise: dict | None, group: str, colour: str, img):
@@ -3853,7 +4065,8 @@ def process_run(cat: Catalogue, dest_root: str | None = None, channels=None, sha
                 timelapses: bool = True, composite_timelapses: bool = True,
                 stitched: bool = True, even: bool = False, petals: bool = False,
                 flatten=None, denoise: str = 'off', fuse: bool = False,
-                sweep: bool = False) -> str:
+                sweep: bool = False, steady: bool = False, report: bool = False,
+                bleed: bool = False) -> str:
     """Every kept well of a run at every kept timepoint, shading-corrected
     and stitched as one picture, in a NEW folder inside the run's own folder,
     ``<run>/processed_<YYYYmmdd_HHMM>`` (owner's wish, 2026-12-22;
@@ -3903,6 +4116,16 @@ def process_run(cat: Catalogue, dest_root: str | None = None, channels=None, sha
     rings; ``well_evening``, measured once per well at its first kept
     timepoint, the same for every timepoint and plane). The raw data is
     never changed. ``channels`` None: the colours not rejected.
+    ``bleed``: fluorescence colours have the transmitted light in them taken
+    out of every tile against the brightfield tile of the same time
+    (``bleed.py``; needs brightfield in the run).
+    ``steady``: each well's brightness of every colour steadied through
+    its timepoints (``well_levels``, ``time_level``: the level of the well's
+    picture follows its trend, the jumps from one timepoint to the next are
+    taken out; measured first, on reduced pictures, recorded under
+    ``levels``). ``report``: ``processing_report.html`` is written into the
+    folder at the end (``processing_report.py``: what was done, in the
+    language of a methods section).
     ``carry_on``: ``dest_root`` IS a processed folder of this run made with
     the same settings; its finished files are left and the rest are made.
 
@@ -3939,7 +4162,9 @@ def process_run(cat: Catalogue, dest_root: str | None = None, channels=None, sha
         flat_spec['colours'] = [c for c in flat_spec['colours'] if c in channels]
         if not flat_spec['colours']:
             flat_spec = None
-    if flat_spec is not None and not quark_stitch.available():
+    arounds = {c: around_mode(cat, c, groups, flat_spec, petals) for c in channels}
+    if flat_spec is not None and not quark_stitch.available() \
+            and not all(arounds.get(c) for c in flat_spec['colours']):
         raise ValueError('flattening the fields needs Quark, which is not installed here: '
                          + quark_stitch.why_unavailable())
     settings = {'channels': list(channels), 'shading': bool(shading), 'level': int(level),
@@ -3949,14 +4174,16 @@ def process_run(cat: Catalogue, dest_root: str | None = None, channels=None, sha
                 'keep_stitched': stitched, 'even_out': bool(even),
                 'darkfield_petals': bool(petals), 'field_flatten': flat_spec,
                 'denoise': str(denoise or 'off'), 'fused_bf_df': bool(fuse),
-                'gradient_sweep': bool(sweep)}
+                'gradient_sweep': bool(sweep), 'steady_levels': bool(steady),
+                'transmitted_bleed': {c: bleed_colour(cat, c) for c in channels
+                                      if bleed and bleed_colour(cat, c)}}
     # (folders made before these were switches had them on)
     defaults = {'stitch_reference': 'auto', 'composite': False,
                 'timelapse_channels': True,
                 'timelapse_composite': len(channels) > 1,
                 'keep_stitched': True, 'even_out': False, 'darkfield_petals': False,
                 'field_flatten': None, 'denoise': 'off', 'fused_bf_df': False,
-                'gradient_sweep': False}
+                'gradient_sweep': False, 'steady_levels': False, 'transmitted_bleed': {}}
     ranges_view = dict(ranges or {})        # (``ranges`` is the file's below)
     sources = _sources(cat)
     if carry_on:
@@ -3978,6 +4205,7 @@ def process_run(cat: Catalogue, dest_root: str | None = None, channels=None, sha
         doc.setdefault('petals', {})
         doc.setdefault('evened', {})
         doc.setdefault('denoised', {})
+        doc.setdefault('levels', {})
     else:
         place = processed_place(cat, dest_root)
         if place is not None and place != _norm(dest_root):
@@ -4006,7 +4234,8 @@ def process_run(cat: Catalogue, dest_root: str | None = None, channels=None, sha
                    folders={'stitched': STITCHED_DIR, 'composite_slices': SLICES_DIR,
                             'timelapse_per_channel': TIMELAPSE_DIR,
                             'composite_timelapse': COMPOSITE_DIR},
-                   gains={}, petals={}, evened={}, denoised={}, files=[], composites=[],
+                   gains={}, petals={}, evened={}, denoised={}, levels={}, files=[],
+                   composites=[],
                    timelapses=[], composite_timelapses=[], composite_ranges={})
     os.makedirs(folder, exist_ok=True)
     side = os.path.join(folder, PROCESSED_FILE)
@@ -4067,6 +4296,14 @@ def process_run(cat: Catalogue, dest_root: str | None = None, channels=None, sha
     if shading:
         for c in channels:
             _check(cancel)
+            if arounds.get(c):
+                gains[c] = None         # (the light around each round well instead)
+                doc['gains'][c] = ('not used: the light around each round well is taken '
+                                   'out of every field instead (even_out.well_field: '
+                                   + ('divided out' if arounds[c] == 'divide' else 'subtracted')
+                                   + (f'; core located in {guide_colour(cat, c)}'
+                                      if guide_colour(cat, c) else '') + ')')
+                continue
             if flat_spec is not None and c in flat_spec['colours']:
                 gains[c] = None         # (each field flattened by Quark instead)
                 doc['gains'].setdefault(c, 'not used: each field is flattened by Quark '
@@ -4094,7 +4331,10 @@ def process_run(cat: Catalogue, dest_root: str | None = None, channels=None, sha
                 _swap(gpath + '.part', gpath)
     _write_json(side, doc)
     fixes = {c: tile_fix(gains.get(c), pets.get(c),
-                         flat_spec if flat_spec and c in flat_spec['colours'] else None)
+                         flat_spec if flat_spec and c in flat_spec['colours']
+                         and quark_stitch.available() else None, arounds.get(c),
+                         settings['transmitted_bleed'].get(c),
+                         guide_colour(cat, c) if arounds.get(c) else None)
              for c in channels}
     evens: dict = {}
     # (each well's noise measured on its first picture, used for all)
@@ -4168,7 +4408,8 @@ def process_run(cat: Catalogue, dest_root: str | None = None, channels=None, sha
             continue
         have, zlist, planes = got['colours'], got['z'], got['planes']
         first = planes[(0, have[0])]
-        ranges = {c: auto_range(planes[(len(zlist) // 2, c)]) for c in have}
+        ranges = {c: auto_range(planes[(len(zlist) // 2, c)], inner=well_inner(cat, g))
+                  for c in have}
         # Written when it is kept, or as the working step of a time-lapse.
         write_it = stitched or timelapses
         if write_it:
@@ -4188,9 +4429,13 @@ def process_run(cat: Catalogue, dest_root: str | None = None, channels=None, sha
                              'width': int(first.shape[1]), 'height': int(first.shape[0]),
                              'ranges': {c: [float(v) for v in ranges[c]] for c in have},
                              'stitch_reference': reference, 'how': got['how'],
+                             'levels': {c: plane_level(planes[(len(zlist) // 2, c)],
+                                                       well_inner(cat, g)) for c in have},
                              **({} if write_it else {'removed': 'not asked for'})})
         mine.add(rel)
-        if composite and len(have) > 1:
+        # (steadied: the composites are made from the steadied pictures,
+        # once all the well's timepoints are there)
+        if composite and len(have) > 1 and not (steady and write_it):
             fixed = doc['composite_ranges'].setdefault(g, {})
             for c in have:
                 if c not in fixed:
@@ -4212,6 +4457,13 @@ def process_run(cat: Catalogue, dest_root: str | None = None, channels=None, sha
         del planes
         made += 1
         _write_json(side, doc)
+    if steady:
+        for g in groups:
+            _check(cancel)
+            _steady_well(folder, cat, g, doc, guard, composite, ranges_view, tints,
+                         status_cb, cancel)
+            mine.update(r['file'] for r in doc['composites'])
+            _write_json(side, doc)
     if timelapses:
         # One time-lapse per colour per well; then, from those, the
         # composite time-lapse of a well with two colours or more.
@@ -4246,9 +4498,97 @@ def process_run(cat: Catalogue, dest_root: str | None = None, channels=None, sha
     doc['ended'] = time.strftime('%Y-%m-%d %H:%M:%S')
     doc['complete'] = True
     _write_json(side, doc)
+    if report:
+        # (what was done, for a methods section or an RO-Crate; it never
+        # stops a processing that is through)
+        try:
+            import processing_report
+            if status_cb is not None:
+                status_cb('Writing the report of what was done...')
+            processing_report.write(folder, cat=cat)
+        except Exception as e:
+            if status_cb is not None:
+                status_cb(f'The report could not be written ({e})')
     if status_cb is not None:
         status_cb(f'{made} files written ({len(doc["files"])} in all) in {folder}')
     return folder
+
+
+def _steady_well(folder, cat, g, doc, guard, composite, ranges_view, tints, status_cb, cancel):
+    """A well's stitched pictures steadied through its timepoints, once all
+    are made: each colour's level at every timepoint is what was measured
+    on the picture as it was written (``levels`` of its record), the
+    factors bring it onto its trend (``time_level``), every picture is
+    written again multiplied by its factor (through ``.part``; marked
+    ``steadied``, so carrying on does not do it twice), and the composite
+    slices are made from the steadied pictures. Recorded under ``levels``."""
+    import online_processing as op
+    recs = sorted((r for r in doc['files'] if r.get('well') == g and not r.get('removed')),
+                  key=lambda r: int(r['timepoint']))
+    if not recs:
+        return
+    cols = list(dict.fromkeys(c for r in recs for c in r.get('colours', ())))
+    ts = [int(r['timepoint']) - 1 for r in recs]
+    rec_l = levels_record(ts, {c: [float((r.get('levels') or {}).get(c, float('nan')))
+                                    for r in recs] for c in cols})
+    doc.setdefault('levels', {})[g] = rec_l
+    gname = _clean(cat.groups[g].name)
+    fixed = doc['composite_ranges'].setdefault(g, {})
+    for n, r in enumerate(recs):
+        _check(cancel)
+        path = os.path.join(folder, *str(r['file']).split('/'))
+        if r.get('steadied') or not os.path.isfile(path):
+            continue
+        if status_cb is not None and n % 10 == 0:
+            status_cb(f'{cat.groups[g].name}: brightness steadied through the timepoints '
+                      f'({n + 1} of {len(recs)})...')
+        have, zs = list(r['colours']), list(r.get('z_planes') or [1])
+        fac = level_factors(rec_l, int(r['timepoint']) - 1)
+        with tifffile.TiffFile(path) as tf:
+            planes = {(i, c): tf.pages[i * len(have) + ci].asarray()
+                      for i in range(len(zs)) for ci, c in enumerate(have)}
+        for (i, c), a in list(planes.items()):
+            f = float(fac.get(c, 1.0))
+            if abs(f - 1.0) > 1e-6:
+                out = a.astype(np.float32) * f
+                if np.issubdtype(a.dtype, np.integer):
+                    out = np.clip(np.rint(out), 0, np.iinfo(a.dtype).max)
+                planes[(i, c)] = out.astype(a.dtype)
+        how = dict(r.get('how') or {})
+        for c in have:
+            how[c] = (str(how.get(c, '')) + f'; brightness x {float(fac.get(c, 1.0)):.4f} '
+                      f'(steadied through the timepoints)')
+        first = planes[(0, have[0])]
+        guard(path)
+        tmp = path + '.part'
+        op.write_hyperstack(tmp, (planes[(i, c)] for i in range(len(zs)) for c in have),
+                            len(zs), have, first.shape[0], first.shape[1], first.dtype,
+                            ranges={c: tuple(v) for c, v in (r.get('ranges') or {}).items()},
+                            um_per_px=r.get('um_per_px') or 0.0,
+                            info='LumaViewPro processed: '
+                                 + '; '.join(f'{c}: {how[c]}' for c in have))
+        _swap(tmp, path)
+        r['how'], r['steadied'] = how, True
+        r['factors'] = {c: round(float(fac.get(c, 1.0)), 5) for c in have}
+        if composite and len(have) > 1:
+            for c in have:
+                if c not in fixed:
+                    fixed[c] = [float(v) for v in ((ranges_view.get(c) if ranges_view
+                                                    else None) or r['ranges'][c])]
+            for i, z1 in enumerate(zs):
+                crel = _slice_rel(gname, int(r['timepoint']) - 1, int(z1) - 1, len(recs), len(zs))
+                cpath = os.path.join(folder, *crel.split('/'))
+                guard(cpath)
+                rgb = composite_of({c: planes[(i, c)] for c in have},
+                                   {c: tuple(fixed[c]) for c in have}, tints)
+                write_rgb(cpath, rgb, r.get('um_per_px'))
+                doc['composites'] = [x for x in doc['composites'] if x.get('file') != crel]
+                doc['composites'].append({'file': crel, 'well': g,
+                                          'timepoint': int(r['timepoint']),
+                                          'z_plane': int(z1), 'colours': have,
+                                          'time_s': r.get('time_s')})
+        del planes
+        _write_json(os.path.join(folder, PROCESSED_FILE), doc)
 
 
 def processed_frames(folder: str, well: str, channels=None, timepoints=None, z=None,
@@ -4322,7 +4662,8 @@ def make_videos(cat: Catalogue, dest: str, wells, fmt: str = 'mp4', fps: float =
                 size='1080p', status_cb=None, cancel=None, ref=None, even: bool = False,
                 petals: bool = False, flatten=None, denoise: str = 'off',
                 fuse: bool = False, gamma: float = 1.0,
-                turned: bool | None = None, sweep: bool = False) -> list[dict]:
+                turned: bool | None = None, sweep: bool = False,
+                steady: bool = False, bleed: bool = False) -> list[dict]:
     """One video per well in ``<dest>/videos/<well>_<fps>fps.<ext>``: the kept
     timepoints, the kept channels as a composite with fixed brightness
     (``ranges``; a colour without one: from the first frame), fitted to
@@ -4386,7 +4727,7 @@ def make_videos(cat: Catalogue, dest: str, wells, fmt: str = 'mp4', fps: float =
             target = None
             for t, raw, um, when in source:
                 for c, a in raw.items():
-                    fixed.setdefault(c, auto_range(a))
+                    fixed.setdefault(c, auto_range(a, inner=well_inner(cat, g)))
                 rgb = view_rgb(raw, fixed, tints, gamma)
                 if turned:
                     rgb = turn_180(rgb)
@@ -4404,15 +4745,18 @@ def make_videos(cat: Catalogue, dest: str, wells, fmt: str = 'mp4', fps: float =
         def _stitched_frames(g, ts):
             if not gains:
                 gains.update(run_fixes(cat, channels, sel, None, shading, petals, cancel,
-                                               flatten=flatten))
+                                               flatten=flatten, bleed=bleed))
             lvl = auto_level(list(cat.groups[g].positions.values()), VIDEO_SIDE)
+            how = dict(level=lvl, max_pixels=float(VIDEO_SIDE) ** 2,
+                       z='mid' if z is None else z, anchor_t=ts[0], ref=ref,
+                       evening=evening_of(g, ts[0]), denoise=dn_state, fuse=fuse,
+                       petals=petals, sweep=sweep)
+            # (steadied: every frame is made twice, first for its level)
+            lev = well_levels(cat, g, channels, ts, gains, sel, cancel=cancel,
+                              status_cb=status_cb, **how) if steady and len(ts) > 1 else None
             for t in ts:
-                got = process_planes(cat, g, t, channels, gains, sel,
-                                     level=lvl, max_pixels=float(VIDEO_SIDE) ** 2,
-                                     z='mid' if z is None else z, anchor_t=ts[0],
-                                     cancel=cancel, ref=ref,
-                                     evening=evening_of(g, ts[0]),
-                                     denoise=dn_state, fuse=fuse, petals=petals, sweep=sweep)
+                got = process_planes(cat, g, t, channels, gains, sel, cancel=cancel,
+                                     scale=level_factors(lev, t), **how)
                 if got is None:
                     continue
                 mid = len(got['z']) // 2
@@ -4439,7 +4783,7 @@ def make_videos(cat: Catalogue, dest: str, wells, fmt: str = 'mp4', fps: float =
             else:
                 if not gains:
                     gains.update(run_fixes(cat, channels, sel, None, shading, petals, cancel,
-                                               flatten=flatten))
+                                               flatten=flatten, bleed=bleed))
                 lvl = auto_level(ps, HYPERSTACK_SIDE)
                 got_um = []
 

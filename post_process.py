@@ -50,17 +50,20 @@ def run_after(run_dir: str, *, video: bool = True, ref=None,
         if not cat.groups:
             raise ValueError('no images in the run')
         sel = _selection(dv, run_dir)
-        # Brightfield and phase: each field flattened by Quark before
+        # Brightfield and phase: the light of each field taken out before
         # stitching (each tile's meniscus hot spot; stitched, it showed as a
-        # double centre). Darkfield and fluorescence as acquired.
-        flatten = dict(dv.FLATTEN_DEFAULT) if dv.quark_stitch.available() else None
+        # double centre): around the well for round wells
+        # (even_out.well_field), else flattened by Quark. Darkfield of round
+        # wells: its bright middle and its petals. Fluorescence as acquired.
+        flatten = dict(dv.FLATTEN_DEFAULT) \
+            if dv.quark_stitch.available() or dv.wells_are_round(cat) else None
         folder = dv.process_run(
             cat, os.path.abspath(run_dir), shading=True, selection=sel, cancel=cancel,
             status_cb=lambda s: status_cb and status_cb(
                 f'PROCESSING AFTER THE RUN: {s}'),
             ref=ref, stitched=True, composite=True, timelapses=True,
             composite_timelapses=True, even=False, petals=True, flatten=flatten,
-            sweep=True)
+            sweep=True, steady=True, report=True, bleed=True, fuse=True)
         out['folder'] = folder
         say(f'PROCESSING AFTER THE RUN: flattened, stitched, composited and '
             f'time-lapses in {folder}')
@@ -69,7 +72,7 @@ def run_after(run_dir: str, *, video: bool = True, ref=None,
             vids = dv.make_videos(
                 cat, folder, wells, fmt=VIDEO_FORMAT, fps=VIDEO_FPS,
                 selection=sel, cancel=cancel, ref=ref, even=False, petals=True,
-                flatten=flatten, sweep=True,
+                flatten=flatten, sweep=True, steady=True, bleed=True, fuse=True,
                 status_cb=lambda s: status_cb and status_cb(
                     f'PROCESSING AFTER THE RUN, videos: {s}'))
             out['videos'] = [v.get('path') for v in vids if v.get('path')]

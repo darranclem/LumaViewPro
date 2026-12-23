@@ -387,6 +387,8 @@ RIM_FOUND = 0.5             # share of the places a petal must be found at
 RIM_BAND = (0.40, 0.85)     # radii (of the well's) the petals are located in
 RIM_COVER = 0.4             # share of that ring that must be in the picture
 RIM_BANDS = 6               # bands of radii, each with its own brightness
+RIM_NEAR = 7                # petals whose median is one petal's shape (itself and its neighbours)
+RIM_NEAR_MIN = 4            # of them in the picture at a place, else the shape all share
 
 
 @dataclass
@@ -437,10 +439,19 @@ def well_petals(img: np.ndarray, centre, radius: float) -> RimPetals:
     # The spacing: the strongest angular frequency of the ring.
     seg = np.where(val[:, b0:b1], pol[:, b0:b1], np.nan)
     seg = np.nan_to_num(seg - np.nanmean(seg, axis=0, keepdims=True))
-    spec = np.abs(np.fft.rfft(seg, axis=0)).mean(axis=1)
     lo, hi = RIM_FREQS
-    k = lo + int(np.argmax(spec[lo:hi]))
-    strength = float(spec[max(k - 1, lo):k + 2].max() / max(np.median(spec[lo:hi]), 1e-9))
+    # (the whole turn, and each half turn on its own: a well may show its
+    # petals on one side only)
+    ang = np.arange(nth) / float(nth)
+    k, strength = lo, 0.0
+    for mid in (None, 0.0, 0.25, 0.5, 0.75):
+        win = 1.0 if mid is None else \
+            np.clip(np.cos(2 * np.pi * (ang - mid)), 0, None)[:, None] ** 2
+        spec = np.abs(np.fft.rfft(seg * win, axis=0)).mean(axis=1)
+        kk = lo + int(np.argmax(spec[lo:hi]))
+        st = float(spec[max(kk - 1, lo):kk + 2].max() / max(np.median(spec[lo:hi]), 1e-9))
+        if st > strength:
+            k, strength = kk, st
     if strength < RIM_PEAK:
         return RimPetals(None, 0, f'petals: nothing repeats around the well '
                                   f'(strongest spacing {strength:.1f} x the typical)')
@@ -449,7 +460,11 @@ def well_petals(img: np.ndarray, centre, radius: float) -> RimPetals:
     # The light above the level between the petals.
     # (smooth, so measured on a copy reduced 8 x in angle and 4 x in radius)
     pad = int(2 * P)
-    wrap = np.concatenate([pol[-pad:], pol, pol[:pad]])
+    # (outside the picture: high, so that the low percentile beside the
+    # picture's edge is of the picture, not of the empty canvas, which made
+    # the level too low there and the edge come out in dark specks)
+    full = np.where(val, pol, float(np.nanmax(np.where(val, pol, np.nan))) if val.any() else 0.0)
+    wrap = np.concatenate([full[-pad:], full, full[:pad]])
     red = cv2.resize(wrap, (max(nr // 4, 4), max(wrap.shape[0] // 8, 8)),
                      interpolation=cv2.INTER_AREA)
     base = percentile_filter(red, 20, size=(int(1.5 * P / 8.0) | 1, 1))
@@ -512,6 +527,27 @@ def well_petals(img: np.ndarray, centre, radius: float) -> RimPetals:
                     amp[i, b] = float(np.clip(
                         np.median(stack[i][:, sl][m] / T[:, sl][m]), 0.0, 4.0))
 
+    # Each petal's own shape: the median of its neighbours around the well
+    # (the shape changes slowly around the turn, the well not being quite
+    # on the ring light's axis; one shape for all left "hints of the
+    # petals", owner, 2026-12-23). The specimen still drops out.
+    scaled = np.stack([stack[i] / np.maximum(amp_r(i), 0.05)[None, :] for i in range(n_pet)])
+    half = RIM_NEAR // 2
+    shapes = []
+    for i in range(n_pet):
+        near = [(i + d) % n_pet for d in range(-half, half + 1)] if n_pet > RIM_NEAR \
+            else list(range(n_pet))
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            have = np.isfinite(scaled[near]).sum(axis=0)
+            Ti = np.nanmedian(scaled[near], axis=0)
+        ok = have >= RIM_NEAR_MIN
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            floor = np.nan_to_num(np.nanpercentile(np.where(ok, Ti, np.nan), 15, axis=0))
+        # (too few neighbours in the picture there: the shape all share)
+        Ti = np.where(ok, np.clip(np.nan_to_num(Ti) - floor[None, :], 0, None), T)
+        shapes.append(cv2.GaussianBlur(Ti.astype(np.float32), (0, 0), 1.0))
     M = np.zeros_like(pol)
     for i, (p0, p1) in enumerate(zip(pts[:-1], pts[1:])):
         i0, i1 = int(math.ceil(p0)), int(math.ceil(p1))
@@ -520,12 +556,20 @@ def well_petals(img: np.ndarray, centre, radius: float) -> RimPetals:
         ph = (np.arange(i0, i1) - p0) / (p1 - p0) * NP
         j = np.clip(np.floor(ph).astype(int), 0, NP - 1)
         fr = (ph - j)[:, None].astype(np.float32)
-        M[np.arange(i0, i1) % nth] = amp_r(i)[None, :] * (T[j] * (1 - fr)
-                                                         + T[(j + 1) % NP] * fr)
+        Ti = shapes[i]
+        M[np.arange(i0, i1) % nth] = amp_r(i)[None, :] * (Ti[j] * (1 - fr)
+                                                         + Ti[(j + 1) % NP] * fr)
     M = cv2.GaussianBlur(M, (0, 0), 1.0)
     # Never more than the light that is there: nothing is made darker than
     # the level between the petals.
-    M = np.minimum(M, np.clip(np.nan_to_num(E), 0, None))
+    # ... and no darker than the picture is between the petals at that
+    # radius (the level is a low percentile: taken right down to it, a
+    # place came out as a dark speck).
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        between = np.nan_to_num(np.nanmedian(np.where(M < 0.05 * max(float(M.max()), 1e-6), E, np.nan),
+                                             axis=0))
+    M = np.minimum(M, np.clip(np.nan_to_num(E) - np.clip(between, 0, None)[None, :], 0, None))
     ex = cv2.warpPolar(M, (sw, sh), (cx, cy), nr, flags + cv2.WARP_INVERSE_MAP)
     if f > 1.0:
         ex = _resize(ex, w, h, area=False)
@@ -628,3 +672,247 @@ def hot_spot_rest(raw: np.ndarray, flat: np.ndarray, near) -> tuple[np.ndarray, 
         out = np.clip(np.rint(out), 0, np.iinfo(f.dtype).max)
     return out.astype(f.dtype), (f'what was left of the hot spot at ({hx}, {hy}) evened out '
                                  f'({100 * before[0]:+.1f} to {100 * before[1]:+.1f} % around it)')
+
+
+# --------------------------------------- the light around a round well
+#
+# In a round well the light over a field is the meniscus' doing: a bright
+# core with rings beside the well's centre, a bowl falling off toward the
+# wall, in darkfield a bright disc with a dark dot at its middle. All of it
+# is very nearly circular about one point; the specimen is not. Flattening
+# a field "from itself" with a free-form surface (Quark) follows the
+# specimen as well: a dense clump of cells came out hollow and bright
+# inside, and phase contrast "lost a lot of definition" (owner,
+# 2026-12-23). Here the light is ONLY what circles share: about the core
+# (found close to where it must be), each ring's level is fitted robustly
+# to the medians of its sectors, a level and, away from the core, one
+# harmonic (the bowl is centred on the well, not on the core), so a
+# specimen that covers part of a ring is an outlier and stays in the
+# picture. Transmitted light is divided by it, darkfield has it
+# subtracted; outside the well nothing is changed.
+
+WELL_SECTORS = 24           # sectors of a ring whose medians are fitted
+WELL_SIDE = 512             # px: the light is measured on a copy this size at most
+WELL_RING = 2.0             # px (of that copy): width of the rings at the core, growing by
+WELL_GROW = 0.03            # ... this share of the radius
+WELL_CORE = 0.06            # of the field's side: how far from where it must be the core is looked for
+WELL_FINE = 0.06            # of the side: the core and its rings, kept fine out to here
+WELL_HARMONIC = 0.15        # of the side: rings wider than this may lean to one side
+WELL_LIMITS = (1 / 3.0, 3.0)  # a divided field changes no sample by more
+WELL_INSIDE = 0.97          # of the well's radius: the light is measured and corrected inside
+WELL_ZONE = (0.45, 0.75)    # of the radius: the ring whose light is the level kept
+
+
+@dataclass
+class WellField:
+    """The light over one field of a round well, to divide (``mode``
+    'divide': ``field`` is the factor) or subtract ('subtract': the counts
+    above the level). ``field`` None: not measured, ``words`` says why."""
+    field: np.ndarray | None
+    mode: str = 'divide'
+    centre: tuple | None = None
+    words: str = ''
+
+    def apply(self, img: np.ndarray) -> np.ndarray:
+        a = np.asarray(img)
+        if self.field is None or self.field.shape != a.shape[:2]:
+            return a
+        f = a.astype(np.float32)
+        out = f * self.field if self.mode == 'divide' else f - self.field
+        out = np.maximum(out, 0.0)
+        out[a == 0] = 0.0
+        return _to_dtype(out, a)
+
+
+def _ring_fits(a, inside, cx, cy, mode):
+    """(ring radii, [level, cos, sin] per ring) of ``a`` about (cx, cy):
+    each ring's sector medians fitted robustly. None: too little inside."""
+    h, w = a.shape
+    side = float(max(h, w))
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    ok = (inside & (a > 0)).ravel()
+    if int(ok.sum()) < 500:
+        return None
+    r = np.hypot(xx - cx, yy - cy).ravel()[ok]
+    th = np.arctan2(yy - cy, xx - cx).ravel()[ok]
+    v = a.ravel()[ok]
+    if mode == 'divide':
+        v = np.log(np.maximum(v, 1.0))
+    edges = [0.0]
+    rmax = float(r.max())
+    while edges[-1] < rmax:
+        edges.append(edges[-1] + max(WELL_RING * side / WELL_SIDE, WELL_GROW * edges[-1]))
+    edges = np.asarray(edges)
+    nb = len(edges) - 1
+    ns = WELL_SECTORS
+    ri = np.clip(np.searchsorted(edges, r, side='right') - 1, 0, nb - 1)
+    si = np.minimum(((th + math.pi) / (2 * math.pi) * ns).astype(int), ns - 1)
+    cell = ri * ns + si
+    order = np.lexsort((v, cell))
+    cv, vv = cell[order], v[order]
+    cuts = np.searchsorted(cv, np.arange(nb * ns + 1))
+    cnt = np.diff(cuts)
+    med = np.full(nb * ns, np.nan)
+    has = cnt >= 8
+    med[has] = vv[(cuts[:-1] + cnt // 2)[has]]
+    med, cnt = med.reshape(nb, ns), cnt.reshape(nb, ns)
+    # (rings too small for sectors: the whole ring's median)
+    o2 = np.lexsort((v, ri))
+    rv, r2 = v[o2], ri[o2]
+    c2 = np.searchsorted(r2, np.arange(nb + 1))
+    ang = (np.arange(ns) + 0.5) / ns * 2 * math.pi - math.pi
+    rc = 0.5 * (edges[:-1] + edges[1:])
+    P = np.full((nb, 3), np.nan)
+    for b in range(nb):
+        m = np.isfinite(med[b])
+        if int(m.sum()) < ns // 3:
+            if c2[b + 1] - c2[b] >= 6:
+                P[b] = (float(rv[(c2[b] + c2[b + 1]) // 2]), 0.0, 0.0)
+            continue
+        y, wgt = med[b][m], np.sqrt(cnt[b][m].astype(np.float64))
+        lean = rc[b] > WELL_HARMONIC * side
+        A = np.stack([np.ones(int(m.sum())), np.cos(ang[m]), np.sin(ang[m])], 1) if lean \
+            else np.ones((int(m.sum()), 1))
+        ww, p = wgt.copy(), None
+        for _ in range(8):
+            p = np.linalg.lstsq(A * ww[:, None], y * ww, rcond=None)[0]
+            res = y - A @ p
+            s = 1.4826 * float(np.median(np.abs(res))) + 1e-6
+            ww = wgt * np.clip(1 - (res / (4.0 * s)) ** 2, 0, None) ** 2
+            if float(ww.sum()) <= 0:
+                break
+        P[b] = 0.0
+        P[b, :len(p)] = p
+    good = np.isfinite(P[:, 0])
+    if int(good.sum()) < 4:
+        return None
+    for j in range(3):
+        P[:, j] = np.interp(np.arange(nb), np.where(good)[0], P[good, j])
+
+    def smooth(x, s):
+        return cv2.GaussianBlur(x.reshape(1, -1).astype(np.float32), (0, 0), s).ravel()
+    fine, broad = smooth(P[:, 0], 0.8), smooth(P[:, 0], 3.0)
+    mix = np.clip((rc - WELL_FINE * side) / (WELL_FINE * side), 0, 1)
+    P[:, 0] = fine * (1 - mix) + broad * mix
+    ramp = np.clip((rc - WELL_HARMONIC * side) / (0.10 * side), 0, 1)
+    P[:, 1] = smooth(P[:, 1], 8.0) * ramp
+    P[:, 2] = smooth(P[:, 2], 8.0) * ramp
+    return rc, P
+
+
+def well_field(img: np.ndarray, well_centre, radius: float, near=None,
+               mode: str = 'divide', guide: np.ndarray | None = None) -> WellField:
+    """The light over a field of a round well (see above). ``well_centre``
+    (x, y) and ``radius`` of the well in the field's px (the centre may lie
+    outside the field); ``near``: where the meniscus' core must be
+    (``spot_place``; None: at the well's centre); ``mode`` 'divide'
+    (transmitted light) or 'subtract' (darkfield). ``guide``: the
+    brightfield image of the same field: the core is located in IT (the
+    meniscus' axis is one point for every channel, and brightfield shows
+    it most clearly: owner's idea, 2026-12-23, "use the brightfield image
+    as a template")."""
+
+    if mode not in ('divide', 'subtract'):
+        raise ValueError("mode must be 'divide' or 'subtract'")
+    a0 = np.asarray(img)
+    if a0.ndim != 2:
+        raise ValueError('one plane at a time')
+    H, W = a0.shape
+    R = float(radius)
+    if not (R > 20 and math.isfinite(R)) or max(H, W) < 64:
+        return WellField(None, mode, None, 'the well\'s outline is not known')
+    f = max(max(H, W) / float(WELL_SIDE), 1.0)
+    a = a0.astype(np.float32)
+    if f > 1.0:
+        a = _resize(a, max(int(round(W / f)), 4), max(int(round(H / f)), 4))
+    h, w = a.shape
+    side = float(max(h, w))
+    k = side / WELL_SIDE
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    wx, wy, Rs = float(well_centre[0]) / f, float(well_centre[1]) / f, R / f
+    inside = np.hypot(xx - wx, yy - wy) < WELL_INSIDE * Rs
+    if float(inside.mean()) < 0.1:
+        return WellField(None, mode, None, 'too little of the well is in the field')
+    c = (float(near[0]) / f, float(near[1]) / f) if near is not None else (wx, wy)
+    # The core itself, close to where it must be: bright in transmitted
+    # light, a dark dot in darkfield.
+    look, bright = a, mode == 'divide'
+    if guide is not None and np.asarray(guide).shape == a0.shape:
+        look, bright = np.asarray(guide).astype(np.float32), True
+        if f > 1.0:
+            look = _resize(look, w, h)
+    if bright:
+        g = cv2.GaussianBlur(look, (0, 0), 7 * k) - cv2.GaussianBlur(look, (0, 0), 22 * k)
+    else:
+        g = cv2.GaussianBlur(look, (0, 0), 12 * k) - cv2.GaussianBlur(look, (0, 0), 3 * k)
+    win = inside & (np.hypot(xx - c[0], yy - c[1]) <= WELL_CORE * side)
+    found = False
+    if int(win.sum()) > 20:
+        j = int(np.argmax(np.where(win, g, -np.inf)))
+        gi = g[inside]
+        if float(g.ravel()[j]) > 3.0 * 1.4826 * float(np.median(np.abs(gi - np.median(gi)))):
+            c, found = (float(j % w), float(j // w)), True
+    # Twice: about the core (its rings are fine), then, on what that
+    # leaves, about the well's centre (the bowl's edge is a circle about
+    # the well, a little beside the core: about the core alone it left a
+    # pale oval band where a well's fields meet).
+    YY, XX = np.mgrid[0:H, 0:W].astype(np.float32)
+    cx, cy = c[0] * f, c[1] * f
+    L = np.zeros((H, W), np.float32)
+    work = a
+    for n, (px, py) in enumerate(((c[0], c[1]), (wx, wy))):
+        if n and math.hypot(px - c[0], py - c[1]) < 0.02 * side:
+            break
+        fit = _ring_fits(work, inside, px, py, mode)
+        if fit is None:
+            if n:
+                break
+            return WellField(None, mode, None, 'too little of the well is in the field')
+        rc, P = fit
+        r = (np.hypot(XX - px * f, YY - py * f) / f).ravel()
+        th = np.arctan2(YY - py * f, XX - px * f).ravel()
+        part = (np.interp(r, rc, P[:, 0]) + np.interp(r, rc, P[:, 1]) * np.cos(th)
+                + np.interp(r, rc, P[:, 2]) * np.sin(th)).reshape(H, W).astype(np.float32)
+        if n:
+            part -= float(np.median(part[::4, ::4]))     # (what it adds to the first)
+        L += part
+        if not n:
+            small = _resize(part, w, h) if f > 1.0 else part
+            lvl = float(np.median(small[inside]))
+            work = np.where(a > 0, a * np.exp(lvl - small) if mode == 'divide'
+                            else np.maximum(a - (small - lvl), 1e-3), 0).astype(np.float32)
+    rw = np.hypot(XX - float(well_centre[0]), YY - float(well_centre[1]))
+    ins = rw < WELL_INSIDE * R
+    fade = np.clip((WELL_INSIDE * R - rw) / (0.03 * R) + 1.0, 0.0, 1.0)
+    where = f'about ({cx:.0f}, {cy:.0f})' + ('' if found else ', where the core must be')
+    # The level everything is brought to: the light in a ring half way out
+    # in the well, which every field of the well sees its part of (so a
+    # well's fields come out at one level; each field's own median left a
+    # step between them).
+    zone = (rw > WELL_ZONE[0] * R) & (rw < WELL_ZONE[1] * R)
+    if int(zone.sum()) < 0.02 * zone.size:
+        zone = ins
+    if mode == 'divide':
+        ref = float(np.median(L[zone]))
+        fac = np.clip(np.exp(ref - L), *WELL_LIMITS)
+        fac = (1.0 + (fac - 1.0) * fade).astype(np.float32)
+        # The field keeps the level it was taken at (its median inside the
+        # well): brightness still means what was acquired, and the level
+        # cannot flicker from one timepoint to the next (the light measured
+        # in a ring did, by 1 % and at times 5 %); a well's fields are then
+        # matched by one factor each when stitched.
+        st = max(int(max(H, W) // 512), 1)
+        ra = a0[::st, ::st].astype(np.float32)
+        m = ins[::st, ::st] & (ra > 0)
+        if int(m.sum()) > 100:
+            was, now = float(np.median(ra[m])), float(np.median((ra * fac[::st, ::st])[m]))
+            if was > 0 and now > 0:
+                fac = (1.0 + (fac * (was / now) - 1.0) * fade).astype(np.float32)
+        return WellField(fac, mode, (cx, cy),
+                         f'the light around the well divided out {where} '
+                         f'(x {float(fac[ins].min()):.2f} to x {float(fac[ins].max()):.2f})')
+    ref = float(np.median(L[zone]))
+    ex = ((L - ref) * fade).astype(np.float32)
+    return WellField(ex, mode, (cx, cy),
+                     f'the light around the well subtracted {where} '
+                     f'({float(ex[ins].min()):+.0f} to {float(ex[ins].max()):+.0f} counts)')

@@ -355,3 +355,102 @@ def test_what_a_flattening_leaves_of_the_hot_spot_is_evened_out_around_it():
     # A core far from where it must be is not taken for it.
     assert even_out.hot_spot_rest(raw, flat, (450.0, 80.0))[0] is flat
     assert even_out.hot_spot_rest(raw, flat, None)[0] is flat
+
+
+def _well_field_picture(seed=0, mode='divide'):
+    """A field of a round well: the meniscus' light about a core beside the
+    well's centre, noise, and a dense clump of specimen."""
+    rng = np.random.default_rng(seed)
+    h = w = 400
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    well, R = (30.0, 200.0), 360.0                      # the centre near the field's edge
+    core = (62.0, 200.0)
+    r = np.hypot(xx - core[0], yy - core[1])
+    rw = np.hypot(xx - well[0], yy - well[1])
+    if mode == 'divide':
+        light = 1.0 + 0.9 * np.exp(-(r / 30.0) ** 2) + 0.25 * np.cos(r / 9.0) * np.exp(-r / 60.0)
+        light *= 1.0 / (1.0 + np.exp((rw - 0.6 * R) / 12.0)) * 0.7 + 0.3      # the bowl
+        clean = np.full((h, w), 2000.0, np.float32)
+        clump = np.hypot(xx - 200, yy - 150) < 35
+        clean[clump] = 600.0                            # a dense clump: dark
+        img = clean * light
+    else:
+        light = 900.0 / (1.0 + np.exp((r - 110.0) / 8.0)) - 500.0 * np.exp(-(r / 6.0) ** 2)
+        clean = np.full((h, w), 400.0, np.float32)
+        clump = np.hypot(xx - 200, yy - 150) < 35
+        clean[clump] = 60.0
+        img = clean + light
+    img = img + rng.normal(0, 8, img.shape)
+    img[rw > R] = 5000.0                                # outside the well
+    return np.clip(img, 1, 65535).astype(np.uint16), clean, clump, well, R, core, rw
+
+
+def test_the_light_around_a_round_well_is_divided_out_and_the_specimen_stays():
+    img, clean, clump, well, R, core, rw = _well_field_picture()
+    wf = even_out.well_field(img, well, R, even_out.spot_place(well, img.shape), 'divide')
+    assert wf.field is not None and 'divided out' in wf.words
+    assert abs(wf.centre[0] - core[0]) < 6 and abs(wf.centre[1] - core[1]) < 6
+    out = wf.apply(img).astype(np.float32)
+    bg = (rw < 0.55 * R) & ~clump & (np.hypot(*np.indices(img.shape)[::-1] - np.array([200, 150])[:, None, None]) > 45)
+    before = img[bg].astype(np.float32)
+    assert before.std() / before.mean() > 0.10          # the core and rings were there
+    assert out[bg].std() / out[bg].mean() < 0.03        # ... and are gone
+    # The clump is as dark against its surroundings as it was: not hollowed.
+    ratio = float(np.median(out[clump]) / np.median(out[bg]))
+    assert 0.25 < ratio < 0.36                          # (600 / 2000 = 0.30)
+    # Outside the well nothing is changed.
+    assert np.array_equal(wf.apply(img)[rw > 1.01 * R], img[rw > 1.01 * R])
+
+
+def test_darkfields_bright_middle_and_dark_dot_are_subtracted():
+    img, clean, clump, well, R, core, rw = _well_field_picture(1, 'subtract')
+    wf = even_out.well_field(img, well, R, even_out.spot_place(well, img.shape), 'subtract')
+    assert wf.field is not None and 'subtracted' in wf.words
+    out = wf.apply(img).astype(np.float32)
+    yy, xx = np.indices(img.shape)
+    bg = (rw < 0.9 * R) & (np.hypot(xx - 200, yy - 150) > 45)
+    before = img[bg].astype(np.float32)
+    assert before.max() - before.min() > 800            # the disc, and the dot in it
+    assert np.percentile(out[bg], 99) - np.percentile(out[bg], 1) < 120
+    dot = np.hypot(xx - core[0], yy - core[1]) < 4
+    assert abs(float(np.median(out[dot])) - float(np.median(out[bg]))) < 80
+    # The clump stays darker than what is around it.
+    assert float(np.median(out[clump])) < float(np.median(out[bg])) - 200
+
+
+def test_a_field_with_no_well_known_is_left_alone():
+    img = np.full((200, 200), 1000, np.uint16)
+    wf = even_out.well_field(img, (100.0, 100.0), float('nan'))
+    assert wf.field is None and wf.apply(img) is img
+    far = even_out.well_field(img, (5000.0, 5000.0), 300.0)
+    assert far.field is None
+
+
+def test_each_petal_has_its_own_shape_from_its_neighbours():
+    """Owner, 2026-12-23: "hints of the petals" were left. The petals' shape
+    changes slowly around the well (it is not quite on the ring light's
+    axis); one shape for all left what each differed by."""
+    rng = np.random.default_rng(2)
+    h = w = 700
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    cx = cy = 350.0
+    R = 330.0
+    r = np.hypot(xx - cx, yy - cy)
+    th = np.arctan2(yy - cy, xx - cx)
+    n = 30
+    # Petals whose width and radius drift around the turn.
+    width = 0.12 * (1.0 + 0.5 * np.cos(th))             # of the spacing
+    where = 0.62 * R * (1.0 + 0.08 * np.sin(th))
+    ph = (th * n / (2 * np.pi)) % 1.0
+    pet = 700.0 * np.exp(-((ph - 0.5) / width) ** 2) * np.exp(-((r - where) / (0.12 * R)) ** 2)
+    img = 400.0 + pet + rng.normal(0, 6, (h, w))
+    img[r > R] = 0
+    img = np.clip(img, 0, 65535).astype(np.uint16)
+    rim = even_out.well_petals(img, (cx, cy), R)
+    assert rim.excess is not None and rim.count == n
+    out = rim.apply(img).astype(np.float32)
+    ring = (r > 0.45 * R) & (r < 0.8 * R)
+    left = out[ring] - 400.0
+    assert np.percentile(img[ring].astype(np.float32) - 400.0, 99) > 450
+    assert np.percentile(left, 99) < 110                # under a quarter is left anywhere
+    assert np.percentile(left, 1) > -60                 # and nothing made dark
