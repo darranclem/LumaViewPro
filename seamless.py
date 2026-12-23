@@ -72,19 +72,42 @@ class Model:
     notes: list[str] = field(default_factory=list)
 
     def gain(self, i: int, step: int = 1) -> np.ndarray:
-        """Tile ``i``'s correction (multiply the tile by it)."""
+        """Tile ``i``'s correction (multiply the tile by it). The polynomial
+        is evaluated as one matrix product (rows of v powers x coefficients
+        x columns of u powers: the same numbers, a fraction of the time),
+        and a correction asked for again with the same coefficients is
+        given from memory (the levelling, the fine levelling and the
+        blending each ask for every tile's)."""
         h, w = self.shape
-        v = np.linspace(-1.0, 1.0, h, dtype=np.float32)[::step]
-        u = np.linspace(-1.0, 1.0, w, dtype=np.float32)[::step]
+        key = (int(i), int(step),
+               None if self.coeffs is None else np.asarray(self.coeffs[i]).tobytes(),
+               int(self.order),
+               None if self.fields is None else np.asarray(self.fields[i]).tobytes())
+        memo = self.__dict__.setdefault('_gains', {})
+        got = memo.get(key)
+        if got is not None:
+            return got
+        v = np.linspace(-1.0, 1.0, h, dtype=np.float64)[::step]
+        u = np.linspace(-1.0, 1.0, w, dtype=np.float64)[::step]
         g = np.zeros((len(v), len(u)), np.float32)
         if self.coeffs is not None:
-            for c, (a, b) in zip(self.coeffs[i], _terms(self.order)):
-                if c:
-                    g += np.float32(c) * (u[None, :] ** a) * (v[:, None] ** b)
+            terms = _terms(self.order)
+            top = max([max(a, b) for a, b in terms] + [0])
+            C = np.zeros((top + 1, top + 1), np.float64)          # C[b, a]
+            for c, (a, b) in zip(self.coeffs[i], terms):
+                C[b, a] += float(c)
+            if C.any():
+                V = v[:, None] ** np.arange(top + 1)[None, :]
+                U = u[:, None] ** np.arange(top + 1)[None, :]
+                g = (V @ C @ U.T).astype(np.float32)
         if self.fields is not None:
             g += cv2.resize(self.fields[i].astype(np.float32),
                             (len(u), len(v)), interpolation=cv2.INTER_CUBIC)
-        return np.exp(g)
+        out = np.exp(g)
+        if len(memo) > 64:
+            memo.clear()
+        memo[key] = out
+        return out
 
     def shared_pattern(self) -> np.ndarray | None:
         """The shading all tiles of this colour share (brightness over the
@@ -624,14 +647,7 @@ def blend(tiles, model: Model, flat: np.ndarray | None = None,
     # The overlap each way (what the wide ramp may use): from the closest
     # neighbour's distance.
     ramp_x, ramp_y = _ramps(model)
-    w_wide = _weights((h, w), ramp_x, ramp_y)
-    # (kept above float32's smallest number: at an edge with no neighbour
-    # the power went to 0, the fine structure was divided away and a band
-    # half a tile wide along every outer edge of a mosaic came out blurred,
-    # seen in the videos of 18 Dec 2026)
-    w_fine = np.maximum(np.maximum(w_wide, 1e-6).astype(np.float64)
-                        ** (max(ramp_x, ramp_y, 1.0) / max(float(narrow), 1.0)),
-                        1e-30).astype(np.float32)
+    w_wide, w_fine = _blend_weights(h, w, ramp_x, ramp_y, narrow)
     sigma = max(min(ramp_x, ramp_y) / 4.0, 4.0)
     low = np.zeros((H, W), np.float32)
     lw = np.zeros((H, W), np.float32)
@@ -671,6 +687,30 @@ def blend(tiles, model: Model, flat: np.ndarray | None = None,
         np.rint(low, out=low)
         np.clip(low, info.min, info.max, out=low)
     return low.astype(dtype)
+
+
+_WEIGHTS: dict = {}
+
+
+def _blend_weights(h: int, w: int, ramp_x: float, ramp_y: float, narrow: int):
+    """(wide, fine) blending weights of a tile: the same for every tile of
+    a mosaic and every timepoint of a well, so made once and kept."""
+    key = (int(h), int(w), round(float(ramp_x), 3), round(float(ramp_y), 3), int(narrow))
+    got = _WEIGHTS.get(key)
+    if got is not None:
+        return got
+    w_wide = _weights((h, w), ramp_x, ramp_y)
+    # (kept above float32's smallest number: at an edge with no neighbour
+    # the power went to 0, the fine structure was divided away and a band
+    # half a tile wide along every outer edge of a mosaic came out blurred,
+    # seen in the videos of 18 Dec 2026)
+    w_fine = np.maximum(np.maximum(w_wide, 1e-6).astype(np.float64)
+                        ** (max(ramp_x, ramp_y, 1.0) / max(float(narrow), 1.0)),
+                        1e-30).astype(np.float32)
+    if len(_WEIGHTS) > 16:
+        _WEIGHTS.clear()
+    _WEIGHTS[key] = (w_wide, w_fine)
+    return w_wide, w_fine
 
 
 def _ramps(model: Model) -> tuple[float, float]:
