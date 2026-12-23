@@ -936,3 +936,64 @@ def well_field(img: np.ndarray, well_centre, radius: float, near=None,
     return WellField(ex, mode, (cx, cy),
                      f'the light around the well subtracted {where} '
                      f'({float(ex[ins].min()):+.0f} to {float(ex[ins].max()):+.0f} counts)')
+
+
+# ------------------------------------ what every well shares at a place
+#
+# After each field's own light is taken out (``well_field``), what is left
+# of the light is nearly the same in EVERY well at the same tile place:
+# rings where the bowl ends, the dark band inside the wall, mottling of the
+# illumination (18 Dec 2026 run: two halves of the 18 wells agreed with
+# r = 0.8 - 0.99, at +-8 % in phase contrast; the pattern at timepoint 1
+# and at timepoint 25 agreed with r = 0.96 - 0.99). The specimen differs
+# from well to well. So the MEDIAN over the wells, each field laid on the
+# others by its well's centre, is that light and holds no specimen; it is
+# divided out (transmitted light) or subtracted (darkfield, fluorescence).
+# Darkfield's petals sit at slightly different places in each well: the
+# pattern is smoothed beyond them, or it would leave their ghosts.
+
+SHARED_MIN = 8              # wells needed
+SHARED_LIMITS = (0.4, 2.5)  # a divided pattern changes no sample by more
+SHARED_SMOOTH = {'divide': 3.0, 'subtract': 10.0, 'darkfield': 20.0}  # px of a 950 px field
+
+
+def shared_pattern(fields, mode: str = 'divide', sigma: float = 3.0) -> np.ndarray | None:
+    """What the fields share: their median, pixel by pixel. ``fields``:
+    planes of one size laid on one another, nan where a field holds
+    nothing; for 'divide' each divided by its own level (about 1), for
+    'subtract' its level taken off (about 0). Smoothed by ``sigma`` px
+    among the pixels that hold something; neutral (1 or 0) where under
+    half the fields do. None for fewer than ``SHARED_MIN`` fields."""
+    fields = [np.asarray(f, dtype=np.float32) for f in fields]
+    if len(fields) < SHARED_MIN:
+        return None
+    import warnings
+    stack = np.stack(fields)
+    have = np.isfinite(stack).sum(axis=0)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        med = np.nanmedian(stack, axis=0)
+    neutral = 1.0 if mode == 'divide' else 0.0
+    ok = np.isfinite(med) & (have >= max(len(fields) // 2, SHARED_MIN // 2))
+    dev = np.where(ok, med - neutral, 0.0).astype(np.float32)
+    if sigma and sigma > 0:
+        num = cv2.GaussianBlur(dev, (0, 0), float(sigma))
+        den = cv2.GaussianBlur(ok.astype(np.float32), (0, 0), float(sigma))
+        dev = np.where(ok & (den > 0.2), num / np.maximum(den, 1e-6), 0.0)
+    out = (neutral + dev).astype(np.float32)
+    if mode == 'divide':
+        out = np.clip(out, *SHARED_LIMITS)
+    return out
+
+
+def apply_shared(img: np.ndarray, pattern: np.ndarray, mode: str = 'divide') -> np.ndarray:
+    """``img`` with the shared ``pattern`` (of its size, laid on it) divided
+    out or subtracted; empty canvas stays empty; in ``img``'s type."""
+    a = np.asarray(img)
+    if pattern is None or pattern.shape != a.shape[:2]:
+        return a
+    f = a.astype(np.float32)
+    out = f / np.clip(pattern, *SHARED_LIMITS) if mode == 'divide' else f - pattern
+    out = np.maximum(out, 0.0)
+    out[a == 0] = 0.0
+    return _to_dtype(out, a)

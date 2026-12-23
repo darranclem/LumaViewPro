@@ -454,3 +454,39 @@ def test_each_petal_has_its_own_shape_from_its_neighbours():
     assert np.percentile(img[ring].astype(np.float32) - 400.0, 99) > 450
     assert np.percentile(left, 99) < 110                # under a quarter is left anywhere
     assert np.percentile(left, 1) > -60                 # and nothing made dark
+
+
+def test_what_every_well_shares_is_their_median_and_holds_no_specimen():
+    """Owner, 2026-12-23: "is there any way to model the illumination".
+    After each field's own correction, what is left of the light is the
+    same in every well at the same tile place; the specimen is not."""
+    rng = np.random.default_rng(4)
+    h = w = 240
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    r = np.hypot(xx - 40, yy - 120)
+    common = 1.0 + 0.08 * np.cos(r / 14.0)              # rings every well shows
+    fields = []
+    for k in range(12):
+        f = common * (1.0 + rng.normal(0, 0.01, (h, w)))
+        cy, cx = rng.integers(30, 210, 2)
+        f[np.hypot(xx - cx, yy - cy) < 28] *= 0.4       # a clump, elsewhere in every well
+        f[r > 200] = np.nan                             # outside the well
+        fields.append(f.astype(np.float32))
+    pat = even_out.shared_pattern(fields, 'divide', 2.0)
+    inside = r < 190
+    assert np.abs(pat[inside] - common[inside]).max() < 0.02      # the rings, no clump
+    assert np.all(pat[r > 205] == 1.0)                  # nothing where no well holds anything
+    assert even_out.shared_pattern(fields[:5], 'divide') is None  # too few wells
+    # Taken out of one well: its rings go, its clump stays as dark as it was.
+    img = (2000 * np.nan_to_num(fields[0], nan=0.0)).astype(np.uint16)
+    out = even_out.apply_shared(img, pat, 'divide').astype(np.float32)
+    clump = (img > 0) & (img < 1100)
+    bg = inside & ~clump
+    assert out[bg].std() / out[bg].mean() < 0.02 < img[bg].std() / img[bg].mean()
+    assert 0.36 < np.median(out[clump]) / np.median(out[bg]) < 0.44
+    assert np.all(even_out.apply_shared(img, pat, 'divide')[img == 0] == 0)
+    # Subtracted (darkfield, fluorescence): about 0 where the wells share nothing.
+    add = [np.where(np.isfinite(f), (f - 1.0) * 500, np.nan).astype(np.float32) for f in fields]
+    pat2 = even_out.shared_pattern(add, 'subtract', 2.0)
+    assert np.abs(pat2[inside] - (common[inside] - 1) * 500).max() < 12
+    assert even_out.apply_shared(img, np.ones((5, 5), np.float32)) is img    # another size: as it is

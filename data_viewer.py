@@ -1723,11 +1723,12 @@ def spot_hint(cat: 'Catalogue', p: 'Position', shape):
     return even_out.spot_place(well[0], shape[:2])
 
 
-def _fix_tile(shade_fn, img, cat, p, t=None, z=None, level=0):
+def _fix_tile(shade_fn, img, cat, p, t=None, z=None, level=0, use_shared=True):
     """A tile's correction made, with its round well's place and where its
-    hot spot must be when the correction asks for them, and the tile's
-    brightfield image of the same time and plane when it asks for that
-    (``tile_fix``)."""
+    hot spot must be when the correction asks for them, the tile's
+    brightfield image of the same time and plane when it asks for that, and
+    what every well shares at this tile's place when the correction has
+    that (``tile_fix``, ``Shared``)."""
     kw = {}
     bf = getattr(shade_fn, 'wants_colour', None)
     if bf and t is not None:
@@ -1735,13 +1736,172 @@ def _fix_tile(shade_fn, img, cat, p, t=None, z=None, level=0):
             kw['other'] = read_plane(p, bf, t, z, level) if p.has(bf, t) else None
         except Exception:
             kw['other'] = None
-    if getattr(shade_fn, 'wants_spot', False):
+    sh = getattr(shade_fn, 'shared', None) if use_shared else None
+    well = None
+    if getattr(shade_fn, 'wants_spot', False) or sh is not None:
         well = well_in_tile(cat, p, np.asarray(img).shape)
-        if well is None:
-            return shade_fn(img, **kw)
+    if sh is not None and well is not None and t is not None:
+        try:
+            kw['shared'] = sh.at(p, t, np.asarray(img).shape[:2], well)
+        except Cancelled:
+            raise
+        except Exception:
+            kw['shared'] = None
+    if getattr(shade_fn, 'wants_spot', False) and well is not None:
         import even_out
         return shade_fn(img, even_out.spot_place(well[0], np.asarray(img).shape[:2]), well, **kw)
     return shade_fn(img, **kw)
+
+
+SHARED_EVERY = 12       # timepoints between two measurements of what the wells share
+SHARED_SIDE = 512       # px: it is measured on tiles about this size
+
+
+def shared_mode(colour: str) -> tuple[str, float] | None:
+    """How what the wells share is taken out of this colour's tiles, and
+    how far it is smoothed (px of a 950 px field): ('divide', ...) for
+    transmitted light, ('subtract', ...) for darkfield (smoothed beyond
+    its petals) and fluorescence; None for a computed channel."""
+    import even_out
+    try:
+        import enhance
+        if colour == enhance.FUSED:
+            return None
+    except Exception:
+        pass
+    if is_darkfield(colour):
+        return 'subtract', even_out.SHARED_SMOOTH['darkfield']
+    if well_file.is_transmitted(colour):
+        return 'divide', even_out.SHARED_SMOOTH['divide']
+    return 'subtract', even_out.SHARED_SMOOTH['subtract']
+
+
+class Shared:
+    """What every round well of the run shares at each tile place, in one
+    colour, after the tiles' own corrections (``even_out.shared_pattern``):
+    measured when first asked for, at every ``SHARED_EVERY``-th timepoint
+    (it changes little with time: r = 0.96 - 0.99 over 12 h on the 18 Dec
+    run) from all the wells' tiles of that place, read reduced; between two
+    measurements it is interpolated. ``at`` gives it laid on one tile."""
+
+    def __init__(self, cat: Catalogue, colour: str, fix, selection: Selection | None = None,
+                 every: int = SHARED_EVERY, cancel=None, status_cb=None):
+        self.cat, self.colour, self.fix = cat, colour, fix
+        self.sel = selection if selection is not None else Selection()
+        self.every = max(int(every), 1)
+        self.cancel, self.status_cb = cancel, status_cb
+        self.mode, self.sigma = shared_mode(colour) or ('divide', 3.0)
+        self.knots: dict = {}           # timepoint -> {site: (pattern, ref (x, y), n wells)}
+        self.lock = threading.Lock()
+        gone = set(self.sel.to_json()['rejected'].get('wells') or ())
+        self.wells = [g for g, grp in cat.groups.items() if grp.is_well and g not in gone]
+        ts = sorted({t for g in self.wells for p in cat.groups[g].positions.values()
+                     for t in p.parts})
+        self.t_last = ts[-1] if ts else 0
+
+    def _measure(self, t: int) -> dict:
+        import even_out
+        out = {}
+        sites = sorted({p.site for g in self.wells for p in self.cat.groups[g].positions.values()})
+        if self.status_cb is not None:
+            self.status_cb(f'{self.colour}: what the wells share at timepoint {int(t) + 1} '
+                           f'({len(self.wells)} wells)...')
+        for site in sites:
+            fields, ref, small = [], None, None
+            for g in self.wells:
+                _check(self.cancel)
+                if site in self.sel.tiles_of(g):
+                    continue
+                p = self.cat.groups[g].positions.get(site)
+                if p is None or not p.has(self.colour, t):
+                    continue
+                lvl = max(int(math.ceil(math.log2(max(max(p.shape), 1) / float(SHARED_SIDE)))), 0)
+                try:
+                    img = read_plane(p, self.colour, t, None, lvl)
+                    img = _fix_tile(self.fix, img, self.cat, p, t, None, lvl, use_shared=False)
+                except Cancelled:
+                    raise
+                except Exception:
+                    continue
+                well = well_in_tile(self.cat, p, np.asarray(img).shape)
+                if well is None:
+                    continue
+                c = np.asarray(img, dtype=np.float32)
+                if small is None:
+                    small, ref = c.shape, well[0]
+                if c.shape != small:
+                    continue
+                h, w = c.shape
+                yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+                ins = (np.hypot(xx - well[0][0], yy - well[0][1]) < 0.95 * well[1]) & (c > 0)
+                if int(ins.sum()) < 0.05 * ins.size:
+                    continue
+                level = float(np.median(c[ins]))
+                if not level > 0:
+                    continue
+                r = np.where(ins, c / level if self.mode == 'divide' else c - level,
+                             np.nan).astype(np.float32)
+                M = np.float32([[1, 0, ref[0] - well[0][0]], [0, 1, ref[1] - well[0][1]]])
+                fields.append(cv2.warpAffine(r, M, (w, h), flags=cv2.INTER_LINEAR,
+                                             borderMode=cv2.BORDER_CONSTANT,
+                                             borderValue=float('nan')))
+            if small is None:
+                continue
+            pat = even_out.shared_pattern(fields, self.mode, self.sigma * max(small) / 950.0)
+            if pat is not None:
+                out[site] = (pat, ref, len(fields))
+        return out
+
+    def _knot(self, t: int) -> dict:
+        with self.lock:
+            if t not in self.knots:
+                self.knots[t] = self._measure(t)
+            return self.knots[t]
+
+    def at(self, p, t: int, shape, well):
+        """The pattern laid on a tile of ``shape`` of position ``p`` at
+        timepoint ``t`` whose well is ``well`` ((centre), radius) in its
+        px; None when it could not be measured for that place."""
+        t = int(t)
+        t0 = min((t // self.every) * self.every, self.t_last)
+        t1 = min(t0 + self.every, self.t_last)
+        k0 = self._knot(t0).get(p.site)
+        k1 = self._knot(t1).get(p.site) if t1 != t0 else k0
+        if k0 is None and k1 is None:
+            return None
+        if k0 is None or k1 is None or t1 == t0:
+            pat, ref = (k0 or k1)[0], (k0 or k1)[1]
+        else:
+            f = (t - t0) / float(t1 - t0)
+            pat, ref = (1 - f) * k0[0] + f * k1[0], k0[1]
+        h, w = shape
+        s = w / float(pat.shape[1])
+        neutral = 1.0 if self.mode == 'divide' else 0.0
+        big = cv2.resize(pat, (w, h), interpolation=cv2.INTER_LINEAR) if pat.shape != (h, w) else pat
+        M = np.float32([[1, 0, well[0][0] - ref[0] * s], [0, 1, well[0][1] - ref[1] * s]])
+        return cv2.warpAffine(big, M, (w, h), flags=cv2.INTER_LINEAR,
+                              borderMode=cv2.BORDER_CONSTANT, borderValue=neutral)
+
+    def words(self) -> str:
+        done = {t: k for t, k in self.knots.items() if k}
+        if not done:
+            return (f'what the wells share was not taken out of {self.colour}: it could not be '
+                    f'measured (round wells of a fitted plate, at least 8 of them, are needed)')
+        n = max(v[2] for k in done.values() for v in k.values())
+        dev = []
+        for k in done.values():
+            for pat, _ref, _n in k.values():
+                neutral = 1.0 if self.mode == 'divide' else 0.0
+                m = pat != neutral
+                if m.any():
+                    dev.append(float(np.std(pat[m])))
+        size = (f'{100 * float(np.median(dev)):.1f} % rms' if self.mode == 'divide'
+                else f'{float(np.median(dev)):.0f} counts rms') if dev else ''
+        return ('what the wells share at each tile place '
+                + ('divided out' if self.mode == 'divide' else 'subtracted')
+                + f' (the median of {n} wells\' tiles after their own corrections, measured at '
+                f'timepoints {", ".join(str(t + 1) for t in sorted(done))} and interpolated '
+                f'between; {size})')
 
 
 def _shader(cat, colour, shading, groups, t, z, cancel, model=None, skip=()):
@@ -3299,7 +3459,8 @@ def flatten_spec(flatten, colours=None) -> dict | None:
     return {'model': model, 'strength': round(strength, 3), 'colours': list(chosen)}
 
 
-def tile_fix(gain=None, petals=None, flatten=None, around=None, bleed=None, guide=None):
+def tile_fix(gain=None, petals=None, flatten=None, around=None, bleed=None, guide=None,
+             share=None):
     """One correction of every tile of a colour: the darkfield petals
     subtracted, then the light of the field taken out, then the flat field
     divided out (any may be None). The light of the field: ``around``
@@ -3311,17 +3472,20 @@ def tile_fix(gain=None, petals=None, flatten=None, around=None, bleed=None, guid
     brightfield colour: a fluorescence tile has the transmitted light in it
     taken out first, against the brightfield tile of the same place, time
     and plane (``bleed.remove``; declined when brightfield does not explain
-    its background). ``guide``: the brightfield colour's name for another
+    its background). ``share``: 'divide' or 'subtract': the fix can take
+    what every well shares at the tile's place (a ``Shared`` attached as
+    ``fix.shared``; handed over as ``shared``) out as the last step.
+    ``guide``: the brightfield colour's name for another
     colour corrected ``around`` the well: the meniscus' core is located in
     the brightfield tile (``even_out.well_field(guide=)``). Returns the gain
     itself when there is nothing else (None: nothing)."""
-    if petals is None and not flatten and not around and not bleed:
+    if petals is None and not flatten and not around and not bleed and not share:
         return gain
     import shading_models
     model = (flatten or {}).get('model')
     strength = float((flatten or {}).get('strength', 1.0))
 
-    def fix(img, spot=None, well=None, other=None):
+    def fix(img, spot=None, well=None, other=None, shared=None):
         if bleed and other is not None:
             import bleed as bleed_mod
             try:
@@ -3352,8 +3516,12 @@ def tile_fix(gain=None, petals=None, flatten=None, around=None, bleed=None, guid
                     img = even_out.hot_spot_rest(raw, img, spot)[0]
                 except Exception:
                     pass                # the field as Quark flattened it
+        if shared is not None:
+            import even_out
+            img = even_out.apply_shared(img, shared, share)
         return shading_models.divide(img, gain) if gain is not None else img
     fix.wants_spot = bool(flatten or around)
+    fix.shared = None                   # (a ``Shared``, attached once the fix is made)
     fix.wants_colour = bleed or (guide if around else None) or None
     # (fields flattened on their own differ by one factor each; darkfield
     # with its light subtracted may still differ by a slope)
@@ -3425,7 +3593,8 @@ def around_mode(cat: 'Catalogue', colour: str, groups=None, flat_spec=None,
 
 def run_fixes(cat: Catalogue, channels, selection: Selection | None = None, groups=None,
               shading: bool = True, petals: bool = False, cancel=None,
-              flatten=None, bleed: bool = False) -> dict:
+              flatten=None, bleed: bool = False, shared: bool = False,
+              status_cb=None) -> dict:
     """Each colour's correction of every tile for the whole run, as the
     processing makes it: {colour: ``tile_fix`` or None} (darkfield: its
     petals subtracted instead of a flat field; the colours of ``flatten``
@@ -3447,8 +3616,13 @@ def run_fixes(cat: Catalogue, channels, selection: Selection | None = None, grou
             if petals and is_darkfield(c) and not wells_are_round(cat, groups) else None
         gain = process_gain(cat, c, selection, groups, cancel)[0] \
             if shading and pet is None and flat is None and not around else None
+        share = (shared_mode(c) or (None,))[0] if shared and wells_are_round(cat, groups) \
+            else None
         out[c] = tile_fix(gain, pet, flat, around, bleed_colour(cat, c) if bleed else None,
-                          guide_colour(cat, c) if around else None)
+                          guide_colour(cat, c) if around else None, share)
+        if share and callable(out[c]):
+            out[c].shared = Shared(cat, c, out[c], selection, cancel=cancel,
+                                   status_cb=status_cb)
     return out
 
 
@@ -4117,7 +4291,7 @@ def process_run(cat: Catalogue, dest_root: str | None = None, channels=None, sha
                 stitched: bool = True, even: bool = False, petals: bool = False,
                 flatten=None, denoise: str = 'off', fuse: bool = False,
                 sweep: bool = False, steady: bool = False, report: bool = False,
-                bleed: bool = False, qc: bool | None = None) -> str:
+                bleed: bool = False, qc: bool | None = None, shared: bool = False) -> str:
     """Every kept well of a run at every kept timepoint, shading-corrected
     and stitched as one picture, in a NEW folder inside the run's own folder,
     ``<run>/processed_<YYYYmmdd_HHMM>`` (owner's wish, 2026-12-22;
@@ -4170,6 +4344,10 @@ def process_run(cat: Catalogue, dest_root: str | None = None, channels=None, sha
     ``bleed``: fluorescence colours have the transmitted light in them taken
     out of every tile against the brightfield tile of the same time
     (``bleed.py``; needs brightfield in the run).
+    ``shared``: round wells: what every well of the run shares at each tile
+    place is taken out of every tile after its own corrections (``Shared``,
+    ``even_out.shared_pattern``; from ALL the run's wells, whichever are
+    processed).
     ``qc``: every picture of a round well is measured for what is left of
     each artefact (``artefact_qc``: ``qc`` in its record), and every
     ``QC_EVERY``-th timepoint the well as acquired (``qc_acquired`` in
@@ -4232,14 +4410,16 @@ def process_run(cat: Catalogue, dest_root: str | None = None, channels=None, sha
                 'denoise': str(denoise or 'off'), 'fused_bf_df': bool(fuse),
                 'gradient_sweep': bool(sweep), 'steady_levels': bool(steady),
                 'transmitted_bleed': {c: bleed_colour(cat, c) for c in channels
-                                      if bleed and bleed_colour(cat, c)}}
+                                      if bleed and bleed_colour(cat, c)},
+                'shared_pattern': bool(shared) and wells_are_round(cat, groups)}
     # (folders made before these were switches had them on)
     defaults = {'stitch_reference': 'auto', 'composite': False,
                 'timelapse_channels': True,
                 'timelapse_composite': len(channels) > 1,
                 'keep_stitched': True, 'even_out': False, 'darkfield_petals': False,
                 'field_flatten': None, 'denoise': 'off', 'fused_bf_df': False,
-                'gradient_sweep': False, 'steady_levels': False, 'transmitted_bleed': {}}
+                'gradient_sweep': False, 'steady_levels': False, 'transmitted_bleed': {},
+                'shared_pattern': False}
     ranges_view = dict(ranges or {})        # (``ranges`` is the file's below)
     sources = _sources(cat)
     if carry_on:
@@ -4392,8 +4572,12 @@ def process_run(cat: Catalogue, dest_root: str | None = None, channels=None, sha
                          flat_spec if flat_spec and c in flat_spec['colours']
                          and quark_stitch.available() else None, arounds.get(c),
                          settings['transmitted_bleed'].get(c),
-                         guide_colour(cat, c) if arounds.get(c) else None)
+                         guide_colour(cat, c) if arounds.get(c) else None,
+                         (shared_mode(c) or (None,))[0] if settings['shared_pattern'] else None)
              for c in channels}
+    for c in channels:
+        if settings['shared_pattern'] and callable(fixes[c]) and shared_mode(c):
+            fixes[c].shared = Shared(cat, c, fixes[c], sel, cancel=cancel, status_cb=status_cb)
     evens: dict = {}
     # (each well's noise measured on its first picture, used for all)
     dn_state: dict = {'level': settings['denoise']}
@@ -4570,6 +4754,8 @@ def process_run(cat: Catalogue, dest_root: str | None = None, channels=None, sha
                 # time-lapses: not kept (the time-lapses hold every frame).
                 _drop_stitched(folder, doc, g)
                 _write_json(side, doc)
+    doc['shared'] = {c: fixes[c].shared.words() for c in channels
+                     if getattr(fixes.get(c), 'shared', None) is not None}
     doc['ended'] = time.strftime('%Y-%m-%d %H:%M:%S')
     doc['complete'] = True
     _write_json(side, doc)
@@ -4738,7 +4924,7 @@ def make_videos(cat: Catalogue, dest: str, wells, fmt: str = 'mp4', fps: float =
                 petals: bool = False, flatten=None, denoise: str = 'off',
                 fuse: bool = False, gamma: float = 1.0,
                 turned: bool | None = None, sweep: bool = False,
-                steady: bool = False, bleed: bool = False) -> list[dict]:
+                steady: bool = False, bleed: bool = False, shared: bool = False) -> list[dict]:
     """One video per well in ``<dest>/videos/<well>_<fps>fps.<ext>``: the kept
     timepoints, the kept channels as a composite with fixed brightness
     (``ranges``; a colour without one: from the first frame), fitted to
@@ -4820,7 +5006,8 @@ def make_videos(cat: Catalogue, dest: str, wells, fmt: str = 'mp4', fps: float =
         def _stitched_frames(g, ts):
             if not gains:
                 gains.update(run_fixes(cat, channels, sel, None, shading, petals, cancel,
-                                               flatten=flatten, bleed=bleed))
+                                               flatten=flatten, bleed=bleed, shared=shared,
+                                               status_cb=status_cb))
             lvl = auto_level(list(cat.groups[g].positions.values()), VIDEO_SIDE)
             how = dict(level=lvl, max_pixels=float(VIDEO_SIDE) ** 2,
                        z='mid' if z is None else z, anchor_t=ts[0], ref=ref,
@@ -4858,7 +5045,8 @@ def make_videos(cat: Catalogue, dest: str, wells, fmt: str = 'mp4', fps: float =
             else:
                 if not gains:
                     gains.update(run_fixes(cat, channels, sel, None, shading, petals, cancel,
-                                               flatten=flatten, bleed=bleed))
+                                               flatten=flatten, bleed=bleed, shared=shared,
+                                               status_cb=status_cb))
                 lvl = auto_level(ps, HYPERSTACK_SIDE)
                 got_um = []
 

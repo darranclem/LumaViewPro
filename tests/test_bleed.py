@@ -121,3 +121,45 @@ def test_the_meniscus_core_of_another_channel_is_located_in_brightfield():
     fix = dv.tile_fix(None, None, None, 'divide', None, 'BF')
     assert fix.wants_colour == 'BF' and 'located in the BF image' in fix.words
     assert dv.tile_fix(None, None, None, 'divide').wants_colour is None
+
+
+def test_what_the_wells_share_is_measured_when_asked_and_laid_on_each_tile(tmp_path, monkeypatch):
+    """``dv.Shared``: measured at every ``SHARED_EVERY``-th timepoint the
+    first time a tile asks, interpolated between, laid on the tile by its
+    well's centre; ``run_fixes(shared=)`` attaches it for round wells."""
+    pytest.importorskip('tifffile')
+    import data_viewer as dv
+    from tests.test_data_viewer_process import run_and_cat
+    folder, cat = run_and_cat(tmp_path, timepoints=3, planes=1)
+    assert dv.shared_mode('BF')[0] == 'divide' and dv.shared_mode('GREEN')[0] == 'subtract'
+    assert dv.shared_mode('DF') == ('subtract', even_out.SHARED_SMOOTH['darkfield'])
+    assert dv.shared_mode('BF+DF') is None
+    # Not round wells: nothing is attached.
+    monkeypatch.setattr(dv, 'wells_are_round', lambda cat, groups=None: False)
+    plain = dv.run_fixes(cat, ['BF'], dv.Selection(), None, shading=False, shared=True)
+    assert plain['BF'] is None
+    monkeypatch.setattr(dv, 'wells_are_round', lambda cat, groups=None: True)
+    fixes = dv.run_fixes(cat, ['BF', 'GREEN'], dv.Selection(), None, shading=False, shared=True)
+    sh = fixes['BF'].shared
+    assert isinstance(sh, dv.Shared) and sh.mode == 'divide' and fixes['GREEN'].shared.mode == 'subtract'
+    # Between two measurements it is interpolated, and shifted onto the tile's own well.
+    p = next(iter(cat.groups['B2'].positions.values()))
+    a = np.full((40, 60), 1.0, np.float32)
+    a[10:20, 10:20] = 1.2
+    sh.every, sh.t_last = 4, 8
+    sh.knots = {0: {p.site: (a, (30.0, 20.0), 9)}, 4: {p.site: (a + 0.1, (30.0, 20.0), 9)}}
+    got = sh.at(p, 1, (40, 60), ((30.0, 20.0), 25.0))
+    assert got[15, 15] == pytest.approx(1.2 + 0.025, abs=1e-4) and got[30, 50] == pytest.approx(1.025, abs=1e-4)
+    moved = sh.at(p, 0, (40, 60), ((35.0, 20.0), 25.0))            # the well lies 5 px further right
+    assert moved[15, 20] == pytest.approx(1.2, abs=1e-4) and moved[15, 11] == pytest.approx(1.0, abs=1e-4)
+    big = sh.at(p, 0, (80, 120), ((60.0, 40.0), 50.0))             # a tile twice the size
+    assert big.shape == (80, 120) and big[30, 30] == pytest.approx(1.2, abs=1e-3)
+    assert 'median of 9 wells' in sh.words() and 'timepoints 1, 5' in sh.words()
+    # The tile's correction divides it out as its last step.
+    img = np.full((40, 60), 1200, np.uint16)
+    out = fixes['BF'](img, shared=a)
+    assert out[15, 15] == 1000 and out[30, 50] == 1200
+    # A place it could not be measured for: the tile as it is.
+    sh.knots = {0: {}, 4: {}}
+    assert sh.at(p, 1, (40, 60), ((30.0, 20.0), 25.0)) is None
+    assert 'could not be measured' in sh.words()

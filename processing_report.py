@@ -121,6 +121,7 @@ def facts(doc: dict, experiment: dict | None = None) -> dict:
         'denoise': str(doc.get('denoise') or 'off'), 'fused': bool(doc.get('fused_bf_df')),
         'steady_on': bool(doc.get('steady_levels')), 'levels': doc.get('levels') or {},
         'bleed': dict(doc.get('transmitted_bleed') or {}),
+        'shared_on': bool(doc.get('shared_pattern')), 'shared': dict(doc.get('shared') or {}),
         'guided': sorted(c for c in chans if 'core located in' in str(gains.get(c, ''))),
         'evened': doc.get('evened') or {}, 'denoised': doc.get('denoised') or {},
         'products': {
@@ -333,6 +334,36 @@ def steps(f: dict) -> list[dict]:
         add('Per-field illumination correction', chans, 'not applied',
             'No per-field illumination correction was requested.')
 
+    # 3b. what every well shares
+    if f['shared_on']:
+        import data_viewer as dv
+        got = [c for c, w in f['shared'].items() if 'could not be measured' not in str(w)]
+        add('Illumination component common to all wells', got or chans,
+            'applied' if got else 'not applied',
+            'After the per-field corrections, the residual illumination at a given tile '
+            'position is largely the same in every well of the plate (ring structure at the '
+            'edge of the meniscus profile, reduced intensity adjacent to the wall, fixed '
+            'patterning of the illumination), whereas the specimen differs between wells. This '
+            'common component was estimated for each channel and tile position as the '
+            'pixel-wise median over all wells of the corrected tiles, each normalised to its '
+            'level inside the well (divided by it for transmitted light; level subtracted for '
+            'darkfield and fluorescence) and aligned on the well centre. The estimate was '
+            'smoothed with a Gaussian restricted to valid pixels (for darkfield beyond the '
+            'scale of the ring-light reflections, whose positions differ between wells). It was '
+            f'computed at every {dv.SHARED_EVERY}th timepoint on tiles reduced to about '
+            f'{dv.SHARED_SIDE} px, interpolated linearly in time, and divided out of '
+            '(transmitted light) or subtracted from (darkfield, fluorescence) every tile.',
+            [('Minimum number of wells', even_out.SHARED_MIN),
+             ('Sampling in time', f'every {dv.SHARED_EVERY}th timepoint, linear interpolation'),
+             ('Smoothing', f'sigma {even_out.SHARED_SMOOTH["divide"]:g} px transmitted light, '
+                           f'{even_out.SHARED_SMOOTH["darkfield"]:g} px darkfield, '
+                           f'{even_out.SHARED_SMOOTH["subtract"]:g} px fluorescence (950 px field)'),
+             ('Limits of the multiplicative correction',
+              f'{even_out.SHARED_LIMITS[0]:g} to {even_out.SHARED_LIMITS[1]:g}')],
+            ''.join(f'<div><b>{_e(c)}</b>: '
+                    + _e(re.sub(r'^.*?\(the median', 'median', str(w)).rstrip(')')) + '</div>'
+                    for c, w in f['shared'].items()))
+
     # 4. registration, levelling, blending
     ref = f['reference']
     add('Tile registration', chans, 'applied' if max(f['tiles'] or [1]) > 1 else 'not applied',
@@ -516,6 +547,9 @@ def methods_paragraph(f: dict, st: list[dict], sw: dict) -> str:
         parts.append('A transmitted-light contribution to the fluorescence images was removed '
                      'by subtracting the brightfield image of the same field scaled by a '
                      'robustly fitted coefficient.')
+    if 'Illumination component common to all wells' in used:
+        parts.append('The residual illumination common to all wells at each tile position, '
+                     'estimated as the median over wells of the corrected tiles, was removed.')
     if 'Per-field flattening' in used:
         parts.append(f'Tiles of {_list(used["Per-field flattening"]["to"])} were flattened '
                      f'individually with the Quark field-flattening routine.')

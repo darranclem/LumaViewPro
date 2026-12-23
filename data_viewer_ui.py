@@ -891,6 +891,8 @@ class DataViewer:
         self.report_on = True
         # fluorescence: the transmitted light in it taken out against brightfield
         self.bleed_on = True
+        # round wells: what every well shares at each tile place taken out
+        self.shared_on = True
         self.flatten_model = 'auto'
         self.flatten_strength = 1.0
         self.flatten_set: set = set()
@@ -1261,6 +1263,10 @@ class DataViewer:
                                   lambda b: self._petals(b.state == 'down'),
                                   state='down' if self.petals_on else 'normal')
         box.add_widget(self.petals_btn)
+        self.shared_btn = _toggle('Round wells: pattern shared by all wells removed',
+                                  lambda b: self._shared(b.state == 'down'),
+                                  state='down' if self.shared_on else 'normal')
+        box.add_widget(self.shared_btn)
         self.bleed_btn = _toggle('Fluorescence: transmitted light removed (against BF)',
                                  lambda b: self._bleed(b.state == 'down'),
                                  state='down' if self.bleed_on else 'normal')
@@ -2307,6 +2313,13 @@ class DataViewer:
         if self.mode == 'preview':
             self.request(keep_view=True)
 
+    def _shared(self, on: bool):
+        """Round wells: what every well of the run shares at each tile place
+        is taken out of every tile (``dv.Shared``)."""
+        self.shared_on = on
+        if self.mode == 'preview':
+            self.request(keep_view=True)
+
     def _bleed(self, on: bool):
         """Fluorescence colours: the transmitted light in every tile taken out
         against its brightfield image of the same time (``bleed.py``)."""
@@ -2526,7 +2539,7 @@ class DataViewer:
                'shading': self.shading, 'run': self.run_label, 'pic': pic, 'plevel': 0,
                'sel': sel, 'anchor': anchor, 'wells': wells, 'shade': self.shade_on,
                'even': self.even_on, 'petals': self.petals_on, 'sweep': self.sweep_on,
-               'bleed': self.bleed_on,
+               'bleed': self.bleed_on, 'shared': self.shared_on,
                'flatten': self._flatten_spec(), 'denoise': self.denoise_level,
                'fuse': self.fuse_on, 'ref': self.stitch_ref}
         if pic is not None:
@@ -2548,7 +2561,7 @@ class DataViewer:
             # (one flat field for the run: it depends on all that is rejected)
             flat = prm.get('flatten')
             out = (sel.key()[:2], sel.key()[3], prm.get('shade'), prm.get('wells'),
-                   prm.get('even'), prm.get('petals'), prm.get('sweep'), prm.get('bleed'),
+                   prm.get('even'), prm.get('petals'), prm.get('sweep'), prm.get('bleed'), prm.get('shared'),
                    (flat['model'], flat['strength'], colour in flat['colours'])
                    if flat else None, prm.get('denoise'), prm.get('fuse'),
                    tuple(prm.get('colours') or ()))
@@ -2638,12 +2651,15 @@ class DataViewer:
             sel = prm.get('sel') or dv.Selection()
             wells = list(prm.get('wells') or ())
             fix = None
-            if prm.get('shade') or prm.get('petals') or prm.get('flatten') or prm.get('bleed'):
+            if prm.get('shade') or prm.get('petals') or prm.get('flatten') or prm.get('bleed') \
+                    or prm.get('shared'):
                 self.say(f'Preview: the corrections of {colour} (measured once for the run)...')
                 fix = dv.run_fixes(cat, [colour], sel, wells, bool(prm.get('shade')),
                                    bool(prm.get('petals')),
                                    flatten=prm.get('flatten'),
-                                   bleed=bool(prm.get('bleed')))[colour]
+                                   bleed=bool(prm.get('bleed')),
+                                   shared=bool(prm.get('shared')),
+                                   status_cb=self.say)[colour]
                 if fix is None and prm.get('shade'):
                     words = dv.process_gain(cat, colour, sel, wells)[1]
                     self.say_job(f'Preview: {colour} {words}; it is left as stored')
@@ -3379,6 +3395,7 @@ class DataViewer:
         even, petals = self.even_on, self.petals_on
         sweep = self.sweep_on
         steady, report, bleed = self.steady_on, self.report_on, self.bleed_on
+        shared = self.shared_on
         flatten = self._flatten_spec()
         denoise, fuse = self.denoise_level, self.fuse_on
         ref = self.stitch_ref
@@ -3401,6 +3418,7 @@ class DataViewer:
                                         sweep=sweep,
                                         flatten=flatten, denoise=denoise, fuse=fuse,
                                         steady=steady, report=report, bleed=bleed,
+                                        shared=shared,
                                         **outputs)
                 self._last_out = folder
                 doc = dv.processed_info(folder) or {}
@@ -3488,7 +3506,7 @@ class DataViewer:
         shade = self.shade_on
         even, petals = self.even_on, self.petals_on
         sweep = self.sweep_on
-        steady, bleed = self.steady_on, self.bleed_on
+        steady, bleed, shared = self.steady_on, self.bleed_on, self.shared_on
         flatten = self._flatten_spec()
         denoise, fuse = self.denoise_level, self.fuse_on
         ref = self.stitch_ref
@@ -3511,7 +3529,8 @@ class DataViewer:
                                       even=even, petals=petals, flatten=flatten,
                                       sweep=sweep,
                                       denoise=denoise, fuse=fuse, gamma=gamma,
-                                      turned=turned, steady=steady, bleed=bleed)
+                                      turned=turned, steady=steady, bleed=bleed,
+                                      shared=shared)
                 self._last_out = os.path.join(dest, dv.VIDEO_DIR)
                 if not done:
                     return 'No video was made'
