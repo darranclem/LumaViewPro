@@ -108,7 +108,11 @@ SHOW_SIDE = 8192            # the largest picture shown when a level is forced
 CACHE = 6                   # pictures always kept, so that going back is immediate
 CACHE_BYTES = 1.0e9         # and as many more as fit in this (a time-lapse played again)
 HOVER_S = 0.05              # the readout under the pointer: 20 times a second
-PLAY_RATES = ('0.5', '1', '2', '5', '10')
+PLAY_RATES = ('0.5', '1', '2', '5', '10', '15', '20', '30')
+PLAY_SIDE = 1200            # px: while playing, a well is made about this size (then full on pause)
+PLAY_AHEAD_S = 2.0          # seconds of playing made ahead ...
+PLAY_AHEAD_MAX = 16         # ... but no more timepoints than this
+PLAY_THREADS = 2            # pictures made ahead at a time (more starve the window's own threads)
 MAX_LISTED = 500            # pictures listed, at most
 MAX_SLICES = 600            # timepoint / z buttons in a row, at most
 VIDEO_SPEEDS = ('1', '2', '5', '10', '15', '25', '30')
@@ -277,9 +281,16 @@ class ImageView(StencilView):
         tex.blit_buffer(np.ascontiguousarray(rgb[::-1]).tobytes(), colorfmt='rgb',
                         bufferfmt='ubyte')
         same = (w, h) == (self.img_w, self.img_h)
+        # (the same picture at another size, as while playing and on pause:
+        # the view is kept, scaled)
+        similar = (keep_view and self.img_w and self.img_h and not same
+                   and abs(w / float(self.img_w) - h / float(self.img_h))
+                   < 0.02 * w / float(self.img_w))
+        if similar:
+            self.s *= self.img_w / float(w)
         self.texture = tex
         self.img_w, self.img_h = w, h
-        if keep_view and same:
+        if keep_view and (same or similar):
             self.redraw()
         else:
             self.fit()
@@ -936,6 +947,13 @@ class DataViewer:
         self.informer = _Worker('data-viewer-info')
         self.saver = _Worker('data-viewer-selection')
         self.prefetcher = _Worker('data-viewer-ahead')
+        # (while playing: several timepoints made ahead at a time)
+        from concurrent.futures import ThreadPoolExecutor
+        self._play_pool = ThreadPoolExecutor(max_workers=PLAY_THREADS,
+                                             thread_name_prefix='data-viewer-play')
+        self._ahead_busy: set = set()
+        self._ahead_lock = threading.Lock()
+        self._play_gen = 0
         self._hover_trigger = Clock.create_trigger(self._hover, HOVER_S)
         self._build()
         self.popup.bind(on_dismiss=lambda *_: self._closed(), on_open=lambda *_: self._opened_window())
@@ -1558,6 +1576,11 @@ class DataViewer:
         self.play(False)
         for w in (self.worker, self.analyst, self.informer, self.saver, self.prefetcher):
             w.stop()
+        self._play_gen += 1
+        try:
+            self._play_pool.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
         self._job_cancel.set()
         try:
             w = _window()
@@ -2415,20 +2438,34 @@ class DataViewer:
 
     def play(self, on: bool):
         """Step through the timepoints of what is shown, at the rate chosen
-        (a picture that is still being read is waited for, not skipped)."""
+        (a picture that is still being read is waited for, not skipped).
+        While playing, the next few seconds are made ahead on several
+        threads, a well at about the size it is seen at; on pause the
+        picture shown is made in full again."""
+        was = self._play_ev is not None
         if self._play_ev is not None:
             self._play_ev.cancel()
             self._play_ev = None
         if on and self.n_t > 1:
             self._play_ev = Clock.schedule_interval(self._play_step, 1.0 / self._play_rate)
         on = self._play_ev is not None
+        if on != was:
+            self._play_gen += 1
         if hasattr(self, 'play_btn'):
             self.play_btn.state = 'down' if on else 'normal'
             self.play_btn.text = 'Pause' if on else 'Play'
+        if on and not was and self.cat is not None and self.shown is not None:
+            try:
+                self._ahead(self._params())
+            except Exception:
+                pass
+        elif was and not on and self.cat is not None:
+            self.request(keep_view=True)        # (in full again)
 
-    def _play_step(self, dt):
+    def _play_step(self, dt=None):
         if self._waiting or self.n_t <= 1:
             return
+        self._last_step = time.monotonic()
         sel = self._selection()
         i = self.t_index
         for _ in range(self.n_t):
@@ -2546,7 +2583,21 @@ class DataViewer:
             lvl = pic.auto_level(VIEW_SIDE) if self.level == 'auto' else int(self.level)
             while max(pic.shape) // (2 ** lvl) > SHOW_SIDE:
                 lvl += 1
+            if self._play_ev is not None and self.level == 'auto':
+                lvl = max(lvl, pic.auto_level(PLAY_SIDE))
             prm['plevel'] = lvl
+        elif (self._play_ev is not None and self.mode in ('well', 'preview')
+              and self.group in cat.groups):
+            # While playing a well is made at about the size it is seen at
+            # (four times fewer pixels or more), with the tiles' levelling
+            # found once and used again: a frame in a fraction of the time;
+            # the full picture again on pause.
+            prm['playing'] = True
+            ps = [p for p in cat.groups[self.group].positions.values()
+                  if p.site not in sel.tiles_of(self.group)]
+            if self.level == 'auto' and ps \
+                    and dv.auto_level(ps, PLAY_SIDE) > dv.auto_level(ps, VIEW_SIDE):
+                prm['level'] = dv.auto_level(ps, PLAY_SIDE)
         return prm
 
     def _data_key(self, prm: dict, colour: str) -> tuple:
@@ -2566,7 +2617,7 @@ class DataViewer:
                    if flat else None, prm.get('denoise'), prm.get('fuse'),
                    tuple(prm.get('colours') or ()))
         return (prm['mode'], prm['group'], prm['site'] if prm['mode'] == 'image' else '',
-                '', colour, prm['t'], prm['z'],
+                'playing' if prm.get('playing') else '', colour, prm['t'], prm['z'],
                 prm['level'], prm['method'] if prm['mode'] == 'well' else '', prm['shading'],
                 prm['run'] if prm['mode'] == 'plate' else '', out,
                 prm.get('ref', 'auto') if prm['mode'] in ('well', 'preview') else '')
@@ -2637,7 +2688,8 @@ class DataViewer:
                                method=prm['method'], shading=prm['shading'],
                                max_pixels=VIEW_SIDE * VIEW_SIDE, status_cb=self.say,
                                exclude=(prm.get('sel') or dv.Selection()).tiles_of(prm['group']),
-                               anchor=prm.get('anchor'), ref=prm.get('ref'))
+                               anchor=prm.get('anchor'), ref=prm.get('ref'),
+                               reuse_levels=bool(prm.get('playing')))
             got = (m, m.image)
         elif mode == 'preview' and colour == enhance.FUSED:
             # (made from the previews of its two, as process_planes makes it)
@@ -2748,14 +2800,39 @@ class DataViewer:
             return
         sel = prm.get('sel') or dv.Selection()
         if self._play_ev is not None and self.n_t > 1:
-            i = self.t_index
+            # The next few seconds of playing, nearest first, several at a
+            # time (``PLAY_THREADS``); a picture made already or being made
+            # is not asked for again.
+            want = int(min(max(math.ceil(self._play_rate * PLAY_AHEAD_S), 2), PLAY_AHEAD_MAX,
+                           self.n_t - 1))
+            i, nxt = self.t_index, []
             for _ in range(self.n_t):
                 i = (i + 1) % self.n_t
-                if self._t_value(i) not in sel.t:
+                if i == self.t_index or len(nxt) >= want:
                     break
-            nxt = dict(prm, t=self._t_value(i))
-            todo = [(nxt, c) for c in prm['colours'] or ['']]
-        elif prm['mode'] == 'well':
+                if self._t_value(i) not in sel.t:
+                    nxt.append(dict(prm, t=self._t_value(i)))
+            gen = self._play_gen
+            for p in nxt:
+                for c in p['colours'] or ['']:
+                    key = self._data_key(p, c)
+                    with self._ahead_lock:
+                        if key in self._cache or key in self._ahead_busy:
+                            continue
+                        self._ahead_busy.add(key)
+
+                    def one(p=p, c=c, key=key):
+                        try:
+                            if gen == self._play_gen:       # (not when stopped since)
+                                self._make(p, c)
+                        except Exception:
+                            pass
+                        finally:
+                            with self._ahead_lock:
+                                self._ahead_busy.discard(key)
+                    self._play_pool.submit(one)
+            return
+        if prm['mode'] == 'well':
             todo = [(prm, c) for c in sel.keep_colours(self._colours)
                     if c not in prm['colours']]
         else:
@@ -2854,8 +2931,14 @@ class DataViewer:
 
     def _render(self, raw: dict, prm: dict | None = None) -> np.ndarray:
         prm = prm or {}
+        playing = self._play_ev is not None
         for c, img in raw.items():
             if img.ndim == 2:
+                if playing and c in self.ranges:
+                    # (while playing, the brightness stays as it was when
+                    # Play was pressed: no flicker, and no percentiles of
+                    # every frame)
+                    continue
                 self.data_top[c] = _slider_top(img)
                 if self.auto.get(c, True) or c not in self.ranges:
                     self.ranges[c] = dv.auto_range(img)
@@ -2979,7 +3062,14 @@ class DataViewer:
         self.say(f'{self._what(prm)} shown ({took:.1f} s)' if took > 0.05 else
                  f'{self._what(prm)} shown')
         self._ahead(prm)
-        if fresh:
+        if self._play_ev is not None and time.monotonic() - getattr(self, '_last_step', 0.0) \
+                >= 0.9 / max(self._play_rate, 0.1):
+            # (a frame that came after its beat: the next at once, not at the
+            # beat after; playing keeps the rate chosen whenever it can)
+            Clock.schedule_once(lambda dt: self._play_step(), 0)
+        if fresh and self._play_ev is None:
+            # (while playing the statistics, the profile and the position's
+            # record wait for the pause: they took the threads from the frames)
             self._analyse()
             self._profile()
             self._refresh_info()

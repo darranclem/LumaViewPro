@@ -512,3 +512,53 @@ def test_every_channel_has_the_colour_its_name_says(tmp_path):
     shown = {c: pic.tints.get(c) or dv.tint_of(c) for c in pic.channels}
     assert shown['BF'] == grey and shown['GREEN'] == green
     assert shown['C3'] == (0.0, 1.0, 1.0)          # a name it does not know: the file's
+
+
+def test_a_composite_through_tables_gives_the_same_numbers():
+    """``composite`` looks up each grey's share of red, green and blue
+    (owner, 2026-12-23: playing "not very responsive"): the same 8-bit
+    numbers as multiplying every pixel."""
+    import well_file
+    rng = np.random.default_rng(7)
+    planes = {c: rng.integers(0, 4096, (60, 90)).astype(np.uint16) for c in ('BF', 'DF', 'GREEN')}
+    ranges = {'BF': (300.0, 3800.0), 'DF': (100.0, 2000.0), 'GREEN': (50.0, 900.0)}
+    for gamma in (1.0, 1.8):
+        got = dv.composite(planes, ranges, gamma=gamma)
+        tint = {c: tuple(dv.tint_of(c)) for c in planes}
+        w = well_file.composite_weights(list(planes), tint, well_file.TRANSMITTED_SHARE)
+        out = np.zeros((60, 90, 3), np.float32)
+        for c, img in planes.items():
+            g = dv.to_8bit(img, *ranges[c], gamma).astype(np.float32) * (w[c] / 255.0)
+            for k in range(3):
+                if tint[c][k]:
+                    out[..., k] += g * float(tint[c][k])
+        want = (np.clip(out, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
+        assert np.abs(got.astype(int) - want.astype(int)).max() <= 1
+        assert (got == want).mean() > 0.999
+
+
+def test_playing_reuses_the_levelling_of_the_tiles(tmp_path):
+    """``well_mosaic(reuse_levels=True)``: the tiles' levelling solved once
+    for a well, colour and size, then used again (a played frame in a
+    fraction of the time); without it every frame is solved afresh."""
+    import seamless
+    folder = make_run(tmp_path / 'protocol_20261211_120000', 'position', timepoints=3)
+    cat = dv.open_folder(folder)
+    calls = []
+    real = seamless.solve
+
+    def counting(*a, **k):
+        calls.append(1)
+        return real(*a, **k)
+    seamless.solve, keep = counting, seamless.solve
+    try:
+        kw = dict(method='seamless', anchor=(0, None))
+        a = dv.well_mosaic(cat, 'B2', 'BF', 1, **kw, reuse_levels=True)
+        dv.well_mosaic(cat, 'B2', 'BF', 2, **kw, reuse_levels=True)
+        assert len(calls) == 1                          # solved once, then used again
+        dv.well_mosaic(cat, 'B2', 'BF', 2, **kw)
+        assert len(calls) == 2                          # not playing: solved afresh
+        b = dv.well_mosaic(cat, 'B2', 'BF', 1, **kw, reuse_levels=True)
+        assert np.array_equal(a.image, b.image)
+    finally:
+        seamless.solve = keep

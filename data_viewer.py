@@ -2014,7 +2014,7 @@ def well_mosaic(cat: Catalogue, well: str, colour: str, t: int = 0, z=None,
                 level: int | None = None, *, method: str = 'stage',
                 shading: str = 'none', max_pixels: float = VIEW_PIXELS, A=None,
                 cancel=None, status_cb=None, exclude=(), anchor=None,
-                ref=None) -> Mosaic:
+                ref=None, reuse_levels: bool = False) -> Mosaic:
     """The tiles of one well (any group) placed where the stage was and
     blended, at reduced level ``level`` (None: the finest that fits
     ``max_pixels``), with each tile's rectangle in the picture.
@@ -2026,7 +2026,10 @@ def well_mosaic(cat: Catalogue, well: str, colour: str, t: int = 0, z=None,
     ``z``: a plane, None (the middle one) or several planes (their maximum
     projection). ``anchor``: (t, z) whose tiles are matched instead of this
     timepoint's and plane's, so that every frame of a video and every plane
-    of a file has its tiles at the same places. ``ref``: the colour whose
+    of a file has its tiles at the same places. ``reuse_levels``: as one
+    picture, the levelling of the tiles found the first time for this well,
+    colour, size and anchor is used again instead of solved afresh (while a
+    time-lapse is played: a frame in a fraction of the time, and steadier). ``ref``: the colour whose
     overlaps place the tiles for EVERY colour (as one picture: 'seamless' /
     'auto'); None: ``cat.stitch_ref``, else 'auto' (``stitch_ref_of``).
     Each colour is then levelled and blended on its own.
@@ -2053,7 +2056,7 @@ def well_mosaic(cat: Catalogue, well: str, colour: str, t: int = 0, z=None,
     skip = frozenset((well, s) for s in gone)
     m = _well_mosaic(cat, well, positions, colour, t, z, level, method, shading,
                      max_pixels, A, cancel, status_cb, skip, anchor,
-                     stitch_ref_of(cat, ref))
+                     stitch_ref_of(cat, ref), reuse_levels)
     if _z_words(z):
         m.how += '; ' + _z_words(z)
     if len(positions) == len(everything):
@@ -2083,13 +2086,14 @@ def well_mosaic(cat: Catalogue, well: str, colour: str, t: int = 0, z=None,
 
 def _well_mosaic(cat, well, positions, colour, t, z, level, method, shading, max_pixels,
                  A, cancel, status_cb, skip=frozenset(), anchor=None,
-                 ref='auto') -> Mosaic:
+                 ref='auto', reuse_levels: bool = False) -> Mosaic:
     """``well_mosaic`` of the positions given."""
     use_quark = method == 'quark'
     if method in ('auto', 'seamless') and len(positions) > 1 and A is None:
         try:
             m = _seamless_mosaic(cat, well, positions, colour, t, z, level, shading,
-                                 max_pixels, cancel, status_cb, skip, anchor, ref)
+                                 max_pixels, cancel, status_cb, skip, anchor, ref,
+                                 reuse_levels)
         except Cancelled:
             raise
         except Exception as e:
@@ -2256,7 +2260,7 @@ def _seamless_positions(cat: Catalogue, well: str, positions, t, z, level, k, ca
 
 def _seamless_mosaic(cat: Catalogue, well: str, positions, colour, t, z, level, shading,
                      max_pixels, cancel, status_cb, skip=frozenset(), anchor=None,
-                     ref='auto'):
+                     ref='auto', reuse_levels: bool = False):
     """The well as one picture (seamless.py); None when its tiles do not
     overlap (the caller blends them at the stage positions)."""
     import seamless
@@ -2305,8 +2309,17 @@ def _seamless_mosaic(cat: Catalogue, well: str, positions, colour, t, z, level, 
     stop = (lambda: bool(cancel.is_set())) if hasattr(cancel, 'is_set') else cancel
     # (tiles each flattened on their own differ by one factor each, not by
     # slopes: ``seamless.level(constants_only=)``)
-    model = seamless.solve(tiles, pos[keep], do_register=False, cancel=stop,
-                           flat_tiles=bool(getattr(shade_fn, 'flat_tiles', False)))
+    # (playing: the levelling found once for this well, colour and size)
+    mkey = (well, colour, _zkey(z), int(level), int(k), at, az, tuple(keep), skip,
+            id(shade_fn) if callable(shade_fn) else str(shading), ref)
+    models = cat.__dict__.setdefault('_level_models', {})
+    model = models.get(mkey) if reuse_levels else None
+    if model is None:
+        model = seamless.solve(tiles, pos[keep], do_register=False, cancel=stop,
+                               flat_tiles=bool(getattr(shade_fn, 'flat_tiles', False)))
+        if len(models) > 256:
+            models.clear()
+        models[mkey] = model
     model.matched, model.pairs = matched, pairs
     _check(cancel)
     img = seamless.blend(tiles, model, cancel=stop)
@@ -2735,14 +2748,33 @@ def composite(planes: dict, ranges: dict, tints: dict | None = None,
     tint = {ch: tuple((tints or {}).get(ch) or tint_of(ch)) for ch in planes}
     share = well_file.TRANSMITTED_SHARE if transmitted_share is None else transmitted_share
     weights = well_file.composite_weights(list(planes), tint, share)
-    out = np.zeros((h, w, 3), dtype=np.float32)
+    acc = [None, None, None]            # red, green, blue: each plane on its own (contiguous)
+    grey = np.arange(256, dtype=np.float32)
     for ch, img in planes.items():
         lo, hi = ranges.get(ch) or auto_range(img)
-        g = to_8bit(img[:h, :w], lo, hi, gamma).astype(np.float32) * (weights[ch] / 255.0)
+        g8 = np.ascontiguousarray(to_8bit(img[:h, :w], lo, hi, gamma))
+        # (each of the 256 greys' share of red, green and blue looked up:
+        # the same numbers as multiplying every pixel, several times faster)
+        scaled = grey * np.float32(weights[ch] / 255.0)
         for k in range(3):
             if tint[ch][k]:
-                out[..., k] += g * float(tint[ch][k])
-    return (np.clip(out, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
+                table = scaled * np.float32(tint[ch][k])
+                part = cv2.LUT(g8, table) if cv2 is not None else table[g8]
+                if acc[k] is None:
+                    acc[k] = part.astype(np.float32, copy=True)
+                else:
+                    acc[k] += part
+    out = np.empty((h, w, 3), np.uint8)
+    for k in range(3):
+        if acc[k] is None:
+            out[..., k] = 0
+            continue
+        a = acc[k]
+        np.clip(a, 0.0, 1.0, out=a)
+        a *= 255.0
+        a += 0.5
+        out[..., k] = a.astype(np.uint8)
+    return out
 
 
 composite_of = composite      # (``process_run`` has a ``composite`` switch)

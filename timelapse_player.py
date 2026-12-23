@@ -23,6 +23,7 @@ import data_viewer as dv
 
 MEMORY_BYTES = 1.5e9        # all frames together, as 8-bit RGB
 MAX_SIDE = 1800             # px: a frame's longer side at most
+THREADS = 3                 # frames made at a time
 SPEEDS = ('1', '2', '3', '5', '8', '10', '15', '20', '30')
 
 
@@ -216,29 +217,53 @@ def open_player(viewer):
             made.text = (f'All {n} frames in memory ({state["side"]} px a side), brightness as '
                          f'when the player was opened')
 
-    def work():
-        for k, i in enumerate(idx):
-            if stop.is_set():
-                return
-            p = dict(prm, t=v._t_value(i))
-            try:
-                raw = {}
-                for c in colours:
-                    _g, img = v._make(p, c)
-                    if img is not None:
-                        raw[c] = img
-                if not raw:
-                    continue
-                rgb = render(raw, ranges, tints, getattr(v, 'gamma', 1.0))
-                if state['side'] is None:
-                    state['side'] = frame_side(n, rgb.shape[1], rgb.shape[0])
+    # A well is made at about the size it is kept at (not first in full and
+    # then reduced), and ``THREADS`` frames at a time, in playing order.
+    base = dict(prm)
+    if (prm.get('mode') in ('well', 'preview') and prm.get('level') == 'auto'
+            and v.cat is not None and group in v.cat.groups):
+        ps = [q for q in v.cat.groups[group].positions.values()
+              if q.site not in sel.tiles_of(group)]
+        lvl = dv.auto_level(ps, int(MAX_SIDE * 1.25)) if ps else 0
+        if ps and lvl > dv.auto_level(ps, ui.VIEW_SIDE):
+            base['level'] = lvl
+        base['playing'] = True              # (the tiles' levelling found once, reused)
+    lock = threading.Lock()
+
+    def one(k):
+        if stop.is_set():
+            return
+        p = dict(base, t=v._t_value(idx[k]))
+        try:
+            raw = {}
+            for c in colours:
+                _g, img = v._make(p, c)
+                if img is not None:
+                    raw[c] = img
+            if raw:
+                with lock:
+                    # (the brightness fixed by the first frame made: one at a time)
+                    rgb = render(raw, ranges, tints, getattr(v, 'gamma', 1.0))
+                    if state['side'] is None:
+                        state['side'] = frame_side(n, rgb.shape[1], rgb.shape[0])
                 frames[k] = _shrink(rgb, state['side'])
-            except Exception as e:          # (one frame: said, the rest go on)
-                state['error'] = f'{when(k)}: {e}'
-            state['made'] = k + 1
-            Clock.schedule_once(progress, 0)
-            if k == 0:
-                Clock.schedule_once(lambda dt: show(0), 0)
+        except Exception as e:              # (one frame: said, the rest go on)
+            state['error'] = f'{when(k)}: {e}'
+        with lock:
+            state['made'] += 1
+        Clock.schedule_once(progress, 0)
+        if k == 0:
+            Clock.schedule_once(lambda dt: show(0), 0)
+
+    def work():
+        from concurrent.futures import ThreadPoolExecutor
+        one(0)                              # (the first sets the brightness and size)
+        with ThreadPoolExecutor(max_workers=THREADS,
+                                thread_name_prefix='timelapse-player') as pool:
+            for k in range(1, n):
+                if stop.is_set():
+                    break
+                pool.submit(one, k)
     threading.Thread(target=work, daemon=True, name='timelapse-player').start()
     progress()
     win.open()
