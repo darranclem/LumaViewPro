@@ -1366,6 +1366,13 @@ class DataViewer:
                                     height=dp(34)), height=34))
         self._section(box, 'Picture')
         box.add_widget(_row(_button('Save the view as PNG', lambda: self.export('png'))))
+        self._section(box, 'Report')
+        box.add_widget(_label('What the files are and how they were processed, step by step, '
+                              'with the metadata of every acquired image (also as JSON): '
+                              'an HTML page in the processed folder, opened in the browser '
+                              'to read or print.', wrap=True))
+        box.add_widget(_row(_button('Processing report (HTML)...', self.make_report,
+                                    height=dp(34)), height=34))
         return sv
 
     # ------------------------------------------------- channels and playing
@@ -3557,6 +3564,75 @@ class DataViewer:
                           'Where the processed run goes: the run\'s own folder (a new '
                           'folder processed_<time> is made in it), or another folder',
                           chosen)
+
+    def make_report(self):
+        """The report of a processed folder of this run
+        (``processing_report.write``: ``processing_report.html`` and
+        ``image_metadata.json`` in that folder, nothing else written), on
+        the job thread, then opened in the browser. One processed folder:
+        that one; several: chosen from a list (newest first), or another
+        folder of this run chosen with the folder window."""
+        if self.cat is None or not self.cat.groups or self.picture is not None:
+            self.say_job('Open a run first')
+            return
+        if self._job_running():
+            return
+        cat = self.cat
+        run = dv.run_of_groups(cat, None, self.run_label)
+        folders = [f for f in dv.processed_folders(self._run_folder(run))
+                   if dv.processed_info(f, cat, run) is not None]
+        last = self._last_out
+        if (last and os.path.isdir(last) and dv.processed_info(last, cat, run) is not None
+                and all(os.path.normcase(os.path.abspath(last)) != os.path.normcase(os.path.abspath(f))
+                        for f in folders)):
+            folders.append(last)
+
+        def go(folder):
+            def fn(cancel):
+                import processing_report
+                path = processing_report.write(folder, cat=cat, status_cb=self.say_job,
+                                               cancel=cancel)
+                self._last_out = folder
+                try:
+                    os.startfile(path)
+                    opened = ' (opened in the browser: print it or save it as PDF from there)'
+                except Exception:
+                    opened = ''
+                return f'Report written: {path}{opened}'
+            self._run_job('Writing the report', fn)
+
+        def other():
+            def chosen(dest):
+                if dv.processed_info(dest, cat, run) is None:
+                    self.say_job(f'{dest} is not a processed folder of this run '
+                                 '(it has no processing.json made from this run)')
+                    return
+                go(dest)
+            self._choose_dest(self._run_folder(run),
+                              'The processed folder to report on (a folder with processing.json)',
+                              chosen)
+        if not folders:
+            self.say_job('This run has no processed folder in its own folder yet: process it '
+                         '(PROCESS tab, START processing), or choose the processed folder')
+            other()
+            return
+        if len(folders) == 1:
+            go(folders[0])
+            return
+        pop, box, _field = self._dialog('Report on which processing of this run?', 620,
+                                        min(140 + 40 * len(folders), 520))
+        for f in sorted(folders, key=lambda f: os.path.basename(f.rstrip('\\/')), reverse=True):
+            doc = dv.processed_info(f) or {}
+            name = os.path.basename(f.rstrip('\\/'))
+            text = (f"{name}: {len(doc.get('files', ()))} files"
+                    + ('' if doc.get('complete') else ', not finished')
+                    + (', has a report' if os.path.isfile(os.path.join(f, 'processing_report.html'))
+                       else ''))
+            box.add_widget(_row(_button(text, lambda f=f: (pop.dismiss(), go(f)))))
+        box.add_widget(Widget())
+        box.add_widget(_row(_button('Another folder...', lambda: (pop.dismiss(), other())),
+                            _button('Cancel', pop.dismiss)))
+        pop.open()
 
     def make_videos(self):
         """A video of the well shown, or one of every kept well, in

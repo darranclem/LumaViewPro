@@ -4798,7 +4798,7 @@ def process_run(cat: Catalogue, dest_root: str | None = None, channels=None, sha
             import processing_report
             if status_cb is not None:
                 status_cb('Writing the report of what was done...')
-            processing_report.write(folder, cat=cat)
+            processing_report.write(folder, cat=cat, status_cb=status_cb)
         except Exception as e:
             if status_cb is not None:
                 status_cb(f'The report could not be written ({e})')

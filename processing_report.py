@@ -14,6 +14,17 @@ after, and the same facts as schema.org JSON-LD (a ``CreateAction``) for an
 RO-Crate. Nothing is measured here: the report says what the processing
 recorded. ``python processing_report.py <processed folder>`` makes it for a
 folder that has none.
+
+The metadata of every acquired image (owner's wish, 2026-12-23: "captures
+all the image metadata in a structured format"; ``image_metadata``): each
+position (stage place, image size, bit depth, pixel size, planes,
+timepoints) and each image (position x timepoint: its files, time since the
+start, z, and per channel the exposure as recorded with the frame, gain, LED
+current, binning and light), the run's own record and the protocol, and
+what the operator excluded. In ``image_metadata.json`` beside the report
+and in the report itself: tables, and the whole record as JSON
+(``<script type="application/json" id="image-metadata">``; without the
+per-image list when that would make the page larger than ``EMBED_BYTES``).
 """
 from __future__ import annotations
 
@@ -26,6 +37,10 @@ import sys
 import time
 
 REPORT_FILE = 'processing_report.html'
+METADATA_FILE = 'image_metadata.json'
+METADATA_FORMAT = 'lvp-image-metadata-1'
+EMBED_BYTES = 4_000_000    # the per-image list is embedded in the page up to this size
+TABLE_ROWS = 2000          # rows of a table in the page, at most
 
 TRANSMITTED = ('BF', 'PC')
 NAMES = {'BF': 'brightfield', 'PC': 'phase contrast', 'DF': 'darkfield',
@@ -181,6 +196,183 @@ def facts(doc: dict, experiment: dict | None = None) -> dict:
     except Exception:
         out['qc'] = {}
     return out
+
+
+# ---------------------------------------------------- the image metadata
+
+def _rel(path: str, source: str) -> str:
+    """A file's path from the run's folder (forward slashes), else its name."""
+    try:
+        r = os.path.relpath(path, source)
+        if not r.startswith('..'):
+            return r.replace('\\', '/')
+    except ValueError:
+        pass
+    return os.path.basename(path)
+
+
+def image_metadata(doc: dict, cat=None, status_cb=None, cancel=None) -> dict:
+    """The metadata of every acquired image of the wells a processing
+    used, as plain data (``METADATA_FORMAT``): ``run`` (the run's summary),
+    ``protocol`` (``experiment.json`` as written), ``positions`` (one per
+    field) and ``images`` (one per field and timepoint, with its files and,
+    per channel, what was recorded with its frames). Images the operator
+    left out carry ``excluded`` (why). From ``data_viewer.position_info``,
+    which reads every save format; the acquired files are only read."""
+    import data_viewer as dv
+    source = str(doc.get('source') or '')
+    if cat is None:
+        cat = dv.open_folder(source)
+    sel = dv.Selection.from_json({'rejected': doc.get('rejected') or {}})
+    groups = [g for g in dict.fromkeys(r.get('well') for r in doc.get('files', ()))
+              if g in cat.groups] or list(cat.groups)
+    exp = _read_json(os.path.join(source, 'experiment.json'))
+    out = {'format': METADATA_FORMAT, 'made': time.strftime('%Y-%m-%d %H:%M:%S'),
+           'source': source, 'run': dv.run_info(cat, group=groups[0]) if groups else {},
+           'protocol': exp if isinstance(exp, dict) else None,
+           'excluded_by_operator': doc.get('rejected') or {},
+           'positions': [], 'images': []}
+    n_all = sum(len(p.timepoints) for g in groups for p in cat.groups[g].positions.values())
+    done = 0
+    for g in groups:
+        grp = cat.groups[g]
+        for site, p in grp.positions.items():
+            why_pos = ('well excluded' if g in sel.wells else
+                       'tile excluded' if sel.tile_rejected(g, site) else None)
+            times, first = [], None
+            for t in p.timepoints:
+                if cancel is not None and cancel.is_set():
+                    raise dv.Cancelled()
+                try:
+                    d = dv.position_info(cat, g, site, t)
+                except Exception as e:      # (one unreadable file does not stop the report)
+                    d = {'timepoint': int(t) + 1, 'error': str(e)}
+                first = first or d
+                img = {'well': grp.well or grp.name, 'site': site,
+                       'timepoint': int(t) + 1}
+                for k in ('time_s', 'written', 'stage_x_um', 'stage_y_um', 'z_um', 'error'):
+                    if d.get(k) is not None:
+                        img[k] = d[k]
+                img['files'] = [_rel(f, source) for f in d.get('files') or ()]
+                img['channels'] = d.get('colours') or {}
+                why = why_pos or ('timepoint excluded' if int(t) in sel.t else None)
+                if why:
+                    img['excluded'] = why
+                if d.get('time_s') is not None:
+                    times.append(float(d['time_s']))
+                out['images'].append(img)
+                done += 1
+                if status_cb is not None and done % 200 == 0:
+                    status_cb(f'Reading the metadata of the images: {done} of {n_all}')
+            first = first or {}
+            pos = {'well': grp.well or grp.name, 'group': g, 'site': site}
+            for k in ('stage_known', 'stage_x_um', 'stage_y_um', 'width_px', 'height_px', 'bits',
+                      'dtype', 'um_per_px', 'objective', 'protocol', 'z_planes', 'z_step_um',
+                      'levels', 'shading_position', 'shading_run'):
+                if first.get(k) is not None:
+                    pos[k] = first[k]
+            pos['channels'] = list(p.colours)
+            pos['timepoints'] = len(p.timepoints)
+            if times:
+                pos['first_time_s'], pos['last_time_s'] = min(times), max(times)
+            if why_pos:
+                pos['excluded'] = why_pos
+            out['positions'].append(pos)
+    return out
+
+
+def _mm(um) -> str:
+    return f'{float(um) / 1000:.3f}' if isinstance(um, (int, float)) else ''
+
+
+def _hms(s) -> str:
+    if not isinstance(s, (int, float)):
+        return ''
+    s = int(round(float(s)))
+    return f'{s // 3600:d}:{s % 3600 // 60:02d}:{s % 60:02d}'
+
+
+def _span(vals, unit='', fmt='{:.4g}') -> str:
+    vals = [float(v) for v in vals if isinstance(v, (int, float))]
+    if not vals:
+        return ''
+    lo, hi = min(vals), max(vals)
+    return (fmt.format(lo) if lo == hi else f'{fmt.format(lo)} to {fmt.format(hi)}') + unit
+
+
+def metadata_section(meta: dict, title: str) -> str:
+    """The image metadata as HTML: positions, what each channel recorded
+    over the images, every image (folded), and the whole record as JSON."""
+    pos, imgs = meta.get('positions') or [], meta.get('images') or []
+    P = [title, '<p>The metadata recorded with every acquired image of the processed wells: '
+         f'{len(pos)} positions (fields) and {len(imgs)} images (position x timepoint)'
+         + (f', of which {sum(1 for i in imgs if i.get("excluded"))} were excluded by the '
+            'operator' if any(i.get('excluded') for i in imgs) else '')
+         + '. Stage coordinates are those recorded by the stage; times are from the start of '
+         f'the run. The complete record is in <code>{METADATA_FILE}</code> beside this report '
+         'and is embedded in this file as JSON (element <code>image-metadata</code>).</p>']
+    rows = []
+    for p in pos[:TABLE_ROWS]:
+        rows.append([p.get('well', ''), p.get('site', ''), _mm(p.get('stage_x_um')),
+                     _mm(p.get('stage_y_um')),
+                     f'{p["width_px"]} x {p["height_px"]}' if p.get('width_px') else '',
+                     p.get('bits', ''), f'{p["um_per_px"]:.4g}' if p.get('um_per_px') else '',
+                     ', '.join(p.get('channels') or ()), p.get('z_planes', ''),
+                     p.get('timepoints', ''),
+                     (f'{_hms(p.get("first_time_s"))} to {_hms(p.get("last_time_s"))}'
+                      if p.get('first_time_s') is not None else ''),
+                     p.get('excluded', '')])
+    P.append('<h3>Positions</h3>' + _table(
+        ['Well', 'Site', 'Stage X (mm)', 'Stage Y (mm)', 'Image (px)', 'Stored bits', 'µm / px',
+         'Channels', 'Z planes', 'Timepoints', 'First to last image (h:mm:ss)', 'Excluded'], rows))
+    if len(pos) > TABLE_ROWS:
+        P.append(f'<p class="sub">The first {TABLE_ROWS} of {len(pos)} positions are listed; '
+                 f'all are in <code>{METADATA_FILE}</code>.</p>')
+    # each channel over the images: what was recorded, and its range
+    chans: dict = {}
+    for i in imgs:
+        for c, v in (i.get('channels') or {}).items():
+            chans.setdefault(c, []).append(v if isinstance(v, dict) else {})
+    if chans:
+        rows = [[c, _name(c), len(vs), str(next((v.get('light') for v in vs if v.get('light')), '')),
+                 _span([v.get('exposure_ms') for v in vs]),
+                 _span([v.get('gain_db') for v in vs]), _span([v.get('led_ma') for v in vs]),
+                 _span([v.get('binning') for v in vs], fmt='{:.0f}'),
+                 _span([v.get('planes') for v in vs], fmt='{:.0f}'),
+                 _span([z for v in vs for z in (v.get('z_um') or ())], fmt='{:.2f}'),
+                 _span([v.get('z_offset_um') for v in vs])]
+                for c, vs in chans.items()]
+        P.append('<h3>Channels as recorded with the images</h3>' + _table(
+            ['Channel', 'Modality', 'Images', 'Light', 'Exposure (ms)', 'Gain (dB)',
+             'LED current (mA)', 'Binning', 'Z planes', 'Focus z (µm)', 'Z offset (µm)'],
+            rows) + '<p class="sub">A single value: the same for every image; a range: the '
+                    'smallest and largest recorded. The exposure is the one recorded with each '
+                    'frame where the files hold it, otherwise the channel\'s setting.</p>')
+    rows = []
+    for i in imgs[:TABLE_ROWS]:
+        ch = i.get('channels') or {}
+        rows.append([i.get('well', ''), i.get('site', ''), i.get('timepoint', ''),
+                     _hms(i.get('time_s')), _mm(i.get('stage_x_um')), _mm(i.get('stage_y_um')),
+                     _span(i.get('z_um') or (), fmt='{:.2f}'),
+                     '; '.join(f'{c} {v.get("exposure_ms"):.4g} ms' for c, v in ch.items()
+                               if isinstance(v, dict)
+                               and isinstance(v.get('exposure_ms'), (int, float))),
+                     ', '.join(i.get('files') or ()), i.get('excluded', '')])
+    P.append(f'<details><summary>Every image ({len(imgs)})</summary>' + _table(
+        ['Well', 'Site', 'Timepoint', 'Time (h:mm:ss)', 'Stage X (mm)', 'Stage Y (mm)',
+         'Focus z (µm)', 'Exposure', 'File(s), from the run\'s folder', 'Excluded'], rows)
+        + (f'<p class="sub">The first {TABLE_ROWS} of {len(imgs)} images are listed; all are in '
+           f'<code>{METADATA_FILE}</code>.</p>' if len(imgs) > TABLE_ROWS else '')
+        + '</details>')
+    body = json.dumps(meta, default=str, separators=(',', ':'))
+    if len(body) > EMBED_BYTES:
+        body = json.dumps(dict(meta, images=None, images_in=METADATA_FILE),
+                          default=str, separators=(',', ':'))
+        P.append(f'<p class="sub">The per-image list is too large to embed here; it is in '
+                 f'<code>{METADATA_FILE}</code>.</p>')
+    P.append('<script type="application/json" id="image-metadata">'
+             + body.replace('</', '<\\/') + '</script>')
+    return '\n'.join(P)
 
 
 # ------------------------------------------------------------- the steps
@@ -889,10 +1081,16 @@ def json_ld(f: dict, st: list[dict], sw: dict, folder: str) -> dict:
                        'softwareVersion': sw.get('commit') or 'unknown',
                        'softwareRequirements': [f'{k} {v}' for k, v in sw['libraries'].items()]},
         'object': {'@type': 'Dataset', 'name': f.get('run'), 'description': 'acquired (raw) images',
-                   'identifier': f.get('source')},
+                   'identifier': f.get('source'),
+                   **({'size': f'{f["images_acquired"]} images (position x timepoint)'}
+                      if f.get('images_acquired') else {})},
         'result': {'@type': 'Dataset', 'name': os.path.basename(folder.rstrip('\\/')),
                    'description': 'processed images',
-                   'hasPart': [{'@type': 'Dataset', 'name': v} for v in f['folders'].values()]},
+                   'hasPart': [{'@type': 'Dataset', 'name': v} for v in f['folders'].values()]
+                   + ([{'@type': 'File', 'name': METADATA_FILE, 'encodingFormat': 'application/json',
+                        'description': 'metadata of every acquired image (stage position, time, '
+                                       'z, exposure, gain, LED current, binning per channel)'}]
+                      if f.get('images_acquired') else [])},
         'actionProcess': [{'@type': 'HowToStep', 'position': i + 1, 'name': s['title'],
                            'text': re.sub(r'<[^>]+>', '', s['text']).replace('&theta;', 'theta')
                            .replace('&sigma;', 'sigma'),
@@ -902,13 +1100,17 @@ def json_ld(f: dict, st: list[dict], sw: dict, folder: str) -> dict:
     }
 
 
-def build(folder: str, cat=None, figures: bool = True) -> str:
-    """The report of the processed folder as one HTML page."""
+def build(folder: str, cat=None, figures: bool = True, meta: dict | None = None,
+          status_cb=None) -> str:
+    """The report of the processed folder as one HTML page (``meta``: the
+    image metadata, ``image_metadata``; None: not in the report)."""
     doc = _read_json(os.path.join(folder, 'processing.json'))
     if not isinstance(doc, dict):
         raise ValueError(f'{folder} has no processing.json: not a processed folder')
     exp = _read_json(os.path.join(str(doc.get('source') or ''), 'experiment.json'))
     f = facts(doc, exp if isinstance(exp, dict) else None)
+    if meta:
+        f['images_acquired'] = len(meta.get('images') or ())
     st = steps(f)
     sw = _software()
     acq = f['acquisition']
@@ -947,6 +1149,8 @@ def build(folder: str, cat=None, figures: bool = True) -> str:
     def sec(title):
         n_sec[0] += 1
         return f'<h2>{n_sec[0]}. {title}</h2>'
+    if figures and status_cb is not None:
+        status_cb('Making the before-and-after figures of the report...')
     figs = comparisons(folder, doc, cat) if figures else []
     if figs:
         P.append(sec('Before and after')
@@ -984,6 +1188,8 @@ def build(folder: str, cat=None, figures: bool = True) -> str:
     if not exp:
         P.append('<p class="sub">The acquisition record (<code>experiment.json</code>) was not '
                  'found beside the data; acquisition settings are therefore not listed.</p>')
+    if meta:
+        P.append(metadata_section(meta, sec('Image metadata')))
 
     P.append(sec('Processing steps') + '<p>Steps are listed in the order in which they were '
              'applied. Every correction is estimated from the images themselves and has '
@@ -1069,6 +1275,10 @@ def build(folder: str, cat=None, figures: bool = True) -> str:
                                       'not for measurement)'])
     rows.append(['processing.json', 1, 'Machine-readable record: settings, every file with the '
                                        'tiles, planes and time it holds and the operations applied'])
+    if meta:
+        rows.append([METADATA_FILE, 1, 'Metadata of every acquired image: positions, times, stage '
+                                       'coordinates, z, and per channel exposure, gain, LED current '
+                                       'and binning (JSON, also embedded in this report)'])
     rows.append([REPORT_FILE, 1, 'This report'])
     P.append(_table(['Location', 'Files', 'Content and format'], rows))
     P.append('<p>Images are stored in the orientation of the camera. Pixel values of the '
@@ -1130,20 +1340,40 @@ def build(folder: str, cat=None, figures: bool = True) -> str:
             '</script></body></html>\n')
 
 
-def write(folder: str, cat=None, figures: bool = True) -> str:
-    """``processing_report.html`` written into the processed folder
-    (through ``.part``); returns its path."""
-    page = build(folder, cat, figures)
-    path = os.path.join(folder, REPORT_FILE)
+def _put(path: str, text: str) -> None:
     tmp = path + '.part'
     with open(tmp, 'w', encoding='utf-8') as fh:
-        fh.write(page)
+        fh.write(text)
     os.replace(tmp, path)
+
+
+def write(folder: str, cat=None, figures: bool = True, metadata: bool = True,
+          status_cb=None, cancel=None) -> str:
+    """``processing_report.html`` written into the processed folder
+    (through ``.part``) and, with ``metadata``, ``image_metadata.json``
+    beside it; returns the report's path. Only the processed folder is
+    written."""
+    meta = None
+    if metadata:
+        doc = _read_json(os.path.join(folder, 'processing.json'))
+        if not isinstance(doc, dict):
+            raise ValueError(f'{folder} has no processing.json: not a processed folder')
+        if cat is None:
+            import data_viewer as dv
+            if status_cb is not None:
+                status_cb('Opening the acquired data...')
+            cat = dv.open_folder(str(doc.get('source') or ''))
+        meta = image_metadata(doc, cat, status_cb, cancel)
+        _put(os.path.join(folder, METADATA_FILE), json.dumps(meta, indent=1, default=str))
+    page = build(folder, cat, figures, meta, status_cb)
+    path = os.path.join(folder, REPORT_FILE)
+    _put(path, page)
     return path
 
 
 if __name__ == '__main__':
     if len(sys.argv) < 2:
-        print('usage: python processing_report.py <processed folder> [--no-figure]')
+        print('usage: python processing_report.py <processed folder> [--no-figure] [--no-metadata]')
         sys.exit(2)
-    print(write(sys.argv[1], figures='--no-figure' not in sys.argv[2:]))
+    print(write(sys.argv[1], figures='--no-figure' not in sys.argv[2:],
+                metadata='--no-metadata' not in sys.argv[2:], status_cb=print))

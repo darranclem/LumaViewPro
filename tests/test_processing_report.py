@@ -128,3 +128,63 @@ def test_a_processing_measures_what_is_left_of_the_artefacts(tmp_path, monkeypat
     plain = dv.process_run(cat, str(tmp_path / 'p'), shading=False, stamp='20261223_0903')
     doc2 = json.load(open(os.path.join(plain, dv.PROCESSED_FILE), encoding='utf-8'))
     assert 'qc' not in doc2['files'][0] and doc2['qc_acquired'] == {}
+
+
+def test_the_report_carries_the_metadata_of_every_acquired_image(tmp_path):
+    """Asked for afterwards (owner's wish, 2026-12-23: "a control so that i
+    can ask for a report ... that also captures all the image metadata in a
+    structured format"): ``write`` adds ``image_metadata.json`` and the same
+    record in the page, one entry per position and per image, with what the
+    operator excluded; only the processed folder is written."""
+    from tests.test_data_viewer_process import snapshot
+    folder, cat = run_and_cat(tmp_path, timepoints=3, planes=1)
+    sel = dv.Selection()
+    sel.set_timepoint(2, True)                      # the third timepoint left out
+    out = dv.process_run(cat, str(tmp_path / 'out'), shading=False, selection=sel,
+                         stamp='20261223_1000')
+    before = snapshot(folder)
+    said = []
+    path = pr.write(out, figures=False, status_cb=said.append)     # its own catalogue
+    assert snapshot(folder) == before                               # the data untouched
+    assert path == os.path.join(out, pr.REPORT_FILE)
+    with open(os.path.join(out, pr.METADATA_FILE), encoding='utf-8') as fh:
+        meta = json.load(fh)
+    assert meta['format'] == pr.METADATA_FORMAT and meta['source'] == folder
+    n_pos = sum(len(cat.groups[g].positions) for g in cat.groups)
+    assert len(meta['positions']) == n_pos and len(meta['images']) == 3 * n_pos
+    p = meta['positions'][0]
+    for k in ('well', 'site', 'stage_x_um', 'stage_y_um', 'width_px', 'height_px', 'bits',
+              'channels', 'timepoints'):
+        assert k in p, k
+    img = meta['images'][0]
+    assert img['files'] and not os.path.isabs(img['files'][0].replace('/', os.sep))
+    assert set(img['channels']) == set(p['channels'])
+    assert all(i.get('excluded') == 'timepoint excluded'
+               for i in meta['images'] if i['timepoint'] == 3)
+    assert not any(i.get('excluded') for i in meta['images'] if i['timepoint'] < 3)
+    # In the page: the tables and the whole record, which reads back the same.
+    page = open(path, encoding='utf-8').read()
+    assert 'Image metadata' in page and 'Channels as recorded with the images' in page
+    assert pr.METADATA_FILE in page
+    body = re.search(r'<script type="application/json" id="image-metadata">(.*?)</script>',
+                     page, re.S).group(1).replace('<\\/', '</')
+    embedded = json.loads(body)
+    assert embedded['images'] == meta['images'] and embedded['positions'] == meta['positions']
+    ld = json.loads(re.search(r'<script type="application/ld\+json">(.*?)</script>', page,
+                              re.S).group(1).replace('<\\/', '</'))
+    assert any(part.get('name') == pr.METADATA_FILE for part in ld['result']['hasPart'])
+    assert not [n for n in os.listdir(out) if n.endswith('.part')]
+
+
+def test_a_large_run_keeps_its_per_image_list_in_the_file(tmp_path, monkeypatch):
+    folder, cat = run_and_cat(tmp_path, timepoints=2, planes=1)
+    out = dv.process_run(cat, str(tmp_path / 'out'), shading=False, stamp='20261223_1001')
+    monkeypatch.setattr(pr, 'EMBED_BYTES', 200)
+    monkeypatch.setattr(pr, 'TABLE_ROWS', 1)
+    page = open(pr.write(out, cat=cat, figures=False), encoding='utf-8').read()
+    body = re.search(r'id="image-metadata">(.*?)</script>', page, re.S).group(1)
+    embedded = json.loads(body.replace('<\\/', '</'))
+    assert embedded['images'] is None and embedded['images_in'] == pr.METADATA_FILE
+    assert 'too large to embed' in page and 'The first 1 of' in page
+    with open(os.path.join(out, pr.METADATA_FILE), encoding='utf-8') as fh:
+        assert len(json.load(fh)['images']) == 2 * len(embedded['positions'])
