@@ -169,6 +169,16 @@ def facts(doc: dict, experiment: dict | None = None) -> dict:
                          'largest_factor': max(r['largest_factor_pct'] for r in rows),
                          'at_limit': sum(r['at_limit'] for r in rows)}
     out['steady'] = steady
+    # The artefact measures: the pictures as processed, and as acquired.
+    try:
+        import artefact_qc
+        done = {c: artefact_qc.summary([(r.get('qc') or {}).get(c) for r in files]) for c in made}
+        base = {c: artefact_qc.summary([b.get(c) for w in (doc.get('qc_acquired') or {}).values()
+                                        for b in w]) for c in made}
+        out['qc'] = {c: {'processed': done[c], 'acquired': base[c]} for c in made
+                     if done[c].get('pictures')}
+    except Exception:
+        out['qc'] = {}
     return out
 
 
@@ -773,14 +783,55 @@ def build(folder: str, cat=None, figures: bool = True) -> str:
                  + (f'<div class="outcome"><div class="lab">Outcome on this data set</div>'
                     f'{s["outcome"]}</div>' if s['outcome'] else '') + '</div>')
 
+    n_sec = [3]
+
+    def sec(title):
+        n_sec[0] += 1
+        return f'<h2>{n_sec[0]}. {title}</h2>'
+    if f['qc']:
+        import artefact_qc
+        cols = list(f['qc'])
+        head = ['Measure'] + [f'{c}: acquired' if k == 0 else 'processed (90th pct.)'
+                              for c in cols for k in (0, 1)]
+        rows = []
+        for key in artefact_qc.KEYS:
+            if not any(key in f['qc'][c]['processed'] for c in cols):
+                continue
+            row = [artefact_qc.LABELS[key]]
+            for c in cols:
+                a, d = f['qc'][c]['acquired'].get(key), f['qc'][c]['processed'].get(key)
+                row.append(f'{a["median"]:.1f} %' if a else 'n/a')
+                row.append(f'{d["median"]:.1f} % ({d["p90"]:.1f})' if d else 'n/a')
+            rows.append(row)
+        n_done = max(f['qc'][c]['processed']['pictures'] for c in cols)
+        n_base = max(f['qc'][c]['acquired'].get('pictures', 0) for c in cols)
+        P.append(sec('Quantitative assessment')
+                 + '<p>Residual illumination non-uniformity was quantified on the background of '
+                 'every processed image. The well was divided into concentric rings and angular '
+                 'sectors about its centre and the median of each ring-sector cell was taken, so '
+                 'that specimen occupying part of a cell does not contribute. All values are '
+                 'percentages of the image level (median of the cell medians). The same measures '
+                 'were computed for the images as acquired (tiles placed at their stage positions '
+                 'and blended, without correction) at a subset of timepoints.</p>'
+                 + _table(head, rows)
+                 + f'<p class="sub">Median over {n_done} processed images (90th percentile in '
+                 f'brackets) and over {n_base} images as acquired.</p>'
+                 + _table(['Measure', 'Definition'],
+                          [[artefact_qc.LABELS[k], artefact_qc.WHAT[k]] for k in artefact_qc.KEYS
+                           if any(k in f['qc'][c]['processed'] for c in cols)], 'params')
+                 + '<p class="sub">These measures describe the uniformity of the background. A '
+                 'specimen that covers whole ring-sector cells, or a genuine difference between '
+                 'the centre and the periphery of a well, contributes to them; they are intended '
+                 'for comparison of the same well before and after processing and between '
+                 'timepoints.</p>')
     fig = figure(folder, doc, cat) if figures else None
     if fig is not None:
-        P.append('<h2>4. Example</h2><figure><img alt="One well before and after processing" '
+        P.append(sec('Example') + '<figure><img alt="One well before and after processing" '
                  f'src="data:image/jpeg;base64,{fig[0]}"><figcaption>{_e(fig[1])}</figcaption></figure>')
 
     pr = f['products']
     fo = f['folders']
-    P.append(f'<h2>{5 if fig else 4}. Files produced</h2>')
+    P.append(sec('Files produced'))
     rows = []
     if pr['stitched']:
         rows.append([fo.get('stitched', ''), pr['stitched'],
@@ -816,7 +867,7 @@ def build(folder: str, cat=None, figures: bool = True) -> str:
              'single-channel images are 16-bit integers in camera counts after the corrections '
              'listed above; display ranges are metadata.</p>')
 
-    P.append(f'<h2>{6 if fig else 5}. Software and provenance</h2>')
+    P.append(sec('Software and provenance'))
     P.append(_table(['Item', 'Value'],
                     [('Software', sw['name']), ('Version (git commit)', sw.get('commit') or 'not available'),
                      ('Processing started', f.get('started') or ''),
@@ -827,7 +878,7 @@ def build(folder: str, cat=None, figures: bool = True) -> str:
              'processed folder. Each output file was written to a temporary name and renamed on '
              'completion.</p>')
 
-    P.append(f'<h2>{7 if fig else 6}. Notes for interpretation</h2><ul>'
+    P.append(sec('Notes for interpretation') + '<ul>'
              '<li>Illumination corrections are estimates derived from the images. They equalise '
              'background intensity within and between tiles; they do not restore contrast that '
              'the optics did not transfer (for example phase contrast near the well wall under a '

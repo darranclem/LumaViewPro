@@ -91,3 +91,36 @@ def test_the_report_says_what_was_and_was_not_applied(tmp_path):
     assert 'had not finished' in page and 'Example' not in page
     with pytest.raises(ValueError):
         pr.build(str(tmp_path))                              # not a processed folder
+
+
+def test_a_processing_measures_what_is_left_of_the_artefacts(tmp_path, monkeypatch):
+    """Owner, 2026-12-23: "a satisfactory and quantitative processing
+    pipeline". With the report, every picture of a round well is measured
+    (``artefact_qc``), the well as acquired every few timepoints, and the
+    report sets the two side by side."""
+    folder, cat = run_and_cat(tmp_path, timepoints=10, planes=1)
+
+    def circle(cat, group, m):                  # (the test plate is not fitted as round wells)
+        h, w = m.image.shape[:2] if hasattr(m, 'image') else (100, 100)
+        return (w / 2.0, h / 2.0, 0.45 * min(h, w))
+    monkeypatch.setattr(dv, 'well_circle', circle)
+    out = dv.process_run(cat, str(tmp_path / 'q'), shading=False, stamp='20261223_0902',
+                         report=True)
+    doc = json.load(open(os.path.join(out, dv.PROCESSED_FILE), encoding='utf-8'))
+    rec = doc['files'][0]
+    assert set(rec['qc']) == set(rec['colours'])
+    assert {'level', 'radial', 'centre', 'lopsided', 'patchy', 'petals'} <= set(rec['qc']['BF'])
+    # As acquired: the first, every QC_EVERY-th and the last timepoint of each well.
+    for well, rows in doc['qc_acquired'].items():
+        assert [r['timepoint'] for r in rows] == [1, 1 + dv.QC_EVERY, 10]
+        assert 'radial' in rows[0]['BF']
+    f = pr.facts(doc)
+    assert f['qc']['BF']['processed']['pictures'] == len(doc['files'])
+    assert f['qc']['BF']['acquired']['pictures'] == 3 * len(doc['qc_acquired'])
+    page = open(os.path.join(out, pr.REPORT_FILE), encoding='utf-8').read()
+    assert 'Quantitative assessment' in page and 'Radial non-uniformity' in page
+    assert page.index('Quantitative assessment') < page.index('Files produced')
+    # Not asked for: nothing is measured.
+    plain = dv.process_run(cat, str(tmp_path / 'p'), shading=False, stamp='20261223_0903')
+    doc2 = json.load(open(os.path.join(plain, dv.PROCESSED_FILE), encoding='utf-8'))
+    assert 'qc' not in doc2['files'][0] and doc2['qc_acquired'] == {}

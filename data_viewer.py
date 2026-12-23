@@ -3752,6 +3752,57 @@ def level_factors(levels: dict | None, t: int) -> dict:
     return out
 
 
+QC_EVERY = 8            # timepoints between two pictures measured as acquired
+QC_SIDE = 900           # px: about the size they are stitched at for that
+
+
+def qc_of(cat: Catalogue, group: str, planes: dict, colours, geometry, n_tiles: int,
+          mid: int = 0) -> dict:
+    """The artefact measures of a well's pictures (``artefact_qc.measure``):
+    {colour: measures}; {} when the group is not a round well of a fitted
+    plate. The step at the tile boundary is measured for a well of two
+    tiles side by side."""
+    circle = well_circle(cat, group, geometry) if geometry is not None else None
+    if circle is None:
+        return {}
+    import artefact_qc
+    out = {}
+    for c in colours:
+        a = planes[(mid, c)]
+        seam = a.shape[1] / 2.0 if n_tiles == 2 and a.shape[1] > 1.4 * a.shape[0] else None
+        try:
+            m = artefact_qc.measure(a, circle, seam)
+        except Exception:
+            m = None
+        if m:
+            out[c] = m
+    return out
+
+
+def qc_acquired(cat: Catalogue, group: str, colours, t: int, selection: Selection | None = None,
+                cancel=None) -> dict:
+    """The same measures of the well AS ACQUIRED at timepoint ``t``: its
+    tiles placed where the stage was and blended, nothing corrected, at a
+    reduced size (the baseline the processed pictures are compared with)."""
+    sel = selection if selection is not None else Selection()
+    gone = sel.tiles_of(group)
+    ps = [p for p in cat.groups[group].positions.values() if p.site not in gone]
+    lvl = auto_level(ps, QC_SIDE)
+    planes, geometry = {}, None
+    for c in colours:
+        if not (ps and all(p.has(c, t) for p in ps)):
+            continue
+        try:
+            m = well_mosaic(cat, group, c, t, None, lvl, method='stage', shading='none',
+                            max_pixels=float(QC_SIDE) ** 2 * 4, cancel=cancel, exclude=gone)
+        except Cancelled:
+            raise
+        except Exception:
+            continue
+        planes[(0, c)], geometry = m.image, m
+    return qc_of(cat, group, planes, [c for _k, c in planes], geometry, len(ps))
+
+
 def _denoiser_of(denoise: dict | None, group: str, colour: str, img):
     """The Denoiser of a well's colour (``process_planes``' ``denoise``):
     measured on ``img`` the first time, then the same; None when off."""
@@ -4066,7 +4117,7 @@ def process_run(cat: Catalogue, dest_root: str | None = None, channels=None, sha
                 stitched: bool = True, even: bool = False, petals: bool = False,
                 flatten=None, denoise: str = 'off', fuse: bool = False,
                 sweep: bool = False, steady: bool = False, report: bool = False,
-                bleed: bool = False) -> str:
+                bleed: bool = False, qc: bool | None = None) -> str:
     """Every kept well of a run at every kept timepoint, shading-corrected
     and stitched as one picture, in a NEW folder inside the run's own folder,
     ``<run>/processed_<YYYYmmdd_HHMM>`` (owner's wish, 2026-12-22;
@@ -4119,6 +4170,11 @@ def process_run(cat: Catalogue, dest_root: str | None = None, channels=None, sha
     ``bleed``: fluorescence colours have the transmitted light in them taken
     out of every tile against the brightfield tile of the same time
     (``bleed.py``; needs brightfield in the run).
+    ``qc``: every picture of a round well is measured for what is left of
+    each artefact (``artefact_qc``: ``qc`` in its record), and every
+    ``QC_EVERY``-th timepoint the well as acquired (``qc_acquired`` in
+    processing.json), so that the report can say in numbers what the
+    processing did; None: when ``report`` is asked for.
     ``steady``: each well's brightness of every colour steadied through
     its timepoints (``well_levels``, ``time_level``: the level of the well's
     picture follows its trend, the jumps from one timepoint to the next are
@@ -4206,6 +4262,7 @@ def process_run(cat: Catalogue, dest_root: str | None = None, channels=None, sha
         doc.setdefault('evened', {})
         doc.setdefault('denoised', {})
         doc.setdefault('levels', {})
+        doc.setdefault('qc_acquired', {})
     else:
         place = processed_place(cat, dest_root)
         if place is not None and place != _norm(dest_root):
@@ -4234,7 +4291,8 @@ def process_run(cat: Catalogue, dest_root: str | None = None, channels=None, sha
                    folders={'stitched': STITCHED_DIR, 'composite_slices': SLICES_DIR,
                             'timelapse_per_channel': TIMELAPSE_DIR,
                             'composite_timelapse': COMPOSITE_DIR},
-                   gains={}, petals={}, evened={}, denoised={}, levels={}, files=[],
+                   gains={}, petals={}, evened={}, denoised={}, levels={}, qc_acquired={},
+                   files=[],
                    composites=[],
                    timelapses=[], composite_timelapses=[], composite_ranges={})
     os.makedirs(folder, exist_ok=True)
@@ -4381,6 +4439,7 @@ def process_run(cat: Catalogue, dest_root: str | None = None, channels=None, sha
             ts = [t for t in ts if t in want]
         ts = sel.timepoints(ts)
         jobs += [(g, t, ts[0], k + 1, len(ts)) for k, t in enumerate(ts)]
+    do_qc = bool(report) if qc is None else bool(qc)
     t_start, made = time.monotonic(), 0
     for n, (g, t, t0, k, of) in enumerate(jobs):
         _check(cancel)
@@ -4431,8 +4490,24 @@ def process_run(cat: Catalogue, dest_root: str | None = None, channels=None, sha
                              'stitch_reference': reference, 'how': got['how'],
                              'levels': {c: plane_level(planes[(len(zlist) // 2, c)],
                                                        well_inner(cat, g)) for c in have},
+                             **({'qc': qc_of(cat, g, planes, have, got.get('geometry'),
+                                             len(got['tiles']), len(zlist) // 2)}
+                                if do_qc else {}),
                              **({} if write_it else {'removed': 'not asked for'})})
         mine.add(rel)
+        if do_qc and (k - 1) % QC_EVERY == 0 or do_qc and k == of:
+            # (the well as acquired, for comparison, every few timepoints)
+            base = doc['qc_acquired'].setdefault(g, [])
+            if not any(b.get('timepoint') == int(t) + 1 for b in base):
+                try:
+                    got_a = qc_acquired(cat, g, [c for c in have if c in cat.colours], t, sel,
+                                        cancel)
+                except Cancelled:
+                    raise
+                except Exception:
+                    got_a = {}
+                if got_a:
+                    base.append({'timepoint': int(t) + 1, **got_a})
         # (steadied: the composites are made from the steadied pictures,
         # once all the well's timepoints are there)
         if composite and len(have) > 1 and not (steady and write_it):
